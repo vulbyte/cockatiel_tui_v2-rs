@@ -66,6 +66,15 @@ impl ViewType {
         ]
     }
 
+    /// The view types in the order the `[v]` dropdown lists them: alphabetical
+    /// by display name. `all()` keeps the fixed declaration order for
+    /// persistence and other callers.
+    pub fn all_sorted() -> Vec<ViewType> {
+        let mut views = Self::all().to_vec();
+        views.sort_by_key(|v| v.name());
+        views
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             ViewType::CockatielInfo => "cockatiel_info",

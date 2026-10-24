@@ -324,7 +324,7 @@ impl DropdownState {
     /// Open the dropdown for `leaf_id`, keeping the cursor on the leaf's
     /// current view.
     pub fn open(&mut self, leaf_id: &str, current: crate::bsp::ViewType) {
-        let idx = crate::bsp::ViewType::all().iter().position(|v| *v == current).unwrap_or(0);
+        let idx = crate::bsp::ViewType::all_sorted().iter().position(|v| *v == current).unwrap_or(0);
         self.open_for = Some(leaf_id.to_string());
         self.cursor = idx;
     }
@@ -339,13 +339,13 @@ impl DropdownState {
 
     /// Move the cursor up one, wrapping.
     pub fn cursor_up(&mut self) {
-        let n = crate::bsp::ViewType::all().len();
+        let n = crate::bsp::ViewType::all_sorted().len();
         self.cursor = if self.cursor == 0 { n - 1 } else { self.cursor - 1 };
     }
 
     /// Move the cursor down one, wrapping.
     pub fn cursor_down(&mut self) {
-        let n = crate::bsp::ViewType::all().len();
+        let n = crate::bsp::ViewType::all_sorted().len();
         self.cursor = (self.cursor + 1) % n;
     }
 }
@@ -893,13 +893,13 @@ impl AppState {
     fn render_dropdown(&self, frame: &mut ratatui::Frame, _size: ratatui::layout::Rect) {
         let Some(leaf_id) = &self.dropdown.open_for else { return };
         let Some(rect) = self.tree.leaf_rect_by_id(leaf_id) else { return };
-        let items = crate::bsp::ViewType::all();
+        let items = crate::bsp::ViewType::all_sorted();
 
         // The dropdown sits one line below the header, at the leaf's left edge.
         // Compute its width from the longest view name (with padding).
         let list_h = items.len() as u16 + 2; // items + select/exit footer (2 rows)
         let mut width = 12u16;
-        for v in items {
+        for v in &items {
             width = width.max(v.name().len() as u16 + 4);
         }
         // Plus the footer's width.
@@ -962,11 +962,11 @@ mod tests {
         d.open("leaf-1", crate::bsp::ViewType::Logs);
         assert!(d.is_open());
         // Cursor starts on the leaf's current view.
-        let idx = crate::bsp::ViewType::all().iter().position(|v| *v == crate::bsp::ViewType::Logs).unwrap();
+        let idx = crate::bsp::ViewType::all_sorted().iter().position(|v| *v == crate::bsp::ViewType::Logs).unwrap();
         assert_eq!(d.cursor, idx);
         // Moves wrap around.
         d.cursor_down();
-        assert_eq!(d.cursor, (idx + 1) % crate::bsp::ViewType::all().len());
+        assert_eq!(d.cursor, (idx + 1) % crate::bsp::ViewType::all_sorted().len());
         d.cursor_up();
         assert_eq!(d.cursor, idx);
         d.close();
