@@ -239,7 +239,7 @@ impl Window for UsersWindow {
         self.clamp_selection(list.len());
 
         let border_color = if is_active {
-            colors.active_border_color("users")
+            colors.active_border_color("user database")
         } else {
             colors.border_color("inactive")
         };

@@ -171,7 +171,7 @@ impl Window for ChartWindow {
 
     fn render(&mut self, area: Rect, buf: &mut Buffer, is_active: bool, stats: &GlobalStats, colors: &ColorConfig, hotkeys: &HotkeyConfig, _prompts: &[crate::app::PendingPrompt]) {
         let border_color = if is_active {
-            colors.active_border_color("chart")
+            colors.active_border_color("message chart")
         } else {
             colors.border_color("inactive")
         };

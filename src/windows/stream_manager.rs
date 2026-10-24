@@ -189,7 +189,7 @@ impl Window for StreamManagerWindow {
         self.sync_from_engine(stats);
 
         let border_color = if is_active {
-            colors.active_border_color("stream_manager")
+            colors.active_border_color("stream manager")
         } else {
             colors.border_color("inactive")
         };

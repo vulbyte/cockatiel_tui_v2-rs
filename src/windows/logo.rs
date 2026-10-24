@@ -30,7 +30,7 @@ impl Window for LogoWindow {
 
     fn render(&mut self, area: Rect, buf: &mut Buffer, is_active: bool, stats: &GlobalStats, colors: &ColorConfig, _hotkeys: &crate::hotkeys::HotkeyConfig, _prompts: &[crate::app::PendingPrompt]) {
         let border_color = if is_active {
-            colors.active_border_color("logo")
+            colors.active_border_color("cockatiel")
         } else {
             colors.border_color("inactive")
         };

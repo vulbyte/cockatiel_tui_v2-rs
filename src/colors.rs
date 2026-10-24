@@ -307,6 +307,10 @@ impl ColorConfig {
     /// maps `a`→red (0°) … `z`→magenta (300°), so each window has its own
     /// stable, recognisable focus colour. A name whose first char is not an
     /// ASCII letter falls back to gray.
+    /// The focused window's border colour. Callers pass the window's DISPLAYED
+    /// TITLE (e.g. "message chart", not the internal "chart"), so the hue
+    /// matches the name the operator actually reads. An explicit `active-border`
+    /// overrides the name-derived hue.
     pub fn active_border_color(&self, window_name: &str) -> Color {
         if let Some(c) = self.active_border {
             return c;

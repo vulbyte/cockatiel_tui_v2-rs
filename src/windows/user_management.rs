@@ -1431,7 +1431,7 @@ fn draw_modal(
     let block = Block::default()
         .title(title)
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(colors.active_border_color("user_management")));
+        .border_style(Style::default().fg(colors.active_border_color("user management")));
     let inner = rect.inner(Margin {
         horizontal: 1,
         vertical: 1,
@@ -1773,7 +1773,7 @@ impl Window for UserManagementWindow {
         reconcile(&mut self.optimistic, &stats.users);
 
         let border_color = if is_active {
-            colors.active_border_color("user_management")
+            colors.active_border_color("user management")
         } else {
             colors.border_color("inactive")
         };

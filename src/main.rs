@@ -1223,7 +1223,7 @@ async fn run_app(
             // Status bar
             let conn_status = if state.connected { "connected" } else { "disconnected" };
             let conn_color = if state.connected { Color::Green } else { Color::Red };
-            let border_color = state.colors.active_border_color(state.active_window.name());
+            let border_color = state.colors.active_border_color(state.active_window.title());
 
             let status_hotkeys = state.hotkeys.format_global();
             let mut status_spans = vec![
