@@ -4657,6 +4657,8 @@ mod tests {
                     alive: true,
                     avg_ms: None,
                     autostart: false,
+                    version: String::new(),
+                    git_commit: String::new(),
 
                     authority: 0,
                     price: 0,
@@ -4803,6 +4805,8 @@ mod tests {
                 alive: true,
                 avg_ms: None,
                 autostart: false,
+                version: String::new(),
+                git_commit: String::new(),
 
                 authority: 0,
                 price: 0,
@@ -5110,6 +5114,8 @@ mod engine_lifecycle_tests {
             alive: true,
             avg_ms: None,
             autostart: false,
+            version: String::new(),
+            git_commit: String::new(),
 
             authority: 0,
             price: 0,
@@ -6186,6 +6192,8 @@ mod module_stop_tests {
             alive: true,
             avg_ms: None,
             autostart: true,
+            version: String::new(),
+            git_commit: String::new(),
             authority: 0,
             price: 0,
             min_rank: 0.0,

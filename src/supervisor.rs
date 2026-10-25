@@ -4521,6 +4521,8 @@ mod tests {
             alive: false,
             avg_ms: None,
             autostart: false,
+            version: String::new(),
+            git_commit: String::new(),
 
             authority: 0,
             price: 0,

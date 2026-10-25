@@ -672,6 +672,18 @@ impl AppState {
         (tick / Self::PAUSE_FLASH_TICKS).is_multiple_of(2)
     }
 
+    /// Tick count per half-cycle of the "waiting for prompt" row flash. The
+    /// draw loop's redraw ticker fires every 100ms, so 5 ticks is a 1 Hz
+    /// full on/off cycle (500ms on, 500ms off).
+    pub const PROMPT_FLASH_TICKS: u32 = 5;
+
+    /// Whether a module waiting for a prompt is in its lit phase for redraw
+    /// `tick`. Like [`Self::pause_flash_on`], this is deliberately NOT part of
+    /// [`ScreenShape`]: it changes cell backgrounds, not geometry.
+    pub fn prompt_flash_on(tick: u32) -> bool {
+        (tick / Self::PROMPT_FLASH_TICKS).is_multiple_of(2)
+    }
+
     pub fn handle_global_key(&mut self, key: KeyEvent) -> Option<Action> {
         if let Some(action) = self.hotkeys.global.get(&key) {
             match action {
@@ -1071,6 +1083,24 @@ mod tests {
         let (rebuild, consecutive) = st.record_crash(t0 + 33 * 60 * 1000);
         assert!(!rebuild);
         assert_eq!(consecutive, 1);
+    }
+
+    #[test]
+    fn the_prompt_flash_is_one_second_at_100ms_ticks() {
+        assert_eq!(AppState::PROMPT_FLASH_TICKS, 5);
+        // 500ms on + 500ms off at the draw loop's 100ms tick.
+        assert_eq!(AppState::PROMPT_FLASH_TICKS * 100 * 2, 1000);
+        for tick in 0..AppState::PROMPT_FLASH_TICKS {
+            assert!(AppState::prompt_flash_on(tick), "tick {tick} should be lit");
+        }
+        for tick in AppState::PROMPT_FLASH_TICKS..2 * AppState::PROMPT_FLASH_TICKS {
+            assert!(!AppState::prompt_flash_on(tick), "tick {tick} should be dark");
+        }
+        let mut seen = [false; 2];
+        for tick in 0..10 * AppState::PROMPT_FLASH_TICKS {
+            seen[AppState::prompt_flash_on(tick) as usize] = true;
+        }
+        assert!(seen[0] && seen[1], "both phases must be reachable");
     }
 
     #[test]
@@ -1552,6 +1582,8 @@ mod shared_snapshot_tests {
             alive: true,
             avg_ms: None,
             autostart: false,
+            version: String::new(),
+            git_commit: String::new(),
             authority: 0,
             price: 0,
             min_rank: 0.0,

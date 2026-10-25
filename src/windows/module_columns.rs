@@ -6,7 +6,7 @@
 //! throughput pushed the columns after it to the right, and ratatui quietly
 //! clipped the tail at the pane edge while the header stayed put.
 //!
-//! This module owns the eight columns instead: it measures with
+//! This module owns the ten columns instead: it measures with
 //! [`unicode_width`] (cell width, not `chars().count()`), allocates widths from
 //! the pane, expands every column into spare space, truncates each cell with a
 //! trailing `…` and returns exactly-sized cells so no row can write past the
@@ -30,12 +30,14 @@ pub enum Column {
     Rank,
     Cost,
     Autostart,
+    Semver,
+    Git,
     Time,
     Rate,
 }
 
 /// The number of columns the table knows about.
-pub const COLUMN_COUNT: usize = 8;
+pub const COLUMN_COUNT: usize = 10;
 
 /// The two cells every row reserves before its first column, matching the
 /// list's long-standing indent.
@@ -53,6 +55,8 @@ impl Column {
         Column::Rank,
         Column::Cost,
         Column::Autostart,
+        Column::Semver,
+        Column::Git,
         Column::Time,
         Column::Rate,
     ];
@@ -132,6 +136,18 @@ pub const COLUMNS: [ColumnSpec; COLUMN_COUNT] = [
         align: Align::Left,
     },
     ColumnSpec {
+        header: "SEMVER",
+        min_width: 6,
+        weight: 1,
+        align: Align::Left,
+    },
+    ColumnSpec {
+        header: "GIT",
+        min_width: 7,
+        weight: 1,
+        align: Align::Left,
+    },
+    ColumnSpec {
         header: "TIME",
         min_width: 6,
         weight: 2,
@@ -146,12 +162,14 @@ pub const COLUMNS: [ColumnSpec; COLUMN_COUNT] = [
 ];
 
 /// Columns are dropped in this order when even their minimum widths cannot
-/// fit. Rate is the most expendable (engine-only), then the engine badge's
-/// spare space, then the narrower gated columns. Module, status and time are
-/// the row's identity and its latency, so they survive longest; at an absurdly
-/// narrow pane the layout may become empty rather than overflow.
+/// fit. Rate is the most expendable (engine-only), then the version metadata
+/// (GIT, then SEMVER), then the narrower gated columns. Module, status and
+/// time are the row's identity and its latency, so they survive longest; at an
+/// absurdly narrow pane the layout may become empty rather than overflow.
 const DROP_ORDER: [Column; COLUMN_COUNT] = [
     Column::Rate,
+    Column::Git,
+    Column::Semver,
     Column::Autostart,
     Column::Cost,
     Column::Rank,
@@ -544,6 +562,31 @@ mod tests {
                 "{column:?} did not expand"
             );
         }
+    }
+
+    #[test]
+    fn semver_and_git_sit_between_autostart_and_time_with_their_own_floor() {
+        assert_eq!(Column::Semver.header(), "SEMVER");
+        assert_eq!(Column::Git.header(), "GIT");
+        assert_eq!(min_width(Column::Semver), 6);
+        assert_eq!(min_width(Column::Git), 7);
+        let order: Vec<Column> = Column::ALL.to_vec();
+        let autostart = order.iter().position(|&c| c == Column::Autostart).unwrap();
+        let semver = order.iter().position(|&c| c == Column::Semver).unwrap();
+        let git = order.iter().position(|&c| c == Column::Git).unwrap();
+        let time = order.iter().position(|&c| c == Column::Time).unwrap();
+        assert!(autostart < semver && semver < git && git < time);
+        assert_eq!(COLUMN_COUNT, 10);
+    }
+
+    #[test]
+    fn drop_order_spends_the_version_columns_before_the_row_identity() {
+        let layout = ColumnLayout::new(40, natural(30, 20));
+        assert!(!layout.is_visible(Column::Rate), "RATE goes first");
+        assert!(!layout.is_visible(Column::Git), "GIT goes second");
+        assert!(!layout.is_visible(Column::Semver), "SEMVER goes third");
+        assert!(layout.is_visible(Column::Module), "MODULE survives longest");
+        assert!(layout.used() <= 40);
     }
 
     #[test]

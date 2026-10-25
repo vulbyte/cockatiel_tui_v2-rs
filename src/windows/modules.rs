@@ -407,6 +407,8 @@ fn natural_column_widths(
         let price = format_price(module.price);
         grow(Column::Cost, &price);
         grow(Column::Autostart, if module.autostart { "A" } else { "" });
+        grow(Column::Semver, &module.version);
+        grow(Column::Git, &module.git_commit);
         let ms = format_ms(module.avg_ms);
         grow(Column::Time, &ms);
     }
@@ -418,6 +420,8 @@ fn natural_column_widths(
         stats.engine_status.as_str()
     };
     grow(Column::Status, engine_status);
+    grow(Column::Semver, &stats.engine_version);
+    grow(Column::Git, &stats.engine_git_commit);
     let total_ms = engine_total_ms(stats);
     let total_text = format_ms(Some(total_ms));
     grow(Column::Time, &total_text);
@@ -2693,6 +2697,8 @@ impl Window for ModulesWindow {
         // has removed the engine, whatever `engine_status` still says: a late
         // `Disconnected` must not be able to put a connection back on screen.
         let engine_live = !stats.engine_removed && stats.engine_status == "connected";
+        // One phase for the whole frame: every waiting module blinks together.
+        let prompt_flash_on = crate::app::AppState::prompt_flash_on(stats.pause_flash_tick);
 
         let lines = grouped_lines(&rows);
         let selected_line = grouped_selected_line(&lines, selected);
@@ -2852,14 +2858,23 @@ impl Window for ModulesWindow {
                                     }),
                                 );
                             }
-                            // Flashing PAUSED/BLOCKED in the space between
-                            // STATUS and TIME, truncated to whatever that span
-                            // is once the columns have been allocated. BLOCKED
+                            // Flashing PAUSED/BLOCKED in the space before the
+                            // next visible column, truncated to whatever that
+                            // span is once the columns have been allocated. BLOCKED
                             // (a fault) is red; PAUSED (a live gate doing its
                             // job) uses the stopped colour.
                             if let Some(badge) = badge {
+                                // The badge may fill up to the next visible
+                                // column after STATUS, which is now SEMVER (or
+                                // TIME when SEMVER was dropped) — it must never
+                                // paint over the version columns.
+                                let badge_right = if columns.is_visible(Column::Semver) {
+                                    Column::Semver
+                                } else {
+                                    Column::Time
+                                };
                                 let (badge_x, badge_width) =
-                                    columns.span_between(Column::Status, Column::Time);
+                                    columns.span_between(Column::Status, badge_right);
                                 if badge_width > 0 {
                                     let badge_color = if stats.blocked_reason.is_some() {
                                         Color::Red
@@ -2877,6 +2892,34 @@ impl Window for ModulesWindow {
                                             .add_modifier(Modifier::BOLD),
                                     );
                                 }
+                            }
+                            if columns.is_visible(Column::Semver) {
+                                push_cell_at(
+                                    &mut spans,
+                                    &mut cursor,
+                                    columns.x(Column::Semver),
+                                    row_style,
+                                    columns.cell(Column::Semver, &stats.engine_version),
+                                    row_style.fg(if is_selected {
+                                        Color::Black
+                                    } else {
+                                        Color::DarkGray
+                                    }),
+                                );
+                            }
+                            if columns.is_visible(Column::Git) {
+                                push_cell_at(
+                                    &mut spans,
+                                    &mut cursor,
+                                    columns.x(Column::Git),
+                                    row_style,
+                                    columns.cell(Column::Git, &stats.engine_git_commit),
+                                    row_style.fg(if is_selected {
+                                        Color::Black
+                                    } else {
+                                        Color::DarkGray
+                                    }),
+                                );
                             }
                             if columns.is_visible(Column::Time) {
                                 push_cell_at(
@@ -2922,8 +2965,14 @@ impl Window for ModulesWindow {
                             } else {
                                 colors.status_color(&module.status)
                             };
+                            // Selection wins in both phases; otherwise a
+                            // waiting module lights its whole row on the on
+                            // phase. Cell foregrounds are applied on top of
+                            // this row style.
                             let row_style = if is_selected {
                                 Style::default().fg(Color::Black).bg(Color::Cyan)
+                            } else if waiting && prompt_flash_on {
+                                Style::default().bg(Color::DarkGray)
                             } else {
                                 Style::default()
                             };
@@ -2944,7 +2993,14 @@ impl Window for ModulesWindow {
                                     ),
                                     Column::Status => (
                                         status_text.to_string(),
-                                        row_style.fg(status_color),
+                                        // Cyan-on-cyan is invisible on the
+                                        // selected row, so selection keeps the
+                                        // black foreground.
+                                        row_style.fg(if is_selected {
+                                            Color::Black
+                                        } else {
+                                            status_color
+                                        }),
                                     ),
                                     Column::Role => (
                                         authority_tag(module.authority).to_string(),
@@ -2972,6 +3028,22 @@ impl Window for ModulesWindow {
                                     ),
                                     Column::Autostart => (
                                         if module.autostart { "A" } else { "" }.to_string(),
+                                        row_style.fg(if is_selected {
+                                            Color::Black
+                                        } else {
+                                            Color::DarkGray
+                                        }),
+                                    ),
+                                    Column::Semver => (
+                                        module.version.clone(),
+                                        row_style.fg(if is_selected {
+                                            Color::Black
+                                        } else {
+                                            Color::DarkGray
+                                        }),
+                                    ),
+                                    Column::Git => (
+                                        module.git_commit.clone(),
                                         row_style.fg(if is_selected {
                                             Color::Black
                                         } else {
@@ -3555,12 +3627,30 @@ mod tests {
     #[allow(unused_imports)]
     use super::ModulesWindow;
     use crate::app::{ConfigTarget, Window};
-    use crate::db::ModuleStatus;
+    use crate::db::{GlobalStats, ModuleStatus};
     use crate::hotkeys::default_hotkeys;
+    use crate::windows::module_columns::{Column, ColumnLayout};
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use ratatui::style::Color;
 
     fn key(c: char) -> KeyEvent {
         KeyEvent::new(KeyCode::Char(c), KeyModifiers::empty())
+    }
+
+    /// Stats whose modules carry explicit positions, so a render test can
+    /// build a grouped layout other than the all-pre-process one.
+    fn stats_with(pos: &[(&str, &str)]) -> GlobalStats {
+        GlobalStats {
+            module_entries: pos
+                .iter()
+                .map(|(name, position)| {
+                    let mut m = module(name);
+                    m.position = position.to_string();
+                    m
+                })
+                .collect(),
+            ..Default::default()
+        }
     }
 
     /// `ModuleStatus` has no `Default`, and building one by hand in every test
@@ -3577,6 +3667,8 @@ mod tests {
             alive: true,
             avg_ms: None,
             autostart: false,
+            version: String::new(),
+            git_commit: String::new(),
 
             authority: 0,
             price: 0,
@@ -3599,6 +3691,23 @@ mod tests {
     /// screen rather than on the state that produced it.
     pub(super) fn render(win: &mut ModulesWindow, stats: &crate::db::GlobalStats, w: u16, h: u16) -> String {
         render_with(win, stats, w, h, &default_hotkeys())
+    }
+
+    /// Render into a real buffer with pending prompts, for tests that assert
+    /// on cell styles (the plain-string helpers drop colour).
+    pub(super) fn render_buffer_with_prompts(
+        win: &mut ModulesWindow,
+        stats: &crate::db::GlobalStats,
+        w: u16,
+        h: u16,
+        prompts: &[crate::app::PendingPrompt],
+    ) -> ratatui::buffer::Buffer {
+        use ratatui::buffer::Buffer;
+        use ratatui::layout::Rect;
+        let mut buf = Buffer::empty(Rect::new(0, 0, w, h));
+        let colors = crate::colors::load_colors(&std::path::PathBuf::from(""));
+        win.render(Rect::new(0, 0, w, h), &mut buf, true, stats, &colors, &default_hotkeys(), prompts);
+        buf
     }
 
     /// As [`render`], with an explicit key map: the running app loads
@@ -3969,13 +4078,263 @@ SECRET=s3
         let mut w = ModulesWindow::new();
         let stats = stats_with_modules(2);
         let screen = render(&mut w, &stats, 120, 30);
-        for label in ["MODULE", "STATUS", "ROLE", "RANK", "COST", "AUTOSTART", "TIME"] {
+        for label in [
+            "MODULE", "STATUS", "ROLE", "RANK", "COST", "AUTOSTART", "SEMVER", "GIT", "TIME", "RATE",
+        ] {
             assert!(screen.contains(label), "missing column header {label:?}:\n{screen}");
         }
         // The header sits ABOVE the first group header, so it reads as a table.
         let header = screen.find("MODULE").expect("MODULE header");
         let engine = screen.find("[ENGINE]").expect("[ENGINE] header");
         assert!(header < engine, "column header must precede the list:\n{screen}");
+    }
+
+    #[test]
+    fn module_and_engine_rows_render_version_and_git_columns() {
+        let mut stats = stats_with(&[("m0", "preprocess"), ("m1", "preprocess")]);
+        stats.engine_status = "connected".to_string();
+        stats.engine_version = "3.4.5".to_string();
+        stats.engine_git_commit = "cafe123".to_string();
+        stats.pipeline_paused = true;
+        stats.module_entries[0].version = "1.0.0".to_string();
+        stats.module_entries[0].git_commit = "deadbee".to_string();
+
+        let screen = render(&mut ModulesWindow::new(), &stats, 140, 40);
+        for expected in ["1.0.0", "deadbee", "3.4.5", "cafe123"] {
+            assert!(screen.contains(expected), "missing {expected:?}:\n{screen}");
+        }
+        // The PAUSED badge shares the row with the engine's version cells and
+        // must not erase them.
+        let engine_row = screen
+            .lines()
+            .find(|l| l.contains("cockatiel-engine"))
+            .expect("the engine row");
+        assert!(engine_row.contains("PAUSED"), "{engine_row:?}");
+        assert!(engine_row.contains("3.4.5"), "{engine_row:?}");
+        assert!(engine_row.contains("cafe123"), "{engine_row:?}");
+    }
+
+    #[test]
+    fn missing_version_and_git_render_blank_cells() {
+        let mut stats = stats_with(&[("m0", "preprocess")]);
+        stats.engine_status = "connected".to_string();
+        let width = 140u16;
+        let screen = render(&mut ModulesWindow::new(), &stats, width, 40);
+        let layout = layout_with_prompts(&stats, &[], width);
+        let row = screen
+            .lines()
+            .find(|l| l.contains("m0"))
+            .expect("the module row");
+        let cell_at = |column: Column| -> String {
+            row.chars()
+                .skip(1 + layout.x(column))
+                .take(layout.width(column))
+                .collect()
+        };
+        assert!(cell_at(Column::Semver).trim().is_empty(), "{row:?}");
+        assert!(cell_at(Column::Git).trim().is_empty(), "{row:?}");
+    }
+
+    fn prompt_from(origin: &str) -> crate::app::PendingPrompt {
+        crate::app::PendingPrompt {
+            deadline: std::time::Instant::now() + std::time::Duration::from_secs(60),
+            prompt: cockatiel_client::proto::Prompt {
+                origin: origin.to_string(),
+                ..Default::default()
+            },
+            text_input: String::new(),
+        }
+    }
+
+    fn row_y(buf: &ratatui::buffer::Buffer, needle: &str) -> u16 {
+        (buf.area.y..buf.area.y + buf.area.height)
+            .find(|&y| {
+                (buf.area.x..buf.area.x + buf.area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+                    .contains(needle)
+            })
+            .unwrap_or_else(|| panic!("row containing {needle:?} not found"))
+    }
+
+    /// The screen row whose MODULE cell is exactly `name`, avoiding false
+    /// matches in headers and hint text.
+    fn module_row_y(buf: &ratatui::buffer::Buffer, layout: &ColumnLayout, name: &str) -> u16 {
+        let start = 1 + layout.x(Column::Module);
+        let end = start + layout.width(Column::Module);
+        (buf.area.y..buf.area.y + buf.area.height)
+            .find(|&y| {
+                let cell: String = (start..end)
+                    .map(|x| buf[(x as u16, y)].symbol())
+                    .collect();
+                cell.trim_end() == name
+            })
+            .unwrap_or_else(|| panic!("row for module {name:?} not found"))
+    }
+
+    fn layout_with_prompts(
+        stats: &GlobalStats,
+        prompts: &[crate::app::PendingPrompt],
+        width: u16,
+    ) -> ColumnLayout {
+        let waiting: std::collections::HashSet<&str> =
+            prompts.iter().map(|p| p.prompt.origin.as_str()).collect();
+        let natural = super::natural_column_widths(stats, &waiting);
+        ColumnLayout::new(width.saturating_sub(2) as usize, natural)
+    }
+
+    fn bg_at(buf: &ratatui::buffer::Buffer, x: usize, y: u16) -> Color {
+        buf[(x as u16, y)].bg
+    }
+
+    #[test]
+    fn a_waiting_module_row_blinks_at_one_hz_and_gaps_share_the_band() {
+        let stats = stats_with(&[("wait", "preprocess"), ("idle", "preprocess")]);
+        let prompts = [prompt_from("wait")];
+        let (width, height) = (140u16, 40u16);
+        let layout = layout_with_prompts(&stats, &prompts, width);
+        let gap_x = 1 + layout.x(Column::Status) - 1;
+
+        let on = super::tests::render_buffer_with_prompts(
+            &mut ModulesWindow::new(),
+            &stats,
+            width,
+            height,
+            &prompts,
+        );
+        let wait_y = module_row_y(&on, &layout, "wait");
+        let idle_y = module_row_y(&on, &layout, "idle");
+        for x in [
+            1 + layout.x(Column::Module),
+            1 + layout.x(Column::Status),
+            gap_x,
+            1 + layout.x(Column::Semver),
+        ] {
+            assert_eq!(
+                bg_at(&on, x, wait_y),
+                Color::DarkGray,
+                "the waiting row's cell at x={x} must be lit"
+            );
+        }
+        assert_ne!(
+            bg_at(&on, 1 + layout.x(Column::Module), idle_y),
+            Color::DarkGray,
+            "a non-waiting row must not blink"
+        );
+    }
+
+    #[test]
+    fn the_prompt_blink_phase_controls_the_band_and_stops_when_resolved() {
+        let stats = stats_with(&[("wait", "preprocess"), ("other", "preprocess")]);
+        let prompts = [prompt_from("wait")];
+        let (width, height) = (140u16, 40u16);
+        let layout = layout_with_prompts(&stats, &prompts, width);
+        let module_x = 1 + layout.x(Column::Module);
+
+        let mut dark_stats = stats.clone();
+        dark_stats.pause_flash_tick = crate::app::AppState::PROMPT_FLASH_TICKS;
+        let dark = super::tests::render_buffer_with_prompts(
+            &mut ModulesWindow::new(),
+            &dark_stats,
+            width,
+            height,
+            &prompts,
+        );
+        let wait_y = module_row_y(&dark, &layout, "wait");
+        assert_ne!(bg_at(&dark, module_x, wait_y), Color::DarkGray);
+
+        let resolved = super::tests::render_buffer_with_prompts(
+            &mut ModulesWindow::new(),
+            &stats,
+            width,
+            height,
+            &[],
+        );
+        let wait_y = module_row_y(&resolved, &layout, "wait");
+        assert_ne!(bg_at(&resolved, module_x, wait_y), Color::DarkGray);
+    }
+
+    #[test]
+    fn two_waiting_modules_blink_together() {
+        let stats = stats_with(&[("a", "preprocess"), ("b", "preprocess")]);
+        let prompts = [prompt_from("a"), prompt_from("b")];
+        let (width, height) = (140u16, 40u16);
+        let layout = layout_with_prompts(&stats, &prompts, width);
+        let buf = super::tests::render_buffer_with_prompts(
+            &mut ModulesWindow::new(),
+            &stats,
+            width,
+            height,
+            &prompts,
+        );
+        for name in ["a", "b"] {
+            let y = module_row_y(&buf, &layout, name);
+            assert_eq!(
+                bg_at(&buf, 1 + layout.x(Column::Module), y),
+                Color::DarkGray,
+                "{name} did not blink with the other waiting module"
+            );
+        }
+    }
+
+    #[test]
+    fn a_selected_waiting_row_stays_cyan_and_its_status_stays_legible() {
+        let stats = stats_with(&[("wait", "preprocess")]);
+        let prompts = [prompt_from("wait")];
+        let (width, height) = (140u16, 40u16);
+        let layout = layout_with_prompts(&stats, &prompts, width);
+        let status_x = 1 + layout.x(Column::Status);
+        let module_row = super::grouped_rows(&stats)
+            .iter()
+            .position(|r| r.kind == super::EntryKind::Module(0))
+            .expect("module row");
+
+        for tick in [0, crate::app::AppState::PROMPT_FLASH_TICKS] {
+            let mut win = ModulesWindow::new();
+            win.selected = module_row;
+            let mut tick_stats = stats.clone();
+            tick_stats.pause_flash_tick = tick;
+            let buf = super::tests::render_buffer_with_prompts(
+                &mut win,
+                &tick_stats,
+                width,
+                height,
+                &prompts,
+            );
+            let y = row_y(&buf, "waiting for prompt");
+            let mut checked = false;
+            for x in status_x..status_x + layout.width(Column::Status) {
+                let cell = &buf[(x as u16, y)];
+                assert_eq!(cell.bg, Color::Cyan, "selection must survive the blink");
+                if cell.symbol() != " " {
+                    assert_ne!(cell.fg, cell.bg, "status text is invisible: {cell:?}");
+                    checked = true;
+                }
+            }
+            assert!(checked, "no status glyph found in the selected row");
+        }
+    }
+
+    #[test]
+    fn the_engine_row_never_blinks_for_a_non_module_prompt_origin() {
+        let stats = stats_with(&[("m0", "preprocess")]);
+        let prompts = [prompt_from("engine-helper")];
+        let (width, height) = (140u16, 40u16);
+        let buf = super::tests::render_buffer_with_prompts(
+            &mut ModulesWindow::new(),
+            &stats,
+            width,
+            height,
+            &prompts,
+        );
+        let y = row_y(&buf, "cockatiel-engine");
+        for x in 0..width {
+            assert_ne!(
+                buf[(x, y)].bg,
+                Color::DarkGray,
+                "the engine row blinked at x={x}"
+            );
+        }
     }
 
     fn dialog_key(code: crossterm::event::KeyCode) -> crossterm::event::KeyEvent {
@@ -6593,12 +6952,10 @@ mod engine_row_tests {
                 .take(layout.width(column))
                 .collect()
         };
-        let cost_row = screen
-            .lines()
-            .find(|l| l.contains("429496"))
-            .expect("the large price");
+        // The cost cell may be truncated at this width, so locate the row by
+        // its status and assert the value still sits in the COST column.
         assert_eq!(
-            cell_at(cost_row, Column::Cost),
+            cell_at(status_row, Column::Cost),
             layout.cell(Column::Cost, &format!("{}p", u32::MAX)),
             "the COST value must be right-aligned in the COST column"
         );
