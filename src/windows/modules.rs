@@ -13,6 +13,9 @@ use crate::app::{PendingPrompt, Window};
 use crate::colors::ColorConfig;
 use crate::db::GlobalStats;
 use crate::hotkeys::{Action, AdoptMode, HotkeyConfig};
+use crate::windows::module_columns::{
+    self, Align, Column, ColumnLayout, COLUMN_COUNT,
+};
 
 /// The engine row's status badge for this frame, if any.
 ///
@@ -369,6 +372,90 @@ fn group_total_ms(stats: &GlobalStats, group: Group) -> f32 {
         .sum()
 }
 
+/// The engine row's end-to-end total: every module's rolling average summed.
+fn engine_total_ms(stats: &GlobalStats) -> f32 {
+    group_total_ms(stats, Group::Adapters)
+        + group_total_ms(stats, Group::PreProcess)
+        + group_total_ms(stats, Group::InProcess)
+        + group_total_ms(stats, Group::PostProcess)
+}
+
+/// The natural width of each module-table column for this frame, measured from
+/// every module row, the engine row and the group headers. Computing it once
+/// per frame keeps the columns from moving as the list scrolls.
+fn natural_column_widths(
+    stats: &GlobalStats,
+    prompts_waiting: &std::collections::HashSet<&str>,
+) -> [usize; COLUMN_COUNT] {
+    let mut natural = [0usize; COLUMN_COUNT];
+    let mut grow = |column: Column, text: &str| {
+        let i = column.index();
+        natural[i] = natural[i].max(module_columns::display_width(text));
+    };
+
+    for module in &stats.module_entries {
+        let status = if prompts_waiting.contains(module.name.as_str()) {
+            "waiting for prompt"
+        } else {
+            module.status.as_str()
+        };
+        grow(Column::Module, &module.name);
+        grow(Column::Status, status);
+        grow(Column::Role, authority_tag(module.authority));
+        let rank = format_rank(module.min_rank);
+        grow(Column::Rank, &rank);
+        let price = format_price(module.price);
+        grow(Column::Cost, &price);
+        grow(Column::Autostart, if module.autostart { "A" } else { "" });
+        let ms = format_ms(module.avg_ms);
+        grow(Column::Time, &ms);
+    }
+
+    grow(Column::Module, "cockatiel-engine");
+    let engine_status = if stats.engine_removed {
+        ENGINE_REMOVED_STATUS
+    } else {
+        stats.engine_status.as_str()
+    };
+    grow(Column::Status, engine_status);
+    let total_ms = engine_total_ms(stats);
+    let total_text = format_ms(Some(total_ms));
+    grow(Column::Time, &total_text);
+
+    for group in PIPELINE_GROUPS {
+        let name = header_label(group);
+        grow(Column::Module, &name);
+        let sum = format_ms(Some(group_total_ms(stats, group)));
+        grow(Column::Time, &sum);
+    }
+
+    // Rate is engine-only; the shared helper makes the header/min floor explicit.
+    natural[Column::Rate.index()] = module_columns::natural_width(
+        Column::Rate,
+        [format_throughput(engine_total_ms(stats))],
+    );
+
+    natural
+}
+
+/// Append `text` at absolute row offset `x`, filling any gap with `gap_style`
+/// first. Every text argument has already been fitted to its column, so the
+/// cursor can only move forward and the line can only end inside the pane.
+fn push_cell_at(
+    spans: &mut Vec<Span<'static>>,
+    cursor: &mut usize,
+    x: usize,
+    gap_style: Style,
+    text: String,
+    style: Style,
+) {
+    if x > *cursor {
+        spans.push(Span::styled(" ".repeat(x - *cursor), gap_style));
+    }
+    *cursor = x + module_columns::display_width(&text);
+    spans.push(Span::styled(text, style));
+}
+
 /// The direction a Shift+arrow moves a module through the pipeline stages.
 ///
 /// Named for the pipeline, not the key: "earlier" (toward pre-process) is what
@@ -385,51 +472,17 @@ pub enum StageDirection {
     Later,
 }
 
-/// The fixed width of the name column in the list, so every module's status
-/// starts on the same x. Wide enough for the longest real module name and for
-/// `cockatiel-engine`; a name that overflows it simply pushes its own status
-/// right rather than being truncated.
-const STATUS_COL: usize = 22;
-
-/// The fixed width of the status column (e.g. `connected`, `offline`,
-/// `waiting for prompt`). Padded so the autostart marker and the ms column
-/// start on the same x on every row.
-const STATUS_TEXT_COL: usize = 12;
-
-/// The fixed width of the autostart column. A module with autostart shows
-/// `A`; one without shows blank. Wide enough for the `AUTOSTART` column header
-/// to sit over its values, with a LEADING SPACE so the marker (and the header)
-/// does not run into the price column beside it — the price is right-aligned,
-/// so without the gap `COST` and `AUTOSTART` collide. Fixed so the ms column
-/// stays put either way.
-const AUTOSTART_COL: usize = 10;
-
-/// The fixed width of the authority-gate tag (`user`/`mod`/`admin`/`owner`)
-/// shown on every module row after the status. The engine row pads to the same
-/// width so the ms column stays aligned across rows.
-const AUTHORITY_TAG_COL: usize = 8;
-
-/// The fixed width of the rank-gate column on every module row. Shows the tier
-/// name for the module's minimum 0-1 rank (blank when there is no rank gate),
-/// so the operator sees the rank requirement at a glance. Wide enough for the
-/// longest built-in tier name (`sapphire`/`emerald`/`diamond`). The engine row
-/// pads to the same width so the ms column stays aligned across rows.
-const RANK_COL: usize = 8;
-
-/// The fixed width of the points-cost column on every module row. Shows the
-/// module's per-use price (`0` = free) so the operator sees at a glance how
-/// much score a user spends to trigger it. Blank for the engine, which has no
-/// gate of its own; the ms column stays aligned across rows.
-const PRICE_COL: usize = 6;
-
-/// The fixed width of the ms column, right-aligned within it so `7.3ms` and
-/// `157.3ms` share a right edge.
-const MS_COL: usize = 9;
-
-/// The fixed width of the engine row's throughput column ("messages/minute"
-/// the engine could sustain without the queue filling). Engine-only: modules
-/// don't have a throughput number.
-const THROUGHPUT_COL: usize = 10;
+/// The authority-gate tag (`user`/`mod`/`admin`/`owner`) shown on every module
+/// row after the status. A value outside the known gate levels reads as the
+/// least-privileged tag, exactly as the row always rendered it.
+fn authority_tag(authority: u32) -> &'static str {
+    match authority {
+        3 => "owner",
+        2 => "admin",
+        1 => "mod",
+        _ => "user",
+    }
+}
 
 /// Clamp a stored selection into a list of `total` rows.
 pub fn clamp_selected(selected: usize, total: usize) -> usize {
@@ -2595,22 +2648,20 @@ impl Window for ModulesWindow {
         );
         let inner = hotkey.content;
 
-        // Column header, so a new operator can read the list at a glance. It
-        // names the columns every row below fills, using the SAME fixed widths
-        // as the rows so each label sits over its column. Fixed — it does not
-        // scroll with the list.
-        let header = format!(
-            "  {:<nw$}{:<sw$} {:<aw$} {:<rw$}{:>pw$}{:<asw$}{:>mw$}{:>tw$}",
-            "MODULE", "STATUS", "ROLE", "RANK", "COST", " AUTOSTART", "TIME", "RATE",
-            nw = STATUS_COL,
-            sw = STATUS_TEXT_COL,
-            aw = AUTHORITY_TAG_COL,
-            rw = RANK_COL,
-            pw = PRICE_COL,
-            asw = AUTOSTART_COL,
-            mw = MS_COL,
-            tw = THROUGHPUT_COL,
-        );
+        // Modules that currently have an unanswered prompt waiting. Resolved
+        // before the header because a waiting module's longer status must be
+        // counted in the natural column widths for this frame.
+        let prompts_waiting: std::collections::HashSet<&str> =
+            prompts.iter().map(|p| p.prompt.origin.as_str()).collect();
+
+        // Column widths for this frame: computed once from every module, the
+        // engine row and the group headers, then allocated to the pane. The
+        // header and every row below share the same layout, so labels sit over
+        // their values and no row can push past the pane edge.
+        let natural = natural_column_widths(stats, &prompts_waiting);
+        let columns = ColumnLayout::new(inner.width as usize, natural);
+        debug_assert!(columns.used() <= inner.width as usize);
+        let header = columns.header_line();
         Line::from(Span::styled(
             header,
             Style::default().fg(Color::DarkGray).add_modifier(Modifier::BOLD),
@@ -2652,10 +2703,6 @@ impl Window for ModulesWindow {
         // needs the scroll to carry across frames.
         self.scroll = scroll_for(selected_line, self.scroll, available_lines, lines.len());
         let scroll = self.scroll;
-
-        // Modules that currently have an unanswered prompt waiting.
-        let prompts_waiting: std::collections::HashSet<&str> =
-            prompts.iter().map(|p| p.prompt.origin.as_str()).collect();
 
         let mut rendered_rows: HashMap<String, u16> = HashMap::new();
         for line in &lines[scroll..] {
@@ -2703,34 +2750,40 @@ impl Window for ModulesWindow {
                             } else {
                                 format_ms(Some(sum_ms))
                             };
-                            // Blank fill to the ms column, whose start includes
-                            // the same 2-space row indent + the authority tag a
-                            // module row has (the header label carries the
-                            // indent too).
-                            let ms_start = 2 + STATUS_COL + STATUS_TEXT_COL + AUTHORITY_TAG_COL + 1 + RANK_COL + 1 + PRICE_COL + AUTOSTART_COL;
-                            let pad = ms_start.saturating_sub(header_name.len());
+                            // The group name fills everything left of TIME; the
+                            // stage's ms sum is right-aligned in the TIME cell.
+                            let (name_x, name_width) = columns.header_name_span();
                             let header_style = if is_selected {
                                 row_style
                             } else {
                                 Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)
                             };
-                            (
-                                Line::from(vec![
-                                    Span::styled(
-                                        format!("{header_name}{}", " ".repeat(pad)),
-                                        header_style,
-                                    ),
-                                    Span::styled(
-                                        format!("{:>width$}", ms_text, width = MS_COL),
-                                        if is_selected {
-                                            row_style
-                                        } else {
-                                            Style::default().fg(ms_color(Some(sum_ms)))
-                                        },
-                                    ),
-                                ]),
-                                None,
-                            )
+                            let mut spans = Vec::new();
+                            let mut cursor = 0usize;
+                            push_cell_at(
+                                &mut spans,
+                                &mut cursor,
+                                name_x,
+                                row_style,
+                                module_columns::fit(&header_name, name_width, Align::Left),
+                                header_style,
+                            );
+                            if columns.is_visible(Column::Time) {
+                                let time_style = if is_selected {
+                                    row_style
+                                } else {
+                                    Style::default().fg(ms_color(Some(sum_ms)))
+                                };
+                                push_cell_at(
+                                    &mut spans,
+                                    &mut cursor,
+                                    columns.x(Column::Time),
+                                    row_style,
+                                    columns.cell(Column::Time, &ms_text),
+                                    time_style,
+                                );
+                            }
+                            (Line::from(spans), None)
                         }
                         EntryKind::Engine => {
                             // The engine is a different KIND of thing from a
@@ -2760,42 +2813,8 @@ impl Window for ModulesWindow {
                             } else {
                                 stats.engine_status.as_str()
                             };
-                            let mut spans = vec![
-                                Span::styled(
-                                    format!("  {:<width$}", "cockatiel-engine", width = STATUS_COL),
-                                    row_style
-                                        .fg(if is_selected { Color::Black } else { Color::White }),
-                                ),
-                                Span::styled(
-                                    format!("{:<width$}", status_text, width = STATUS_TEXT_COL),
-                                    row_style
-                                        .fg(if is_selected { Color::Black } else { engine_status_color }),
-                                ),
-                                // The engine has no authority tag of its own;
-                                // pad to the same width so the ms column aligns.
-                                Span::styled(
-                                    format!("{:<width$}", "", width = AUTHORITY_TAG_COL + 1),
-                                    row_style,
-                                ),
-                                // The engine has no rank gate either; pad the
-                                // rank column so the ms column stays aligned.
-                                Span::styled(
-                                    format!("{:<width$}", "", width = RANK_COL + 1),
-                                    row_style,
-                                ),
-                            ];
-                            // Flashing PAUSED, placed in the space where the
-                            // autostart marker would sit on a module row (the
-                            // engine has no autostart column of its own), so
-                            // the ms column stays fixed. Uses the same
-                            // warning-but-not-broken colour as the NEAR-LIMIT
-                            // row below rather than a hard red: a held pipeline
-                            // is the engine working as designed, not a fault.
-                            // BLOCKED (a missing timeline/user DB) outranks
-                            // PAUSED; both are the engine deliberately holding
-                            // dispatch. The badge's wording says whether the
-                            // engine will open the gate by itself once the block
-                            // clears.
+                            let total_ms = engine_total_ms(stats);
+                            let total_text = format_ms(Some(total_ms));
                             let badge = engine_badge(
                                 engine_live,
                                 stats.pipeline_paused,
@@ -2803,66 +2822,90 @@ impl Window for ModulesWindow {
                                 stats.resume_when_unblocked,
                                 crate::app::AppState::pause_flash_on(stats.pause_flash_tick),
                             );
-                            // The engine's total: the sum of every module's
-                            // rolling average, right-aligned in the same fixed
-                            // ms column (absolute x = the module rows' ms
-                            // column) so the value lines up under the group
-                            // headers' totals.
-                            let total_ms = group_total_ms(stats, Group::Adapters)
-                                + group_total_ms(stats, Group::PreProcess)
-                                + group_total_ms(stats, Group::InProcess)
-                                + group_total_ms(stats, Group::PostProcess);
-                            let total_text = format_ms(Some(total_ms));
-                            let indent = 2;
-                            // Matches the module rows: name + status + authority
-                            // tag (+leading space) + price + autostart, then the ms col.
-                            let ms_start = indent + STATUS_COL + STATUS_TEXT_COL + AUTHORITY_TAG_COL + 1 + RANK_COL + 1 + PRICE_COL + AUTOSTART_COL;
-                            let ms_right = ms_start + MS_COL;
-                            // Everything rendered so far: name + status. The
-                            // badge (if any) then the ms must end at `ms_right`.
-                            let rendered: usize = spans.iter().map(|s| s.content.chars().count()).sum();
-                            let mut gap = ms_start.saturating_sub(rendered);
-                            // The badge consumes gap space; if it overflows the
-                            // autostart column the ms still right-aligns to the
-                            // fixed right edge.
-                            if let Some(badge) = badge {
-                                // BLOCKED is a fault (red); PAUSED is the engine
-                                // working as designed (warning colour).
-                                let badge_color = if stats.blocked_reason.is_some() {
-                                    Color::Red
-                                } else {
-                                    colors.status_color("stopped")
-                                };
-                                spans.push(Span::styled(
-                                    format!("{badge:>width$}", width = gap.saturating_add(badge.len())),
-                                    row_style
-                                        .fg(if is_selected { Color::Black } else { badge_color })
-                                        .add_modifier(Modifier::BOLD),
-                                ));
-                                gap = 0;
+                            let mut spans = Vec::new();
+                            let mut cursor = 0usize;
+                            if columns.is_visible(Column::Module) {
+                                push_cell_at(
+                                    &mut spans,
+                                    &mut cursor,
+                                    columns.x(Column::Module),
+                                    row_style,
+                                    columns.cell(Column::Module, "cockatiel-engine"),
+                                    row_style.fg(if is_selected {
+                                        Color::Black
+                                    } else {
+                                        Color::White
+                                    }),
+                                );
                             }
-                            let rendered: usize = spans.iter().map(|s| s.content.chars().count()).sum();
-                            let before_ms = ms_right
-                                .saturating_sub(rendered)
-                                .saturating_sub(total_text.len())
-                                .max(1);
-                            spans.push(Span::styled(
-                                format!("{}{}", " ".repeat(before_ms), total_text),
-                                row_style.fg(if is_selected { Color::Black } else { ms_color(Some(total_ms)) }),
-                            ));
-                            // Messages/minute the engine could sustain at this
-                            // latency before the queue fills — the inverse of
-                            // the total ms, in its own fixed column beside it.
-                            let throughput = format_throughput(total_ms);
-                            if !throughput.is_empty() {
-                                spans.push(Span::styled(
-                                    format!("{:>width$}", throughput, width = THROUGHPUT_COL),
+                            if columns.is_visible(Column::Status) {
+                                push_cell_at(
+                                    &mut spans,
+                                    &mut cursor,
+                                    columns.x(Column::Status),
+                                    row_style,
+                                    columns.cell(Column::Status, status_text),
+                                    row_style.fg(if is_selected {
+                                        Color::Black
+                                    } else {
+                                        engine_status_color
+                                    }),
+                                );
+                            }
+                            // Flashing PAUSED/BLOCKED in the space between
+                            // STATUS and TIME, truncated to whatever that span
+                            // is once the columns have been allocated. BLOCKED
+                            // (a fault) is red; PAUSED (a live gate doing its
+                            // job) uses the stopped colour.
+                            if let Some(badge) = badge {
+                                let (badge_x, badge_width) =
+                                    columns.span_between(Column::Status, Column::Time);
+                                if badge_width > 0 {
+                                    let badge_color = if stats.blocked_reason.is_some() {
+                                        Color::Red
+                                    } else {
+                                        colors.status_color("stopped")
+                                    };
+                                    push_cell_at(
+                                        &mut spans,
+                                        &mut cursor,
+                                        badge_x,
+                                        row_style,
+                                        module_columns::fit(&badge, badge_width, Align::Right),
+                                        row_style
+                                            .fg(if is_selected { Color::Black } else { badge_color })
+                                            .add_modifier(Modifier::BOLD),
+                                    );
+                                }
+                            }
+                            if columns.is_visible(Column::Time) {
+                                push_cell_at(
+                                    &mut spans,
+                                    &mut cursor,
+                                    columns.x(Column::Time),
+                                    row_style,
+                                    columns.cell(Column::Time, &total_text),
+                                    row_style.fg(if is_selected {
+                                        Color::Black
+                                    } else {
+                                        ms_color(Some(total_ms))
+                                    }),
+                                );
+                            }
+                            if columns.is_visible(Column::Rate) {
+                                let throughput = format_throughput(total_ms);
+                                push_cell_at(
+                                    &mut spans,
+                                    &mut cursor,
+                                    columns.x(Column::Rate),
+                                    row_style,
+                                    columns.cell(Column::Rate, &throughput),
                                     row_style.fg(if is_selected {
                                         Color::Black
                                     } else {
                                         Color::Cyan
                                     }),
-                                ));
+                                );
                             }
                             (Line::from(spans), None)
                         }
@@ -2884,85 +2927,83 @@ impl Window for ModulesWindow {
                             } else {
                                 Style::default()
                             };
-                            // Left: name + status, both fixed-width so the autostart marker and the
-                            // rolling average ms each land in their own column
-                            // on every row.
-                            let mut spans = vec![
-                                Span::styled(
-                                    format!("  {:<width$}", module.name, width = STATUS_COL),
-                                    row_style
-                                        .fg(if is_selected { Color::Black } else { Color::White }),
-                                ),
-                                Span::styled(
-                                    format!("{:<width$}", status_text, width = STATUS_TEXT_COL),
-                                    row_style.fg(status_color),
-                                ),
-                            ];
-                            // Authority gate tag (from the manifest): user/mod/
-                            // admin/owner. Shown after the status so the operator
-                            // sees the module's permission gate at a glance.
-                            let authority_tag = match module.authority {
-                                3 => "owner",
-                                2 => "admin",
-                                1 => "mod",
-                                _ => "user",
-                            };
-                            spans.push(Span::styled(
-                                format!(" {:<width$}", authority_tag, width = AUTHORITY_TAG_COL),
-                                row_style.fg(if is_selected {
-                                    Color::Black
-                                } else {
-                                    Color::Magenta
-                                }),
-                            ));
-                            // Rank gate (from the manifest): the minimum tier a
-                            // user needs for the module to run on their message.
-                            // Blank when there is no rank requirement, so the
-                            // column only lights up for rank-gated modules.
-                            spans.push(Span::styled(
-                                format!(" {:<width$}", format_rank(module.min_rank), width = RANK_COL),
-                                row_style.fg(if is_selected {
-                                    Color::Black
-                                } else {
-                                    Color::Yellow
-                                }),
-                            ));
-                            // Points cost (from the manifest): what a user's
-                            // score is charged when the module runs on their
-                            // message. `0` = free. Shown right-aligned after the
-                            // authority tag so the price column is fixed and the
-                            // autostart + ms columns stay put.
-                            spans.push(Span::styled(
-                                format!("{:>width$}", format_price(module.price), width = PRICE_COL),
-                                row_style.fg(if is_selected {
-                                    Color::Black
-                                } else {
-                                    Color::DarkGray
-                                }),
-                            ));
-                            // Autostart marker: `A` for a module set to start
-                            // automatically, blank otherwise — a fixed column
-                            // so the ms never shifts.
-                            let autostart_text = if module.autostart { " A" } else { "" };
-                            spans.push(Span::styled(
-                                format!("{:<width$}", autostart_text, width = AUTOSTART_COL),
-                                row_style.fg(if is_selected {
-                                    Color::Black
-                                } else {
-                                    Color::DarkGray
-                                }),
-                            ));
-                            // The rolling average ms, right-aligned in its fixed column, coloured by
-                            // latency band.
-                            let ms_text = format_ms(module.avg_ms);
-                            spans.push(Span::styled(
-                                format!("{:>width$}", ms_text, width = MS_COL),
-                                row_style.fg(if is_selected {
-                                    Color::Black
-                                } else {
-                                    ms_color(module.avg_ms)
-                                }),
-                            ));
+                            // Every cell is fitted to its allocated column, so
+                            // a long name/status/tier/price truncates with `…`
+                            // instead of moving the columns after it.
+                            let mut spans = Vec::new();
+                            let mut cursor = 0usize;
+                            for (column, x, _) in columns.columns() {
+                                let (text, style) = match column {
+                                    Column::Module => (
+                                        module.name.clone(),
+                                        row_style.fg(if is_selected {
+                                            Color::Black
+                                        } else {
+                                            Color::White
+                                        }),
+                                    ),
+                                    Column::Status => (
+                                        status_text.to_string(),
+                                        row_style.fg(status_color),
+                                    ),
+                                    Column::Role => (
+                                        authority_tag(module.authority).to_string(),
+                                        row_style.fg(if is_selected {
+                                            Color::Black
+                                        } else {
+                                            Color::Magenta
+                                        }),
+                                    ),
+                                    Column::Rank => (
+                                        format_rank(module.min_rank),
+                                        row_style.fg(if is_selected {
+                                            Color::Black
+                                        } else {
+                                            Color::Yellow
+                                        }),
+                                    ),
+                                    Column::Cost => (
+                                        format_price(module.price),
+                                        row_style.fg(if is_selected {
+                                            Color::Black
+                                        } else {
+                                            Color::DarkGray
+                                        }),
+                                    ),
+                                    Column::Autostart => (
+                                        if module.autostart { "A" } else { "" }.to_string(),
+                                        row_style.fg(if is_selected {
+                                            Color::Black
+                                        } else {
+                                            Color::DarkGray
+                                        }),
+                                    ),
+                                    Column::Time => (
+                                        format_ms(module.avg_ms),
+                                        row_style.fg(if is_selected {
+                                            Color::Black
+                                        } else {
+                                            ms_color(module.avg_ms)
+                                        }),
+                                    ),
+                                    Column::Rate => (
+                                        String::new(),
+                                        row_style.fg(if is_selected {
+                                            Color::Black
+                                        } else {
+                                            Color::DarkGray
+                                        }),
+                                    ),
+                                };
+                                push_cell_at(
+                                    &mut spans,
+                                    &mut cursor,
+                                    x,
+                                    row_style,
+                                    columns.cell(column, &text),
+                                    style,
+                                );
+                            }
                             (
                                 Line::from(spans),
                                 Some(module.name.clone()),
@@ -4847,9 +4888,25 @@ mod engine_row_tests {
     use super::{
         clamp_selected, scroll_for, next_selectable, grouped_rows, grouped_lines,
         grouped_selected_line, GroupedLine, GroupedRow, Group, EntryKind, header_label,
-        StageDirection, ENGINE_REMOVED_STATUS, ENGINE_ROW, ENGINE_ROW_LABEL, STATUS_COL, Reload,
+        StageDirection, ENGINE_REMOVED_STATUS, ENGINE_ROW, ENGINE_ROW_LABEL, Reload,
         ENGINE_CONFIG_KEYS, ms_color, format_throughput,
     };
+    use crate::windows::module_columns::{self, Column, ColumnLayout};
+
+    /// The column layout the window uses at this render width. The tests derive
+    /// column positions from it instead of hard-coding the old fixed widths.
+    fn layout_for(stats: &GlobalStats, width: u16) -> ColumnLayout {
+        let prompts = std::collections::HashSet::new();
+        let natural = super::natural_column_widths(stats, &prompts);
+        ColumnLayout::new(width.saturating_sub(2) as usize, natural)
+    }
+
+    /// The byte index just past the TIME cell in a rendered line, accounting
+    /// for the left border glyph's three UTF-8 bytes.
+    fn ms_column_end(stats: &GlobalStats, width: u16) -> usize {
+        let layout = layout_for(stats, width);
+        3 + layout.x(Column::Time) + layout.width(Column::Time)
+    }
     use crate::app::{ConfigTarget, Window};
     use crate::db::GlobalStats;
     use crate::hotkeys::{default_hotkeys, Action};
@@ -5845,8 +5902,8 @@ mod engine_row_tests {
 
     /// Every module's status (and the engine's) starts at the same x, so the
     /// status column reads as one vertical line instead of ragged text. The
-    /// name column width is `STATUS_COL`; the engine row is padded to the same
-    /// width so its status lines up with the modules below it.
+    /// name column comes from the shared layout helper; the engine row uses the
+    /// same offsets so its status lines up with the modules below it.
     #[test]
     fn the_status_column_is_aligned_across_all_rows() {
         let mut w = super::ModulesWindow::new();
@@ -5857,9 +5914,10 @@ mod engine_row_tests {
         ]);
         stats.engine_status = "connected".to_string();
         let screen = super::tests::render(&mut w, &stats, 120, 24);
-        // The status column: the window's left border (`│`, 3 UTF-8 bytes) +
-        // the 2-space row indent + the fixed-width name column.
-        let status_at = 3 + 2 + STATUS_COL;
+        // The status column: the left border `│` (3 UTF-8 bytes) plus the
+        // layout's absolute offset for STATUS.
+        let layout = layout_for(&stats, 120);
+        let status_at = 3 + layout.x(Column::Status);
         for needle in ["cockatiel-engine", "discord-adapter", "clip", "banned-words-manager"] {
             let line = screen
                 .lines()
@@ -5979,14 +6037,19 @@ mod engine_row_tests {
                 .unwrap_or_else(|| panic!("{needle} missing:\n{screen2}"))
         };
         assert_eq!(
-            ms_end_in(&line2("tts-service")),
-            ms_end_in(&line2("banned-words")),
+            ms_end_in(&stats, line2("tts-service")),
+            ms_end_in(&stats, line2("banned-words")),
             "both rows must end at the same fixed ms column"
         );
     }
 
-    fn ms_end_in(line: &str) -> usize {
+    fn ms_end_in(stats: &GlobalStats, line: &str) -> usize {
         let ms = "4.2ms";
+        assert_eq!(
+            line.find(ms).unwrap() + ms.len(),
+            ms_column_end(stats, 120),
+            "the ms must end in the TIME column: {line:?}"
+        );
         line.find(ms).unwrap() + ms.len()
     }
 
@@ -6036,13 +6099,13 @@ mod engine_row_tests {
         );
         // The rank column is fixed, so every row's ms still ends at the same x.
         assert_eq!(
-            ms_end_in(&line("tts-service")),
-            ms_end_in(&line("banned-words")),
+            ms_end_in(&stats, line("tts-service")),
+            ms_end_in(&stats, line("banned-words")),
             "a rank value must not shift the ms column"
         );
         assert_eq!(
-            ms_end_in(&line("language-constrainer")),
-            ms_end_in(&line("banned-words"))
+            ms_end_in(&stats, line("language-constrainer")),
+            ms_end_in(&stats, line("banned-words"))
         );
     }
 
@@ -6445,13 +6508,192 @@ mod engine_row_tests {
         }
     }
 
+    // ── column allocation ───────────────────────────────────────────────
 
+    /// The regression: a module pane at a 120-column terminal is about 82
+    /// cells wide. Long names, `waiting for prompt`, a long tier, a huge price
+    /// and a tiny average used to push the later columns off the edge. Every
+    /// row must now stay inside the pane, with headers still over their values.
+    #[test]
+    fn a_narrow_pane_never_shifts_or_clips_the_module_table() {
+        const NAME: &str = "long-module-name-over-22-chars";
+        let mut stats = stats_with(&[(NAME, "inprocess"), ("clip", "preprocess")]);
+        stats.engine_status = "connected".to_string();
+        let module = stats
+            .module_entries
+            .iter_mut()
+            .find(|m| m.name == NAME)
+            .unwrap();
+        module.status = "waiting for prompt".to_string();
+        module.min_rank = 0.7;
+        module.price = u32::MAX;
+        module.avg_ms = Some(0.4);
 
+        let width = 84u16;
+        let inner = width.saturating_sub(2) as usize;
+        let layout = layout_for(&stats, width);
+        assert!(
+            layout.used() <= inner,
+            "the table allocated {} cells into a {inner}-cell pane",
+            layout.used()
+        );
 
+        let screen = super::tests::render(&mut super::ModulesWindow::new(), &stats, width, 40);
+        for line in screen.lines() {
+            let content: String = line.chars().skip(1).take(inner).collect();
+            assert!(
+                module_columns::display_width(content.trim_end()) <= inner,
+                "a rendered row exceeded the {inner}-cell pane: {line:?}"
+            );
+        }
 
+        let header = screen
+            .lines()
+            .find(|l| l.contains("STATUS"))
+            .expect("the STATUS header");
+        let status_row = screen
+            .lines()
+            .find(|l| l.contains("waiting"))
+            .expect("the waiting status");
+        // Byte indices are misleading here (the truncation ellipsis is
+        // multi-byte), so compare display-cell positions instead.
+        let cells_before = |line: &str, needle: &str| {
+            let at = line.find(needle).unwrap_or_else(|| panic!("{needle:?} missing: {line:?}"));
+            module_columns::display_width(&line[..at])
+        };
+        assert_eq!(
+            cells_before(header, "STATUS"),
+            cells_before(status_row, "waiting"),
+            "the STATUS header and the status value must start at the same x"
+        );
+        let tier = crate::rank_chart::chart().name_for_rank(0.7).to_string();
+        let rank_needle: String = if module_columns::display_width(&tier)
+            > layout.width(Column::Rank)
+        {
+            tier.chars()
+                .take(layout.width(Column::Rank).saturating_sub(1))
+                .collect()
+        } else {
+            tier
+        };
+        assert!(!rank_needle.is_empty(), "the chosen rank tier must be visible");
+        let rank_row = screen
+            .lines()
+            .find(|l| l.contains(&rank_needle))
+            .unwrap_or_else(|| panic!("the rank tier {rank_needle:?} is missing"));
+        assert_eq!(
+            cells_before(header, "RANK"),
+            cells_before(rank_row, &rank_needle),
+            "the RANK header and the tier value must start at the same x"
+        );
+        // Right-aligned values sit in exactly the cell their header sits in.
+        let cell_at = |line: &str, column: Column| -> String {
+            line.chars()
+                .skip(1 + layout.x(column))
+                .take(layout.width(column))
+                .collect()
+        };
+        let cost_row = screen
+            .lines()
+            .find(|l| l.contains("429496"))
+            .expect("the large price");
+        assert_eq!(
+            cell_at(cost_row, Column::Cost),
+            layout.cell(Column::Cost, &format!("{}p", u32::MAX)),
+            "the COST value must be right-aligned in the COST column"
+        );
+        let time_row = screen
+            .lines()
+            .find(|l| l.contains("<1ms"))
+            .expect("the tiny average");
+        assert_eq!(
+            cell_at(time_row, Column::Time),
+            layout.cell(Column::Time, "<1ms"),
+            "the TIME value must be right-aligned in the TIME column"
+        );
+    }
 
+    /// On a wide pane the spare cells are handed out: the table fills the pane
+    /// and every column is wider than its natural/header width.
+    #[test]
+    fn a_wide_pane_expands_every_column() {
+        let mut stats = stats_with(&[("clip", "preprocess")]);
+        stats.engine_status = "connected".to_string();
+        let width = 142u16;
+        let inner = width.saturating_sub(2) as usize;
+        let prompts = std::collections::HashSet::new();
+        let natural = super::natural_column_widths(&stats, &prompts);
+        let layout = layout_for(&stats, width);
+        assert_eq!(layout.used(), inner, "the table must fill the wide pane");
+        for column in Column::ALL {
+            assert!(layout.is_visible(column));
+            let floor = natural[column.index()].max(module_columns::min_width(column));
+            assert!(
+                layout.width(column) > floor,
+                "{column:?} did not receive spare width ({} <= {floor})",
+                layout.width(column)
+            );
+        }
+        assert_eq!(
+            module_columns::display_width(&layout.header_line()),
+            inner,
+            "the header must span the allocated table"
+        );
+        let screen = super::tests::render(&mut super::ModulesWindow::new(), &stats, width, 30);
+        for line in screen.lines() {
+            let content: String = line.chars().skip(1).take(inner).collect();
+            assert!(module_columns::display_width(content.trim_end()) <= inner);
+        }
+    }
 
+    /// Alignment is measured in terminal cells, not chars: a CJK module name
+    /// is twice as wide as its char count, and the status still lines up.
+    #[test]
+    fn fullwidth_names_align_by_display_cells() {
+        let name = "音声モジュール";
+        let mut stats = stats_with(&[(name, "preprocess")]);
+        stats.engine_status = "connected".to_string();
+        let width = 120u16;
+        let layout = layout_for(&stats, width);
+        assert!(
+            layout.width(Column::Module) >= module_columns::display_width(name),
+            "the module column must fit the fullwidth name"
+        );
+        let screen = super::tests::render(&mut super::ModulesWindow::new(), &stats, width, 30);
+        let cells_before = |line: &str, needle: &str| {
+            let at = line.find(needle).unwrap_or_else(|| panic!("{needle:?} missing: {line:?}"));
+            module_columns::display_width(&line[..at])
+        };
+        let header = screen.lines().find(|l| l.contains("STATUS")).unwrap();
+        let row = screen.lines().find(|l| l.contains("connected")).unwrap();
+        assert_eq!(
+            cells_before(header, "STATUS"),
+            cells_before(row, "connected"),
+            "the CJK name must not move the status column"
+        );
+        assert_eq!(
+            cells_before(row, "connected"),
+            1 + layout.x(Column::Status),
+            "status must start at the layout's cell offset after the border"
+        );
+    }
 
+    /// Absurdly narrow panes must not panic or write outside their rect; the
+    /// helper simply drops columns until what remains fits.
+    #[test]
+    fn tiny_panes_drop_columns_without_panicking() {
+        let mut stats = stats_with(&[("long-module-name-over-22-chars", "preprocess")]);
+        stats.engine_status = "connected".to_string();
+        for width in [0u16, 1, 2, 12] {
+            let _ = super::tests::render(&mut super::ModulesWindow::new(), &stats, width, 8);
+            let layout = layout_for(&stats, width);
+            assert!(
+                layout.used() <= width.saturating_sub(2) as usize,
+                "width {width}: allocated {} cells",
+                layout.used()
+            );
+        }
+    }
 }
 
 #[cfg(test)]

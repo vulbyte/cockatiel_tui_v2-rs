@@ -8,6 +8,7 @@ pub mod user_management;
 pub mod stream_manager;
 pub mod audit;
 pub mod hotkey_wrap;
+pub mod module_columns;
 
 pub use logo::LogoWindow;
 pub use log::LogWindow;

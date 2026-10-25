@@ -151,6 +151,11 @@ pub struct GlobalStats {
     pub db_size_mb: f32,
     pub db_target_mb: u64,
     pub engine_status: String,
+    /// The connected engine's crate version and git commit, from its one-shot
+    /// `engine_info` response. Empty until the engine reports them (or after
+    /// the engine is forgotten).
+    pub engine_version: String,
+    pub engine_git_commit: String,
     /// The operator removed the engine from this TUI (`Action::RemoveEngine`).
     ///
     /// NOT the same as `connected: false`, and it has to be a separate fact: a
@@ -251,6 +256,8 @@ impl Default for GlobalStats {
             db_size_mb: 0.0,
             db_target_mb: 50,
             engine_status: "disconnected".to_string(),
+            engine_version: String::new(),
+            engine_git_commit: String::new(),
             engine_removed: false,
             module_entries: Vec::new(),
             modules_configured: 0,
@@ -365,6 +372,26 @@ pub fn update_stats_from_query(stats: &mut GlobalStats, query_id: &str, result: 
                 .get("timeline_db_target_mb")
                 .and_then(|b| b.as_u64())
                 .unwrap_or(stats.db_target_mb);
+        }
+        return;
+    }
+    // engine_info is the one-shot build identity read on every (re)connect.
+    // Absent fields stay empty rather than guessing; the logo window renders
+    // `Engine: unknown` until a version arrives.
+    if query_id == "engine_info" {
+        if result.success {
+            if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&result.result_blob) {
+                stats.engine_version = v
+                    .get("version")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                stats.engine_git_commit = v
+                    .get("git_commit")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string();
+            }
         }
         return;
     }
@@ -1116,6 +1143,50 @@ mod tests {
         assert!(stats.modules_ready);
     }
 
+    #[test]
+    fn engine_info_fills_the_engine_version_and_commit() {
+        let mut stats = GlobalStats::default();
+        let result = DatabaseQueryResult {
+            query_id: "engine_info".to_string(),
+            success: true,
+            error: String::new(),
+            result_blob: br#"{"port":9734,"pin":42,"version":"0.1.0","git_commit":"abc1234"}"#.to_vec(),
+        };
+        update_stats_from_query(&mut stats, "engine_info", &result);
+        assert_eq!(stats.engine_version, "0.1.0");
+        assert_eq!(stats.engine_git_commit, "abc1234");
+
+        // An absent key leaves the previous value alone? No: the response is a
+        // complete snapshot, so a missing field means "not reported" and must
+        // not resurrect a stale version from an older connection.
+        let partial = DatabaseQueryResult {
+            query_id: "engine_info".to_string(),
+            success: true,
+            error: String::new(),
+            result_blob: br#"{"port":9734}"#.to_vec(),
+        };
+        update_stats_from_query(&mut stats, "engine_info", &partial);
+        assert!(stats.engine_version.is_empty());
+        assert!(stats.engine_git_commit.is_empty());
+
+        // A failed read changes nothing; the logo keeps the last good identity
+        // until a successful response or `forget_engine` clears it.
+        let mut stats = GlobalStats {
+            engine_version: "0.1.0".into(),
+            engine_git_commit: "abc1234".into(),
+            ..Default::default()
+        };
+        let failed = DatabaseQueryResult {
+            query_id: "engine_info".to_string(),
+            success: false,
+            error: "boom".into(),
+            result_blob: Vec::new(),
+        };
+        update_stats_from_query(&mut stats, "engine_info", &failed);
+        assert_eq!(stats.engine_version, "0.1.0");
+        assert_eq!(stats.engine_git_commit, "abc1234");
+    }
+
     fn db_status_result(blob: &str) -> DatabaseQueryResult {
         DatabaseQueryResult {
             query_id: "db_status".to_string(),
@@ -1356,6 +1427,8 @@ mod tests {
             db_size_mb: 12.5,
             db_target_mb: 99,
             engine_status: "connected".to_string(),
+            engine_version: "0.1.0".to_string(),
+            engine_git_commit: "abc1234".to_string(),
             module_entries: vec![ModuleStatus {
                 name: "m0".into(),
                 description: String::new(),
@@ -1390,6 +1463,9 @@ mod tests {
         // Not a live-looking status, and the gate is back to the safe default
         // rather than frozen at whatever the last poll said.
         assert_ne!(stats.engine_status, "connected");
+        // The build identity belongs to that engine too.
+        assert!(stats.engine_version.is_empty());
+        assert!(stats.engine_git_commit.is_empty());
         assert!(stats.pipeline_paused, "a forgotten engine leaves no belief about the gate");
         // Every engine-reported statistic.
         assert!(stats.module_entries.is_empty());

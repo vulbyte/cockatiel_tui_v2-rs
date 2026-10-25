@@ -24,6 +24,46 @@ const LOGO: &str = r#"
 cockatiel
    -by vulbyte"#;
 
+/// The build identity shown under the connection details: this TUI's own
+/// semver + git commit (always, stamped by `build.rs`), and the connected
+/// engine's once it has answered `engine_info`. Pure so the wording/values can
+/// be asserted without rendering a terminal.
+fn version_lines(stats: &GlobalStats) -> Vec<Line<'static>> {
+    let mut lines = vec![Line::from(vec![
+        Span::styled("  TUI:    ", Style::default().fg(Color::DarkGray)),
+        Span::styled(
+            format!(
+                "v{} ({})",
+                env!("CARGO_PKG_VERSION"),
+                env!("COCKATIEL_TUI_GIT_HASH")
+            ),
+            Style::default().fg(Color::White),
+        ),
+    ])];
+
+    if stats.engine_version.is_empty() {
+        lines.push(Line::from(vec![
+            Span::styled("  Engine: ", Style::default().fg(Color::DarkGray)),
+            Span::styled("unknown", Style::default().fg(Color::DarkGray)),
+        ]));
+    } else {
+        let commit = if stats.engine_git_commit.is_empty() {
+            "unknown"
+        } else {
+            stats.engine_git_commit.as_str()
+        };
+        lines.push(Line::from(vec![
+            Span::styled("  Engine: ", Style::default().fg(Color::DarkGray)),
+            Span::styled(
+                format!("v{} ({})", stats.engine_version, commit),
+                Style::default().fg(Color::White),
+            ),
+        ]));
+    }
+
+    lines
+}
+
 pub struct LogoWindow;
 
 impl Window for LogoWindow {
@@ -57,6 +97,10 @@ impl Window for LogoWindow {
             Span::styled("  Total commands:  ", Style::default().fg(Color::DarkGray)),
             Span::styled(format!("{}", stats.total_commands), Style::default().fg(Color::White)),
         ]));
+
+        // Build identity: TUI always, engine once it has reported.
+        lines.push(Line::from(""));
+        lines.extend(version_lines(stats));
 
         // Connection info
         if !stats.connection.ip.is_empty() {
@@ -95,5 +139,59 @@ impl Window for LogoWindow {
             crossterm::event::KeyCode::Char('w') => Some(Action::PopOut("logo".to_string())),
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text(lines: &[Line]) -> String {
+        lines
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn version_lines_name_the_tui_and_the_engine_build() {
+        let stats = GlobalStats::default();
+        let rendered = text(&version_lines(&stats));
+        assert!(
+            rendered.contains(&format!("v{}", env!("CARGO_PKG_VERSION"))),
+            "the TUI semver must always be shown: {rendered}"
+        );
+        assert!(
+            rendered.contains(env!("COCKATIEL_TUI_GIT_HASH")),
+            "the TUI git commit must always be shown: {rendered}"
+        );
+        assert!(
+            rendered.contains("Engine: unknown"),
+            "an engine that has not reported yet falls back to unknown: {rendered}"
+        );
+
+        let populated = GlobalStats {
+            engine_version: "1.2.3".into(),
+            engine_git_commit: "deadbee".into(),
+            ..Default::default()
+        };
+        let rendered = text(&version_lines(&populated));
+        assert!(rendered.contains("Engine: v1.2.3 (deadbee)"), "{rendered}");
+        assert!(!rendered.contains("Engine: unknown"), "{rendered}");
+
+        // A version with no commit still reads honestly rather than showing
+        // an empty pair of parentheses.
+        let commitless = GlobalStats {
+            engine_version: "1.2.3".into(),
+            ..Default::default()
+        };
+        let rendered = text(&version_lines(&commitless));
+        assert!(rendered.contains("Engine: v1.2.3 (unknown)"), "{rendered}");
     }
 }

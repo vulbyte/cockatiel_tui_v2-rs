@@ -8,6 +8,8 @@ edition = "2021"
 [dependencies]
 cockatiel-client = { git = "https://github.com/vulbyte/cockatiel_client-rs", rev = "a3e2533daf17b3c735e1cfc850cd26ce465f0be5" }
 ratatui = "0.29"
+# Display-cell width for the module table columns (CJK/fullwidth safe).
+unicode-width = "0.2"
 crossterm = "0.28"
 tokio-tungstenite = "0.24"
 futures-util = "0.3"

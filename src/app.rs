@@ -504,6 +504,53 @@ pub fn crash_backoff(consecutive: u32) -> Duration {
     Duration::from_secs(secs as u64)
 }
 
+/// Clamp an anchored overlay (the pane dropdown) into `viewport`.
+///
+/// The overlay prefers to sit one row below `anchor.y`, at `anchor.x`. When it
+/// would run past the viewport's bottom/right edges it is shifted up/left so
+/// its far edge stays inside; `x`/`y` are always kept within `viewport`.
+/// `None` for a zero-area viewport or overlay.
+pub(crate) fn anchored_overlay_rect(
+    viewport: Rect,
+    anchor: Rect,
+    width: u16,
+    height: u16,
+) -> Option<Rect> {
+    if viewport.width == 0 || viewport.height == 0 || width == 0 || height == 0 {
+        return None;
+    }
+    let w = width.min(viewport.width);
+    let h = height.min(viewport.height);
+    let right = viewport.x.saturating_add(viewport.width);
+    let bottom = viewport.y.saturating_add(viewport.height);
+    let max_x = right.saturating_sub(w);
+    let max_y = bottom.saturating_sub(h);
+
+    let preferred_y = anchor.y.saturating_add(1);
+    let y = if preferred_y.saturating_add(h) > bottom {
+        max_y
+    } else {
+        preferred_y.min(max_y)
+    }
+    .max(viewport.y);
+
+    let x = anchor.x.max(viewport.x).min(max_x);
+    Some(Rect { x, y, width: w, height: h })
+}
+
+/// A `width` x `height` overlay centered in `viewport`, clamped to its bounds.
+/// `None` for a zero-area viewport or overlay.
+pub(crate) fn centered_overlay_rect(viewport: Rect, width: u16, height: u16) -> Option<Rect> {
+    if viewport.width == 0 || viewport.height == 0 || width == 0 || height == 0 {
+        return None;
+    }
+    let w = width.min(viewport.width);
+    let h = height.min(viewport.height);
+    let x = viewport.x.saturating_add(viewport.width.saturating_sub(w) / 2);
+    let y = viewport.y.saturating_add(viewport.height.saturating_sub(h) / 2);
+    Some(Rect { x, y, width: w, height: h })
+}
+
 impl AppState {
     pub fn new(colors: ColorConfig, hotkeys: HotkeyConfig) -> Self {
         let tree = crate::bsp::default_tree();
@@ -861,9 +908,7 @@ impl AppState {
         ];
         let w = text.iter().map(|l| l.width()).max().unwrap_or(30) as u16 + 4;
         let h = text.len() as u16 + 2;
-        let x = size.x + size.width.saturating_sub(w) / 2;
-        let y = size.y + size.height.saturating_sub(h) / 2;
-        let area = ratatui::layout::Rect { x, y, width: w.min(size.width), height: h };
+        let Some(area) = centered_overlay_rect(size, w, h) else { return };
         let block = Block::default().borders(Borders::ALL).border_style(Style::default().fg(Color::Yellow));
         Paragraph::new(text).block(block).render(area, frame.buffer_mut());
     }
@@ -890,7 +935,7 @@ impl AppState {
 
     /// Render the open view-type dropdown, positioned 1 line below the focused
     /// leaf's header, shifted left if it would go off-screen.
-    fn render_dropdown(&self, frame: &mut ratatui::Frame, _size: ratatui::layout::Rect) {
+    fn render_dropdown(&self, frame: &mut ratatui::Frame, size: ratatui::layout::Rect) {
         let Some(leaf_id) = &self.dropdown.open_for else { return };
         let Some(rect) = self.tree.leaf_rect_by_id(leaf_id) else { return };
         let items = crate::bsp::ViewType::all_sorted();
@@ -905,11 +950,10 @@ impl AppState {
         // Plus the footer's width.
         width = width.max("select:  <confirm> ".len() as u16 + 4);
 
-        let x = rect.x;
-        // Shift left if the dropdown would run off the right edge.
-        let x = x.saturating_add(width).min(_size.width).saturating_sub(width).min(x);
-        let y = rect.y + 1;
-        let area = ratatui::layout::Rect { x, y, width, height: list_h };
+        // Keep the whole overlay inside the viewport: a pane low in the layout
+        // would otherwise place it below the buffer and `Paragraph::render`
+        // would write past the end (a ratatui panic).
+        let Some(area) = anchored_overlay_rect(size, rect, width, list_h) else { return };
 
         // Draw a bordered box with the items, current on `> view` highlighted.
         // The whole dropdown gets an opaque BLACK background so the text is
@@ -1183,6 +1227,32 @@ mod screen_shape_tests {
         // pure "repaint on the next frame" latch.
         let _ = shape(&s);
         assert!(s.force_full_redraw, "reading the shape must not swallow the request");
+    }
+
+    #[test]
+    fn a_bottom_pane_dropdown_does_not_render_outside_the_main_area() {
+        // `prompts` sits at the bottom-right of the default layout. Opening its
+        // dropdown used to place the overlay below the viewport, and
+        // `Paragraph::render` wrote past the buffer (a ratatui panic).
+        let mut s = state_with_windows();
+        s.dropdown.open_for = Some("prompts".to_string());
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+        let main = ratatui::layout::Rect::new(0, 0, 80, 23);
+        term.draw(|f| s.render_windows(f, main, false)).unwrap();
+
+        let anchor = s.tree.leaf_rect_by_id("prompts").unwrap();
+        let height = crate::bsp::ViewType::all_sorted().len() as u16 + 2;
+        let expected_y = (anchor.y + 1).min(main.y + main.height - height);
+        assert!(expected_y >= main.y, "the dropdown starts inside the main area");
+        assert!(
+            expected_y as u32 + height as u32 <= (main.y + main.height) as u32,
+            "dropdown ends inside the main area: y={expected_y} h={height} vs {main:?}"
+        );
+        assert_eq!(
+            s.tree.leaf_rect_by_id("prompts"),
+            Some(anchor),
+            "rendering must not mutate the computed layout"
+        );
     }
 }
 
@@ -1540,5 +1610,95 @@ mod shared_snapshot_tests {
         );
         assert_eq!(entries[0].status, "connected");
         assert_eq!(entries[1].status, "starting");
+    }
+}
+
+#[cfg(test)]
+mod overlay_geometry_tests {
+    use super::*;
+
+    fn inside(viewport: Rect, rect: Rect) -> bool {
+        rect.width > 0
+            && rect.height > 0
+            && rect.x >= viewport.x
+            && rect.y >= viewport.y
+            && rect.x as u32 + rect.width as u32 <= viewport.x as u32 + viewport.width as u32
+            && rect.y as u32 + rect.height as u32 <= viewport.y as u32 + viewport.height as u32
+    }
+
+    fn state() -> AppState {
+        AppState::new(
+            crate::colors::load_colors(&std::path::PathBuf::from("")),
+            crate::hotkeys::default_hotkeys(),
+        )
+    }
+
+    #[test]
+    fn a_bottom_pane_dropdown_fits_a_tiny_viewport() {
+        for (w, h) in [(80u16, 10u16), (20, 10)] {
+            let mut s = state();
+            s.dropdown.open_for = Some("prompts".to_string());
+            let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h + 1)).unwrap();
+            let main = Rect::new(0, 0, w, h);
+            term.draw(|f| s.render_windows(f, main, false))
+                .unwrap_or_else(|e| panic!("draw at {w}x{h} must not panic: {e}"));
+        }
+    }
+
+    #[test]
+    fn the_help_modal_fits_a_tiny_viewport() {
+        let mut s = state();
+        s.help_open = true;
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 8)).unwrap();
+        let main = Rect::new(0, 0, 80, 7);
+        term.draw(|f| s.render_windows(f, main, false)).unwrap();
+    }
+
+    #[test]
+    fn anchored_overlay_rect_is_always_inside_the_viewport() {
+        let anchors = [(0u16, 0u16), (0, 1), (0, 7), (5, 5), (50, 50), (u16::MAX, u16::MAX)];
+        let overlays = [(1u16, 1u16), (37, 11), (500, 500)];
+        for vw in 1u16..=200 {
+            for vh in 1u16..=200 {
+                let viewport = Rect::new(0, 0, vw, vh);
+                for (ax, ay) in anchors {
+                    let anchor = Rect::new(ax, ay, 1, 1);
+                    for (w, h) in overlays {
+                        let rect = anchored_overlay_rect(viewport, anchor, w, h).unwrap();
+                        assert!(
+                            inside(viewport, rect),
+                            "dropdown {rect:?} escaped viewport {viewport:?} (anchor {anchor:?}, {w}x{h})"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn centered_overlay_rect_is_always_inside_the_viewport() {
+        let overlays = [(1u16, 1u16), (60, 10), (500, 500)];
+        for vw in 1u16..=200 {
+            for vh in 1u16..=200 {
+                let viewport = Rect::new(0, 0, vw, vh);
+                for (w, h) in overlays {
+                    let rect = centered_overlay_rect(viewport, w, h).unwrap();
+                    assert!(inside(viewport, rect), "help modal {rect:?} escaped viewport {viewport:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn zero_area_overlays_and_viewports_are_skipped() {
+        let viewport = Rect::new(0, 0, 80, 24);
+        assert_eq!(anchored_overlay_rect(viewport, viewport, 10, 10), Some(Rect::new(0, 1, 10, 10)));
+        assert_eq!(anchored_overlay_rect(Rect::new(0, 0, 0, 24), viewport, 10, 10), None);
+        assert_eq!(anchored_overlay_rect(Rect::new(0, 0, 80, 0), viewport, 10, 10), None);
+        assert_eq!(anchored_overlay_rect(viewport, viewport, 0, 10), None);
+        assert_eq!(anchored_overlay_rect(viewport, viewport, 10, 0), None);
+        assert_eq!(centered_overlay_rect(Rect::new(0, 0, 0, 0), 10, 10), None);
+        assert_eq!(centered_overlay_rect(viewport, 0, 10), None);
+        assert_eq!(centered_overlay_rect(viewport, 10, 0), None);
     }
 }

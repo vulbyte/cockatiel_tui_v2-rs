@@ -1317,6 +1317,14 @@ fn handle_ws_event(
         WsEvent::Connected => {
             state.connected = true;
             state.stats.engine_status = "connected".to_string();
+            // Build identity is fixed for a connection, so it is a one-shot
+            // read rather than part of the 2s poll. Fired after the
+            // forgotten-engine early return above, so a removed engine is
+            // never asked anything.
+            let _ = ws_command_tx.send(WsCommand::SendQuery {
+                query_id: "engine_info".to_string(),
+                sql: "SELECT 1".to_string(),
+            });
         }
         WsEvent::Disconnected => {
             // A shutdown request the engine never answered: its socket went
@@ -1816,19 +1824,24 @@ async fn handle_input_event(
                         }
                     }
 
+                    // Resolve the divider FIRST: the header row of the lower
+                    // child of a horizontal split IS the divider, so a click
+                    // there would otherwise both open the dropdown and start a
+                    // drag (the dropdown then closed the TUI via its panic).
+                    let divider = state.tree.split_at_point(mouse.column, mouse.row);
+
                     // Focus-on-click: map click to the leaf whose computed rect contains it.
-                    let (leaf_id, is_header) = match state.leaf_at_point(mouse.column, mouse.row) {
-                        Some(hit) => hit,
-                        None => (String::new(), false),
-                    };
+                    let (leaf_id, is_header) =
+                        state.leaf_at_point(mouse.column, mouse.row).unwrap_or_default();
 
                     if !leaf_id.is_empty() {
                         // Focus this leaf.
                         state.tree.set_focus_to(&leaf_id);
                         state.sync_active_window();
                         state.announce_focus();
-                        // Clicking the `[v]` header opens that pane's dropdown.
-                        if is_header {
+                        // Clicking the `[v]` header opens that pane's dropdown,
+                        // unless the click is on a divider (see the Up handler).
+                        if header_opens_on_press(is_header, divider.is_some()) {
                             if let Some(view) = state.tree.view_at(&leaf_id) {
                                 state.dropdown.open(&leaf_id, view);
                                 state.force_full_redraw = true;
@@ -1838,7 +1851,7 @@ async fn handle_input_event(
 
                     // Start a drag if the click is on ANY divider in the tree — every
                     // sub-window's border is draggable, in both axes.
-                    if let Some((path, dir)) = state.tree.split_at_point(mouse.column, mouse.row) {
+                    if let Some((path, dir)) = divider {
                         state.tree.dragging = Some((path, dir));
                         state.tree.drag_start = Some((mouse.column, mouse.row));
                     }
@@ -1850,8 +1863,20 @@ async fn handle_input_event(
                     }
                 }
                 crossterm::event::MouseEventKind::Up(crossterm::event::MouseButton::Left) => {
+                    // A plain click on a divider row (no movement) should still
+                    // open that pane's dropdown. A real drag must not.
+                    let release = (mouse.column, mouse.row);
+                    let start = state.tree.drag_start;
                     state.tree.dragging = None;
                     state.tree.drag_start = None;
+                    let (leaf_id, is_header) =
+                        state.leaf_at_point(mouse.column, mouse.row).unwrap_or_default();
+                    if header_click_finished(start, release, is_header) && !leaf_id.is_empty() {
+                        if let Some(view) = state.tree.view_at(&leaf_id) {
+                            state.dropdown.open(&leaf_id, view);
+                            state.force_full_redraw = true;
+                        }
+                    }
                     persist_layout(state);
                 }
                 _ => {}
@@ -3251,7 +3276,26 @@ fn spawn_monitor(
     });
 }
 
-/// Dispatch a supervisor/engine action. Returns true when the app should quit.
+/// Whether a mouse-down should open the pane-header dropdown immediately.
+/// A divider row can also be a pane header (the lower child's row 0), so the
+/// press must not open the menu when it starts a divider drag.
+fn header_opens_on_press(is_header: bool, on_divider: bool) -> bool {
+    is_header && !on_divider
+}
+
+/// Whether a mouse-up completes a *click* (not a drag) on a pane header.
+///
+/// Only a press that began on a divider records `drag_start`; the release must
+/// land on the same cell for the dropdown to open. A press without a divider
+/// (`None`) or a moved release is not a completed header click.
+fn header_click_finished(
+    drag_start: Option<(u16, u16)>,
+    release: (u16, u16),
+    is_header: bool,
+) -> bool {
+    is_header && matches!(drag_start, Some(start) if start == release)
+}
+
 #[allow(clippy::too_many_arguments)]
 /// Persist the current BSP layout to disk (best-effort; a write failure is
 /// logged and ignored — losing the layout is never worth crashing the TUI).
@@ -3263,6 +3307,7 @@ fn persist_layout(state: &AppState) {
     }
 }
 
+/// Dispatch a supervisor/engine action. Returns true when the app should quit.
 async fn dispatch_action(
     state: &mut AppState,
     action: Action,
@@ -4519,6 +4564,47 @@ mod tests {
             }
             other => panic!("unexpected: {:?}", other),
         }
+    }
+
+    /// The engine's build identity is fixed for the life of a connection, so
+    /// it is asked exactly once on connect — never from the recurring poll —
+    /// and a forgotten engine is asked nothing at all.
+    #[test]
+    fn connecting_asks_for_engine_info_once_but_a_forgotten_engine_does_not() {
+        let mut s = AppState::new(
+            crate::colors::load_colors(&std::path::PathBuf::from("")),
+            crate::hotkeys::default_hotkeys(),
+        );
+        let (tx, mut rx) = mpsc::unbounded_channel::<WsCommand>();
+        let (btx, _brx) = broadcast::channel::<WsEvent>(4);
+
+        handle_ws_event(WsEvent::Connected, &mut s, &tx, &btx);
+        match rx.try_recv() {
+            Ok(WsCommand::SendQuery { query_id, sql }) => {
+                assert_eq!(query_id, "engine_info");
+                assert_eq!(sql, "SELECT 1");
+            }
+            other => panic!("Connected must ask for engine_info, got: {:?}", other),
+        }
+        assert!(rx.try_recv().is_err(), "the identity read is one-shot");
+
+        // A second connect (reconnect) asks again: the version belongs to the
+        // connection, which may now be a different engine build.
+        handle_ws_event(WsEvent::Connected, &mut s, &tx, &btx);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(WsCommand::SendQuery { query_id, .. }) if query_id == "engine_info"
+        ));
+
+        // Once the operator forgets the engine, its events are dropped before
+        // anything can be sent back to it.
+        let mut forgotten = AppState::new(
+            crate::colors::load_colors(&std::path::PathBuf::from("")),
+            crate::hotkeys::default_hotkeys(),
+        );
+        forgotten.detach_engine();
+        handle_ws_event(WsEvent::Connected, &mut forgotten, &tx, &btx);
+        assert!(rx.try_recv().is_err(), "a forgotten engine must not be asked");
     }
 
     #[test]
@@ -6248,5 +6334,27 @@ mod module_stop_tests {
             Some(1),
             "a starting crash must still advance the rebuild ladder"
         );
+    }
+
+    #[test]
+    fn a_header_click_on_a_divider_does_not_open_on_press() {
+        // The lower child's row 0 is both its header and the split's divider.
+        assert!(!header_opens_on_press(true, true), "a divider press starts a drag, not a menu");
+        assert!(header_opens_on_press(true, false), "a plain header press opens the menu");
+        assert!(!header_opens_on_press(false, false), "a body press is not a header");
+    }
+
+    #[test]
+    fn a_divider_header_click_opens_only_when_the_release_did_not_move() {
+        let at = (10u16, 5u16);
+        // Press without a divider records no drag_start.
+        assert!(!header_click_finished(None, at, true));
+        // Same cell, header: a plain click on a divider row.
+        assert!(header_click_finished(Some(at), at, true));
+        // Moved release: an actual drag.
+        assert!(!header_click_finished(Some(at), (11, 5), true));
+        assert!(!header_click_finished(Some(at), (10, 6), true));
+        // Same cell but no longer a header: nothing to open.
+        assert!(!header_click_finished(Some(at), at, false));
     }
 }
