@@ -308,17 +308,22 @@ pub fn default_colors() -> ColorConfig {
     // states around it.
     status.insert("building".to_string(), Color::Rgb(119, 158, 203));
     status.insert("restarting".to_string(), Color::Yellow);
-    status.insert("offline".to_string(), Color::DarkGray);
+    status.insert("offline".to_string(), Color::Indexed(236));
     status.insert("stopped".to_string(), Color::Yellow);
     status.insert("disconnected".to_string(), Color::Yellow);
     status.insert("error".to_string(), Color::LightRed);
     status.insert("crashed".to_string(), Color::Red);
 
     let mut platforms = HashMap::new();
-    platforms.insert("twitch".to_string(), Color::Magenta);
-    platforms.insert("youtube".to_string(), Color::Red);
-    platforms.insert("kick".to_string(), Color::Green);
-    platforms.insert("discord".to_string(), Color::Blue);
+    // Fallback palette only: an adapter's manifest `color` wins, then an
+    // operator `colorscheme.platforms` override wins over that. These defaults
+    // are the real brand colours reduced to the nearest xterm-256 entry (the
+    // same terminal-safe rule the module colours use).
+    platforms.insert("twitch".to_string(), nearest_xterm256(0x91, 0x46, 0xFF));
+    platforms.insert("youtube".to_string(), nearest_xterm256(0xFF, 0x00, 0x00));
+    platforms.insert("kick".to_string(), nearest_xterm256(0x53, 0xFC, 0x18));
+    platforms.insert("discord".to_string(), nearest_xterm256(0x58, 0x65, 0xF2));
+    platforms.insert("picarto".to_string(), nearest_xterm256(0x35, 0xA7, 0x74));
 
     ColorConfig {
         borders,
@@ -578,6 +583,24 @@ mod tests {
     }
 
     #[test]
+    fn platform_defaults_are_the_brand_colours_in_xterm256() {
+        let colors = default_colors();
+        for (platform, rgb) in [
+            ("twitch", (0x91, 0x46, 0xFF)),
+            ("youtube", (0xFF, 0x00, 0x00)),
+            ("kick", (0x53, 0xFC, 0x18)),
+            ("discord", (0x58, 0x65, 0xF2)),
+            ("picarto", (0x35, 0xA7, 0x74)),
+        ] {
+            assert_eq!(
+                colors.platform_color(platform),
+                nearest_xterm256(rgb.0, rgb.1, rgb.2),
+                "{platform} fallback must use its brand colour"
+            );
+        }
+    }
+
+    #[test]
     fn platform_colour_precedence_is_config_then_module_then_default() {
         let mut colors = default_colors();
         // Module colour beats the built-in default.
@@ -586,8 +609,14 @@ mod tests {
             Color::Indexed(196)
         );
         // Invalid/empty module colours fall back to the default.
-        assert_eq!(colors.resolve_platform_color("twitch", ""), Color::Magenta);
-        assert_eq!(colors.resolve_platform_color("twitch", "not-a-hex"), Color::Magenta);
+        assert_eq!(
+            colors.resolve_platform_color("twitch", ""),
+            nearest_xterm256(0x91, 0x46, 0xFF)
+        );
+        assert_eq!(
+            colors.resolve_platform_color("twitch", "not-a-hex"),
+            nearest_xterm256(0x91, 0x46, 0xFF)
+        );
         // An explicit operator override beats the module colour.
         colors.platform_overrides.insert("twitch".to_string(), Color::Cyan);
         colors.platforms.insert("twitch".to_string(), Color::Cyan);
@@ -598,7 +627,10 @@ mod tests {
         // The defaults themselves are NOT recorded as overrides.
         let defaults = default_colors();
         assert!(defaults.platform_overrides.is_empty());
-        assert_eq!(defaults.platform_color("twitch"), Color::Magenta);
+        assert_eq!(
+            defaults.platform_color("twitch"),
+            nearest_xterm256(0x91, 0x46, 0xFF)
+        );
     }
 
     #[test]

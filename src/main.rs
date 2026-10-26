@@ -1260,7 +1260,7 @@ async fn run_app(
             // Module-load state is only meaningful while the engine link is up;
             // without it the loading counter is just stale noise.
             if state.connected {
-                if state.stats.modules_ready {
+                if state.stats.modules_ever_ready {
                     status_spans.push(Span::styled(
                         " modules ready ",
                         Style::default().fg(Color::DarkGray),
@@ -1634,12 +1634,25 @@ async fn handle_input_event(
                         }
                         return Ok(false);
                     }
-                    KeyCode::Esc | KeyCode::Char('n') => {
+                    KeyCode::Esc | KeyCode::Char('n') | KeyCode::Tab => {
                         state.dropdown.close();
                         return Ok(false);
                     }
                     _ => return Ok(false),
                 }
+            }
+
+            // Ctrl+Alt+arrows resize the focused pane from the keyboard.
+            if key.modifiers.contains(KeyModifiers::CONTROL)
+                && key.modifiers.contains(KeyModifiers::ALT)
+            {
+                if let Some(delta) = keyboard_resize_delta(key.code) {
+                    if state.tree.resize_focused(delta) {
+                        state.force_full_redraw = true;
+                        persist_layout(state);
+                    }
+                }
+                return Ok(false);
             }
 
             // Ctrl+L: force a full repaint on the next frame. The automatic
@@ -1853,6 +1866,22 @@ async fn handle_input_event(
             }
             let size = terminal.size()?;
             let full_area = Rect::new(0, 0, size.width, size.height);
+
+            // Dropdown dismissal: a click inside is swallowed (mouse item
+            // selection is not implemented yet); a click outside closes it and
+            // then continues as an ordinary click.
+            if state.dropdown.is_open()
+                && matches!(
+                    mouse.kind,
+                    crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left)
+                )
+            {
+                if state.dropdown_contains(full_area, mouse.column, mouse.row) {
+                    return Ok(false);
+                }
+                state.dropdown.close();
+                state.force_full_redraw = true;
+            }
 
             match mouse.kind {
                 crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left) => {
@@ -3361,6 +3390,16 @@ fn spawn_monitor(
     });
 }
 
+/// Keyboard pane resize: Ctrl+Alt+Left/Right/Up/Down nudges the focused leaf's
+/// shared split. Positive grows the left/top child.
+fn keyboard_resize_delta(code: KeyCode) -> Option<f32> {
+    match code {
+        KeyCode::Left | KeyCode::Up => Some(-0.02),
+        KeyCode::Right | KeyCode::Down => Some(0.02),
+        _ => None,
+    }
+}
+
 /// Whether a mouse-down should open the pane-header dropdown immediately.
 /// A divider row can also be a pane header (the lower child's row 0), so the
 /// press must not open the menu when it starts a divider drag.
@@ -4710,6 +4749,15 @@ mod tests {
             &btx,
         );
         assert_eq!(s.stats.chart_time, crate::db::ChartTime::Secs(5 * 60));
+    }
+
+    #[test]
+    fn keyboard_resize_arrows_map_to_signed_deltas() {
+        assert_eq!(keyboard_resize_delta(KeyCode::Left), Some(-0.02));
+        assert_eq!(keyboard_resize_delta(KeyCode::Up), Some(-0.02));
+        assert_eq!(keyboard_resize_delta(KeyCode::Right), Some(0.02));
+        assert_eq!(keyboard_resize_delta(KeyCode::Down), Some(0.02));
+        assert_eq!(keyboard_resize_delta(KeyCode::Char('x')), None);
     }
 
     #[test]

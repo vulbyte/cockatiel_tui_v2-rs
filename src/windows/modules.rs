@@ -334,18 +334,6 @@ fn format_rank(min_rank: f32) -> String {
     }
 }
 
-/// How many messages/minute the engine could sustain at `total_ms` average
-/// end-to-end latency before the queue starts filling (the inverse of the
-/// per-message latency: `1000/ms` messages/sec, × 60 = `60000/ms`/min). Blank
-/// when there's no latency data yet.
-fn format_throughput(total_ms: f32) -> String {
-    if total_ms <= 0.0 {
-        return String::new();
-    }
-    let per_min = 60_000.0 / total_ms;
-    format!("{:.0}/min", per_min)
-}
-
 /// The colour for a processing time, so the ms column doubles as a heat gauge.
 /// A simple if/else tree: the higher the latency, the more alarming the
 /// colour. The thresholds are deliberately coarse — they mark the round-trip
@@ -433,12 +421,6 @@ fn natural_column_widths(
         grow(Column::Time, &sum);
     }
 
-    // Rate is engine-only; the shared helper makes the header/min floor explicit.
-    natural[Column::Rate.index()] = module_columns::natural_width(
-        Column::Rate,
-        [format_throughput(engine_total_ms(stats))],
-    );
-
     natural
 }
 
@@ -458,6 +440,41 @@ fn push_cell_at(
     }
     *cursor = x + module_columns::display_width(&text);
     spans.push(Span::styled(text, style));
+}
+
+
+/// Style a fitted SEMVER cell with subtle pastel major/minor/patch colours.
+/// Dots, padding and any overflow marker keep the base style.
+fn semver_spans(text: &str, base: Style) -> Vec<Span<'static>> {
+    let colours = [
+        Color::Rgb(255, 168, 168),
+        Color::Rgb(168, 230, 168),
+        Color::Rgb(168, 192, 255),
+    ];
+    let mut out = Vec::new();
+    let mut buf = String::new();
+    let mut part = 0usize;
+    let flush = |buf: &mut String, part: usize, out: &mut Vec<Span<'static>>| {
+        if buf.is_empty() {
+            return;
+        }
+        let style = colours
+            .get(part)
+            .map(|c| base.fg(*c))
+            .unwrap_or(base);
+        out.push(Span::styled(std::mem::take(buf), style));
+    };
+    for ch in text.chars() {
+        if ch == '.' {
+            flush(&mut buf, part, &mut out);
+            out.push(Span::styled(".".to_string(), base));
+            part = part.saturating_add(1);
+        } else {
+            buf.push(ch);
+        }
+    }
+    flush(&mut buf, part, &mut out);
+    out
 }
 
 /// The direction a Shift+arrow moves a module through the pipeline stages.
@@ -2966,23 +2983,31 @@ impl Window for ModulesWindow {
                                     }),
                                 );
                             }
+                            if columns.is_visible(Column::Time) {
+                                push_cell_at(
+                                    &mut spans,
+                                    &mut cursor,
+                                    columns.x(Column::Time),
+                                    row_style,
+                                    columns.cell(Column::Time, &total_text),
+                                    row_style.fg(if is_selected {
+                                        Color::Black
+                                    } else {
+                                        ms_color(Some(total_ms))
+                                    }),
+                                );
+                            }
                             // Flashing PAUSED/BLOCKED in the space before the
                             // next visible column, truncated to whatever that
                             // span is once the columns have been allocated. BLOCKED
                             // (a fault) is red; PAUSED (a live gate doing its
                             // job) uses the stopped colour.
                             if let Some(badge) = badge {
-                                // The badge may fill up to the next visible
-                                // column after STATUS, which is now SEMVER (or
-                                // TIME when SEMVER was dropped) — it must never
-                                // paint over the version columns.
-                                let badge_right = if columns.is_visible(Column::Semver) {
-                                    Column::Semver
-                                } else {
-                                    Column::Time
-                                };
+                                // TIME now sits immediately after STATUS, so the
+                                // badge uses the unused gate columns between TIME
+                                // and SEMVER instead of painting over latency.
                                 let (badge_x, badge_width) =
-                                    columns.span_between(Column::Status, badge_right);
+                                    columns.span_between(Column::Time, Column::Semver);
                                 if badge_width > 0 {
                                     let badge_color = if stats.blocked_reason.is_some() {
                                         Color::Red
@@ -3026,35 +3051,6 @@ impl Window for ModulesWindow {
                                         Color::Black
                                     } else {
                                         Color::DarkGray
-                                    }),
-                                );
-                            }
-                            if columns.is_visible(Column::Time) {
-                                push_cell_at(
-                                    &mut spans,
-                                    &mut cursor,
-                                    columns.x(Column::Time),
-                                    row_style,
-                                    columns.cell(Column::Time, &total_text),
-                                    row_style.fg(if is_selected {
-                                        Color::Black
-                                    } else {
-                                        ms_color(Some(total_ms))
-                                    }),
-                                );
-                            }
-                            if columns.is_visible(Column::Rate) {
-                                let throughput = format_throughput(total_ms);
-                                push_cell_at(
-                                    &mut spans,
-                                    &mut cursor,
-                                    columns.x(Column::Rate),
-                                    row_style,
-                                    columns.cell(Column::Rate, &throughput),
-                                    row_style.fg(if is_selected {
-                                        Color::Black
-                                    } else {
-                                        Color::Cyan
                                     }),
                                 );
                             }
@@ -3166,23 +3162,24 @@ impl Window for ModulesWindow {
                                             ms_color(module.avg_ms)
                                         }),
                                     ),
-                                    Column::Rate => (
-                                        String::new(),
-                                        row_style.fg(if is_selected {
-                                            Color::Black
-                                        } else {
-                                            Color::DarkGray
-                                        }),
-                                    ),
                                 };
-                                push_cell_at(
-                                    &mut spans,
-                                    &mut cursor,
-                                    x,
-                                    row_style,
-                                    columns.cell(column, &text),
-                                    style,
-                                );
+                                if column == Column::Semver && !is_selected {
+                                    if x > cursor {
+                                        spans.push(Span::styled(" ".repeat(x - cursor), row_style));
+                                    }
+                                    let fitted = columns.cell(column, &text);
+                                    cursor = x + module_columns::display_width(&fitted);
+                                    spans.extend(semver_spans(&fitted, style));
+                                } else {
+                                    push_cell_at(
+                                        &mut spans,
+                                        &mut cursor,
+                                        x,
+                                        row_style,
+                                        columns.cell(column, &text),
+                                        style,
+                                    );
+                                }
                             }
                             (
                                 Line::from(spans),
@@ -4244,7 +4241,7 @@ SECRET=s3
         let stats = stats_with_modules(2);
         let screen = render(&mut w, &stats, 120, 30);
         for label in [
-            "MODULE", "STATUS", "ROLE", "RANK", "COST", "AUTOSTART", "SEMVER", "GIT", "TIME", "RATE",
+            "MODULE", "STATUS", "TIME", "AUTOSTART", "ROLE", "RANK", "COST", "SEMVER", "GIT",
         ] {
             assert!(screen.contains(label), "missing column header {label:?}:\n{screen}");
         }
@@ -4961,6 +4958,16 @@ SECRET=s3
     // ── minimap ─────────────────────────────────────────────────────────
 
     #[test]
+    fn semver_parts_use_pastel_colours_and_keep_padding() {
+        let spans = super::semver_spans("1.2.3   ", ratatui::style::Style::default());
+        let text: String = spans.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(text, "1.2.3   ");
+        assert_eq!(spans[0].style.fg, Some(Color::Rgb(255, 168, 168)));
+        assert_eq!(spans[2].style.fg, Some(Color::Rgb(168, 230, 168)));
+        assert_eq!(spans[4].style.fg, Some(Color::Rgb(168, 192, 255)));
+    }
+
+    #[test]
     fn minimap_geometry_fills_short_lists_and_tracks_scroll() {
         // A list that fits the viewport gets a full-height thumb.
         assert_eq!(super::minimap_geometry(5, 10, 0), (5, 0, 5));
@@ -5588,7 +5595,7 @@ mod engine_row_tests {
         clamp_selected, scroll_for, next_selectable, grouped_rows, grouped_lines,
         grouped_selected_line, GroupedLine, GroupedRow, Group, EntryKind, header_label,
         StageDirection, ENGINE_REMOVED_STATUS, ENGINE_ROW, ENGINE_ROW_LABEL, Reload,
-        ENGINE_CONFIG_KEYS, ms_color, format_throughput,
+        ENGINE_CONFIG_KEYS, ms_color,
     };
     use crate::windows::module_columns::{self, Column, ColumnLayout};
 
@@ -6811,7 +6818,7 @@ mod engine_row_tests {
     /// The engine's end-to-end latency is shown in ONE place (the engine row,
     /// with the throughput it sustains), not also on the `[ENGINE]` header.
     #[test]
-    fn the_engine_latency_and_throughput_live_only_on_the_engine_row() {
+    fn the_engine_latency_lives_only_on_the_engine_row() {
         let mut w = super::ModulesWindow::new();
         let mut stats = stats_with(&[
             ("banned-words", "preprocess"),
@@ -6836,11 +6843,9 @@ mod engine_row_tests {
                 .unwrap_or_else(|| panic!("{needle} missing:\n{screen}"))
         };
 
-        // The engine row shows the total ms AND the messages/minute it could
-        // sustain without the queue filling.
+        // The engine row shows the total ms only (RATE was removed).
         let engine = line("cockatiel-engine");
         assert!(engine.contains("32.7ms"), "engine row must show total latency: {engine}");
-        assert!(engine.contains("1835/min"), "engine row must show throughput: {engine}");
 
         // The [ENGINE] header shows NOTHING in the ms column (no duplicate).
         let header = line("[ENGINE]");
@@ -6850,17 +6855,6 @@ mod engine_row_tests {
         );
     }
 
-    #[test]
-    fn throughput_is_the_inverse_of_total_latency() {
-        assert_eq!(format_throughput(0.0), "", "no latency data -> no throughput");
-        assert_eq!(format_throughput(1000.0), "60/min", "1s/message -> 60/min");
-        assert_eq!(format_throughput(100.0), "600/min");
-        assert_eq!(format_throughput(50.0), "1200/min");
-        assert_eq!(format_throughput(32.7), "1835/min");
-    }
-
-    /// Each module row shows its authority gate tag (user/mod/admin/owner)
-    /// after the status, so the operator sees the permission gate at a glance.
     #[test]
     fn the_authority_tag_is_rendered_after_the_status() {
         let mut w = super::ModulesWindow::new();

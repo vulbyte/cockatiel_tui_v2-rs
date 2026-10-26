@@ -597,7 +597,7 @@ mod tests {
         let colors = crate::colors::default_colors();
         assert_eq!(
             ChartWindow::platform_color(&stats, &colors, "twitch"),
-            Color::Magenta
+            crate::colors::nearest_xterm256(0x91, 0x46, 0xFF)
         );
     }
 }

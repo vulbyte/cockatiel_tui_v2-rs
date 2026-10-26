@@ -380,6 +380,10 @@ pub struct GlobalStats {
     pub modules_configured: u32,
     pub modules_live: u32,
     pub modules_ready: bool,
+    /// Latched once the first full module load completes this session. The
+    /// status bar uses this so a later manual module stop never re-shows the
+    /// startup "loading modules x/y" indicator.
+    pub modules_ever_ready: bool,
     pub connection: ConnectionInfo,
     /// Whether a backup DB is configured for the timeline and the user DB.
     pub timeline_backup: bool,
@@ -474,6 +478,7 @@ impl Default for GlobalStats {
             modules_configured: 0,
             modules_live: 0,
             modules_ready: true,
+            modules_ever_ready: false,
             connection: ConnectionInfo::default(),
             timeline_backup: false,
             userdb_backup: false,
@@ -858,6 +863,9 @@ pub fn update_stats_from_query(stats: &mut GlobalStats, query_id: &str, result: 
                     .and_then(|r| r.get("modules_ready"))
                     .and_then(|v| v.as_bool())
                     .unwrap_or(stats.modules_live >= stats.modules_configured);
+                if stats.modules_ready {
+                    stats.modules_ever_ready = true;
+                }
                 for row in &rows {
                     if let Some(name) = row.get("name").and_then(|v| v.as_str()) {
                         let description = row.get("description").and_then(|v| v.as_str()).unwrap_or("").to_string();
@@ -1548,6 +1556,34 @@ mod tests {
             error: String::new(),
             result_blob: blob.as_bytes().to_vec(),
         }
+    }
+
+    #[test]
+    fn modules_ever_ready_latches_after_the_first_full_load() {
+        let mut stats = GlobalStats::default();
+        assert!(!stats.modules_ever_ready);
+        let ready = DatabaseQueryResult {
+            query_id: "module_list".to_string(),
+            success: true,
+            error: String::new(),
+            result_blob: serde_json::to_vec(&serde_json::json!([{
+                "name": "m", "modules_configured": 2, "modules_live": 2, "modules_ready": true
+            }])).unwrap(),
+        };
+        update_stats_from_query(&mut stats, "module_list", &ready);
+        assert!(stats.modules_ever_ready);
+        // A manual stop later flips modules_ready false but must not un-latch.
+        let stopped = DatabaseQueryResult {
+            query_id: "module_list".to_string(),
+            success: true,
+            error: String::new(),
+            result_blob: serde_json::to_vec(&serde_json::json!([{
+                "name": "m", "modules_configured": 2, "modules_live": 1, "modules_ready": false
+            }])).unwrap(),
+        };
+        update_stats_from_query(&mut stats, "module_list", &stopped);
+        assert!(!stats.modules_ready);
+        assert!(stats.modules_ever_ready);
     }
 
     #[test]

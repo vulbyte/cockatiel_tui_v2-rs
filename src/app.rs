@@ -278,6 +278,15 @@ pub fn pane_header_button_at(
         .map(|(button, _)| button)
 }
 
+/// The control strip inside a pane header: one cell of right padding so the
+/// controls never sit flush against the next pane's border.
+fn pane_header_controls_area(area: Rect) -> Rect {
+    Rect {
+        width: area.width.saturating_sub(1),
+        ..area
+    }
+}
+
 /// Clip header label spans to `max_width` display cells, appending an ellipsis
 /// when they do not fit. The ellipsis uses the last span's background so it
 /// stays part of the strip.
@@ -1170,7 +1179,7 @@ impl AppState {
         }
         let area = Rect { x: rect.x, y: rect.y, width: rect.width, height: 1 };
         let allow_close = self.tree.leaf_order().len() > 1;
-        let button = pane_header_button_at(area, x, y, allow_close)?;
+        let button = pane_header_button_at(pane_header_controls_area(area), x, y, allow_close)?;
         Some((leaf_id, button))
     }
 
@@ -1272,7 +1281,7 @@ impl AppState {
     fn render_support_popup(&self, frame: &mut ratatui::Frame, size: ratatui::layout::Rect) {
         use ratatui::style::{Color, Modifier, Style};
         use ratatui::text::{Line, Span};
-        use ratatui::widgets::{Block, Borders, Paragraph, Widget};
+        use ratatui::widgets::{Block, Borders, Clear, Paragraph, Widget};
 
         let width = size.width.min(64);
         let inner_w = width.saturating_sub(4) as usize;
@@ -1313,8 +1322,15 @@ impl AppState {
 
         let height = (lines.len() as u16).saturating_add(2);
         let Some(area) = centered_overlay_rect(size, width, height) else { return };
+        // Opaque background: a popup must never let the pane text bleed
+        // through, especially over a busy chat/list behind it.
+        frame
+            .buffer_mut()
+            .set_style(area, Style::default().bg(Color::Black));
+        Clear.render(area, frame.buffer_mut());
         let block = Block::default()
             .borders(Borders::ALL)
+            .style(Style::default().bg(Color::Black))
             .title(" support cockatiel ")
             .border_style(Style::default().fg(Color::Cyan));
         Paragraph::new(lines).block(block).render(area, frame.buffer_mut());
@@ -1337,12 +1353,21 @@ impl AppState {
             Line::from(Span::styled("  split-h: split this view horizontally", Style::default().fg(Color::Cyan))),
             Line::from(Span::styled("  join:    close this pane into its sibling", Style::default().fg(Color::Cyan))),
             Line::from(Span::styled("  Ctrl+T:  change this pane's view", Style::default().fg(Color::Cyan))),
+            Line::from(Span::styled("  Ctrl+Alt+arrows: resize this pane", Style::default().fg(Color::Cyan))),
             Line::from(Span::styled("  header:  [w] popout · [h] split-h · [v] split-v · [x] close", Style::default().fg(Color::Cyan))),
         ];
         let w = text.iter().map(|l| l.width()).max().unwrap_or(30) as u16 + 4;
         let h = text.len() as u16 + 2;
         let Some(area) = centered_overlay_rect(size, w, h) else { return };
-        let block = Block::default().borders(Borders::ALL).border_style(Style::default().fg(Color::Yellow));
+        frame
+            .buffer_mut()
+            .set_style(area, Style::default().bg(Color::Black));
+        use ratatui::widgets::Clear;
+        Clear.render(area, frame.buffer_mut());
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .style(Style::default().bg(Color::Black))
+            .border_style(Style::default().fg(Color::Yellow));
         Paragraph::new(text).block(block).render(area, frame.buffer_mut());
     }
 
@@ -1359,8 +1384,13 @@ impl AppState {
         use ratatui::text::{Line, Span};
         use ratatui::widgets::{Paragraph, Widget};
         let bg = if is_active { self.colors.primary } else { Color::DarkGray };
+        // Solid title bar: fill the whole header row before text/buttons so
+        // adjacent pane headers read as separate bars, not floating labels.
+        frame
+            .buffer_mut()
+            .set_style(area, Style::default().bg(bg));
         let allow_close = self.tree.leaf_order().len() > 1;
-        let controls = pane_header_controls(area, allow_close);
+        let controls = pane_header_controls(pane_header_controls_area(area), allow_close);
         let controls_start = controls
             .first()
             .map(|(_, rect)| rect.x)
@@ -1375,7 +1405,7 @@ impl AppState {
         // room for it.
         if label_width > 0 {
             let spans = vec![
-                Span::styled(" [v] ", Style::default().fg(Color::Black).bg(bg).add_modifier(Modifier::BOLD)),
+                Span::styled("  [v] ", Style::default().fg(Color::Black).bg(bg).add_modifier(Modifier::BOLD)),
                 Span::styled(format!(" {} ", view.name()), Style::default().fg(Color::Black).bg(bg)),
             ];
             let clipped = clip_header_spans(spans, label_width, bg);
@@ -1393,27 +1423,40 @@ impl AppState {
         }
     }
 
-    /// Render the open view-type dropdown, positioned 1 line below the focused
-    /// leaf's header, shifted left if it would go off-screen.
-    fn render_dropdown(&self, frame: &mut ratatui::Frame, size: ratatui::layout::Rect) {
-        let Some(leaf_id) = &self.dropdown.open_for else { return };
-        let Some(rect) = self.tree.leaf_rect_by_id(leaf_id) else { return };
+    /// The open view-type dropdown's rect for a viewport. Shared by the
+    /// renderer and mouse dismissal so click-outside uses the exact same box.
+    pub fn dropdown_rect(&self, size: ratatui::layout::Rect) -> Option<ratatui::layout::Rect> {
+        let leaf_id = self.dropdown.open_for.as_ref()?;
+        let rect = self.tree.leaf_rect_by_id(leaf_id)?;
         let items = dropdown_items();
-
-        // The dropdown sits one line below the header, at the leaf's left edge.
-        // Compute its width from the longest view name (with padding).
-        let list_h = items.len() as u16 + 2; // items + select/exit footer (2 rows)
         let mut width = 12u16;
         for v in items {
             width = width.max(v.name().len() as u16 + 4);
         }
-        // Plus the footer's width.
         width = width.max("select:  <confirm> ".len() as u16 + 4);
+        let height = items.len() as u16 + 2;
+        anchored_overlay_rect(size, rect, width, height)
+    }
 
-        // Keep the whole overlay inside the viewport: a pane low in the layout
-        // would otherwise place it below the buffer and `Paragraph::render`
-        // would write past the end (a ratatui panic).
-        let Some(area) = anchored_overlay_rect(size, rect, width, list_h) else { return };
+    /// Whether `(x, y)` is inside the open dropdown. False when closed or the
+    /// anchor no longer exists.
+    pub fn dropdown_contains(&self, size: ratatui::layout::Rect, x: u16, y: u16) -> bool {
+        self.dropdown_rect(size)
+            .map(|r| {
+                x >= r.x
+                    && x < r.x.saturating_add(r.width)
+                    && y >= r.y
+                    && y < r.y.saturating_add(r.height)
+            })
+            .unwrap_or(false)
+    }
+
+    /// Render the open view-type dropdown, positioned 1 line below the focused
+    /// leaf's header, shifted left if it would go off-screen.
+    fn render_dropdown(&self, frame: &mut ratatui::Frame, size: ratatui::layout::Rect) {
+        let Some(leaf_id) = &self.dropdown.open_for else { return };
+        let items = dropdown_items();
+        let Some(area) = self.dropdown_rect(size) else { return };
 
         // Draw a bordered box with the items, current on `> view` highlighted.
         // The whole dropdown gets an opaque BLACK background so the text is
@@ -2001,15 +2044,22 @@ mod tests {
                 .iter()
                 .all(|(button, _)| *button != PaneHeaderButton::Close)
         );
+        // One cell of right padding, then the last control.
         let far_right = rect.x + rect.width - 1;
+        assert_eq!(
+            s.pane_header_button_under(far_right, rect.y)
+                .map(|(_, button)| button),
+            None,
+            "the header reserves one cell of right padding"
+        );
         let hit = s
-            .pane_header_button_under(far_right, rect.y)
+            .pane_header_button_under(far_right.saturating_sub(1), rect.y)
             .map(|(_, button)| button);
         assert_ne!(hit, Some(PaneHeaderButton::Close));
         assert_eq!(
             hit,
             Some(PaneHeaderButton::SplitVertical),
-            "the rightmost cell becomes [v] when [x] is omitted"
+            "the last control becomes [v] when [x] is omitted"
         );
     }
 

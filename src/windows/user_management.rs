@@ -64,6 +64,15 @@ enum UserDialog {
         username: String,
         input: String,
     },
+    Rename {
+        uuid7: String,
+        username: String,
+        input: String,
+    },
+    DeleteConfirm {
+        uuid7: String,
+        username: String,
+    },
     LinkPick(LinkPickState),
     LinkConfirm(LinkConfirmState),
     ChannelPick(ChannelPickState),
@@ -451,6 +460,20 @@ impl UserManagementWindow {
                     });
                     Some(Action::Noop)
                 }
+                KeyCode::Char('n') => {
+                    self.status = None;
+                    self.dialog = Some(UserDialog::Rename {
+                        uuid7,
+                        username: username.clone(),
+                        input: username,
+                    });
+                    Some(Action::Noop)
+                }
+                KeyCode::Char('d') => {
+                    self.status = None;
+                    self.dialog = Some(UserDialog::DeleteConfirm { uuid7, username });
+                    Some(Action::Noop)
+                }
                 KeyCode::Char('l') => {
                     // Step 1: pick the account to link (never the selected one).
                     self.status = None;
@@ -543,6 +566,70 @@ impl UserManagementWindow {
                         username,
                         input,
                     });
+                    Some(Action::Noop)
+                }
+            },
+            UserDialog::Rename {
+                uuid7,
+                username,
+                mut input,
+            } => match key.code {
+                KeyCode::Esc => {
+                    self.dialog = Some(UserDialog::Menu { uuid7, username });
+                    Some(Action::Noop)
+                }
+                KeyCode::Enter => {
+                    if input.trim().is_empty() {
+                        self.status = Some("username cannot be empty".to_string());
+                        self.dialog = Some(UserDialog::Rename {
+                            uuid7,
+                            username,
+                            input,
+                        });
+                        Some(Action::Noop)
+                    } else {
+                        self.status = Some(format!("rename requested for {}", username));
+                        Some(rename_query(&uuid7, input.trim()))
+                    }
+                }
+                KeyCode::Backspace => {
+                    input.pop();
+                    self.dialog = Some(UserDialog::Rename {
+                        uuid7,
+                        username,
+                        input,
+                    });
+                    Some(Action::Noop)
+                }
+                KeyCode::Char(c) if input.chars().count() < 64 => {
+                    input.push(c);
+                    self.dialog = Some(UserDialog::Rename {
+                        uuid7,
+                        username,
+                        input,
+                    });
+                    Some(Action::Noop)
+                }
+                _ => {
+                    self.dialog = Some(UserDialog::Rename {
+                        uuid7,
+                        username,
+                        input,
+                    });
+                    Some(Action::Noop)
+                }
+            },
+            UserDialog::DeleteConfirm { uuid7, username } => match key.code {
+                KeyCode::Char('y') | KeyCode::Enter => {
+                    self.status = Some(format!("delete requested for {}", username));
+                    Some(delete_query(&uuid7))
+                }
+                KeyCode::Char('n') | KeyCode::Esc => {
+                    self.dialog = Some(UserDialog::Menu { uuid7, username });
+                    Some(Action::Noop)
+                }
+                _ => {
+                    self.dialog = Some(UserDialog::DeleteConfirm { uuid7, username });
                     Some(Action::Noop)
                 }
             },
@@ -1172,6 +1259,18 @@ pub(crate) fn adjust_score_query(uuid7: &str, delta: i32) -> Action {
     Action::UserQuery("userdb_adjust_score".to_string(), payload.to_string())
 }
 
+/// Rename query (engine tunnels this to the user-db's set-username bridge).
+pub(crate) fn rename_query(uuid7: &str, username: &str) -> Action {
+    let payload = serde_json::json!({ "uuid7": uuid7, "username": username });
+    Action::UserQuery("userdb_rename_user".to_string(), payload.to_string())
+}
+
+/// Delete-user query. The engine fills the loopback actor as owner.
+pub(crate) fn delete_query(uuid7: &str) -> Action {
+    let payload = serde_json::json!({ "uuid7": uuid7 });
+    Action::UserQuery("userdb_delete_user".to_string(), payload.to_string())
+}
+
 /// The fuzzy match score for a user: the best score across the cockatiel
 /// username, the display identity and every channel identity.
 pub(crate) fn fuzzy_match_user(query: &str, user: &UserSummary) -> usize {
@@ -1278,7 +1377,10 @@ fn render_dialog(
         UserDialog::ChannelPick(pick) => render_channel_pick(pick, area, buf, colors),
         UserDialog::ChannelAction(action) => render_channel_action(action, area, buf, colors),
         UserDialog::Permissions(perm) => render_permissions(perm, area, buf, colors),
-        UserDialog::Menu { .. } | UserDialog::AdjustScore { .. } => {
+        UserDialog::Menu { .. }
+        | UserDialog::AdjustScore { .. }
+        | UserDialog::Rename { .. }
+        | UserDialog::DeleteConfirm { .. } => {
             let bold = Style::default()
                 .fg(Color::White)
                 .add_modifier(Modifier::BOLD);
@@ -1312,6 +1414,14 @@ fn render_dialog(
                             " [p] permissions (mod/admin)".to_string(),
                             Style::default().fg(Color::Cyan),
                         ),
+                        (
+                            " [n] rename username".to_string(),
+                            Style::default().fg(Color::Cyan),
+                        ),
+                        (
+                            " [d] delete user".to_string(),
+                            Style::default().fg(Color::LightRed),
+                        ),
                         (String::new(), Style::default()),
                         (
                             " esc to cancel".to_string(),
@@ -1331,6 +1441,32 @@ fn render_dialog(
                         (
                             " Enter to apply   esc to cancel".to_string(),
                             Style::default().fg(Color::DarkGray),
+                        ),
+                    ],
+                ),
+                UserDialog::Rename {
+                    username, input, ..
+                } => (
+                    " rename user ",
+                    vec![
+                        (format!(" New username for {}:", username), bold),
+                        (String::new(), Style::default()),
+                        (format!(" > {}", input), Style::default().fg(Color::White)),
+                        (String::new(), Style::default()),
+                        (
+                            " Enter to rename   esc to cancel".to_string(),
+                            Style::default().fg(Color::DarkGray),
+                        ),
+                    ],
+                ),
+                UserDialog::DeleteConfirm { username, .. } => (
+                    " delete user ",
+                    vec![
+                        (format!(" Delete {} permanently?", username), bold),
+                        (String::new(), Style::default()),
+                        (
+                            " y/enter to delete   n/esc to cancel".to_string(),
+                            Style::default().fg(Color::LightRed),
                         ),
                     ],
                 ),
@@ -1720,6 +1856,12 @@ impl Window for UserManagementWindow {
             Some(UserDialog::Menu { .. }) => "menu:[r|c|s|l|h|p]  cancel:[esc]".to_string(),
             Some(UserDialog::AdjustScore { .. }) => {
                 "type a signed integer  apply:[enter]  cancel:[esc]".to_string()
+            }
+            Some(UserDialog::Rename { .. }) => {
+                "type username  rename:[enter]  cancel:[esc]".to_string()
+            }
+            Some(UserDialog::DeleteConfirm { .. }) => {
+                "delete:[y|enter]  cancel:[n|esc]".to_string()
             }
             Some(UserDialog::LinkPick(_)) => {
                 "search:[type]  pick:[up|down]  select:[enter]  back:[esc]".to_string()
@@ -2127,6 +2269,27 @@ mod tests {
         assert_eq!(parse_delta(""), None);
         assert_eq!(parse_delta("abc"), None);
         assert_eq!(parse_delta("+7"), Some(7));
+    }
+
+    #[test]
+    fn rename_and_delete_queries_carry_the_selected_user() {
+        match rename_query("u1", "new name") {
+            Action::UserQuery(id, payload) => {
+                assert_eq!(id, "userdb_rename_user");
+                let v: serde_json::Value = serde_json::from_str(&payload).unwrap();
+                assert_eq!(v["uuid7"], "u1");
+                assert_eq!(v["username"], "new name");
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+        match delete_query("u2") {
+            Action::UserQuery(id, payload) => {
+                assert_eq!(id, "userdb_delete_user");
+                let v: serde_json::Value = serde_json::from_str(&payload).unwrap();
+                assert_eq!(v["uuid7"], "u2");
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
     }
 
     /// Render the window to a plain string for assertions.

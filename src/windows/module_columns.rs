@@ -26,18 +26,17 @@ pub enum Align {
 pub enum Column {
     Module,
     Status,
+    Time,
+    Autostart,
     Role,
     Rank,
     Cost,
-    Autostart,
     Semver,
     Git,
-    Time,
-    Rate,
 }
 
 /// The number of columns the table knows about.
-pub const COLUMN_COUNT: usize = 10;
+pub const COLUMN_COUNT: usize = 9;
 
 /// The two cells every row reserves before its first column, matching the
 /// list's long-standing indent.
@@ -51,14 +50,13 @@ impl Column {
     pub const ALL: [Column; COLUMN_COUNT] = [
         Column::Module,
         Column::Status,
+        Column::Time,
+        Column::Autostart,
         Column::Role,
         Column::Rank,
         Column::Cost,
-        Column::Autostart,
         Column::Semver,
         Column::Git,
-        Column::Time,
-        Column::Rate,
     ];
 
     /// This column's index into a natural-width array.
@@ -99,66 +97,15 @@ pub struct ColumnSpec {
 /// The module table's column specs. `min_width` is a *content* floor; the
 /// header width is folded in by [`min_width`], so a header can never clip.
 pub const COLUMNS: [ColumnSpec; COLUMN_COUNT] = [
-    ColumnSpec {
-        header: "MODULE",
-        min_width: 20,
-        weight: 3,
-        align: Align::Left,
-    },
-    ColumnSpec {
-        header: "STATUS",
-        min_width: 9,
-        weight: 2,
-        align: Align::Left,
-    },
-    ColumnSpec {
-        header: "ROLE",
-        min_width: 4,
-        weight: 1,
-        align: Align::Left,
-    },
-    ColumnSpec {
-        header: "RANK",
-        min_width: 4,
-        weight: 1,
-        align: Align::Left,
-    },
-    ColumnSpec {
-        header: "COST",
-        min_width: 4,
-        weight: 1,
-        align: Align::Right,
-    },
-    ColumnSpec {
-        header: "AUTOSTART",
-        min_width: 9,
-        weight: 1,
-        align: Align::Left,
-    },
-    ColumnSpec {
-        header: "SEMVER",
-        min_width: 6,
-        weight: 1,
-        align: Align::Left,
-    },
-    ColumnSpec {
-        header: "GIT",
-        min_width: 7,
-        weight: 1,
-        align: Align::Left,
-    },
-    ColumnSpec {
-        header: "TIME",
-        min_width: 6,
-        weight: 2,
-        align: Align::Right,
-    },
-    ColumnSpec {
-        header: "RATE",
-        min_width: 6,
-        weight: 1,
-        align: Align::Right,
-    },
+    ColumnSpec { header: "MODULE", min_width: 20, weight: 3, align: Align::Left },
+    ColumnSpec { header: "STATUS", min_width: 9, weight: 2, align: Align::Left },
+    ColumnSpec { header: "TIME", min_width: 6, weight: 2, align: Align::Right },
+    ColumnSpec { header: "AUTOSTART", min_width: 9, weight: 1, align: Align::Left },
+    ColumnSpec { header: "ROLE", min_width: 4, weight: 1, align: Align::Left },
+    ColumnSpec { header: "RANK", min_width: 4, weight: 1, align: Align::Left },
+    ColumnSpec { header: "COST", min_width: 4, weight: 1, align: Align::Right },
+    ColumnSpec { header: "SEMVER", min_width: 6, weight: 1, align: Align::Left },
+    ColumnSpec { header: "GIT", min_width: 7, weight: 1, align: Align::Left },
 ];
 
 /// Columns are dropped in this order when even their minimum widths cannot
@@ -167,7 +114,6 @@ pub const COLUMNS: [ColumnSpec; COLUMN_COUNT] = [
 /// time are the row's identity and its latency, so they survive longest; at an
 /// absurdly narrow pane the layout may become empty rather than overflow.
 const DROP_ORDER: [Column; COLUMN_COUNT] = [
-    Column::Rate,
     Column::Git,
     Column::Semver,
     Column::Autostart,
@@ -565,24 +511,32 @@ mod tests {
     }
 
     #[test]
-    fn semver_and_git_sit_between_autostart_and_time_with_their_own_floor() {
+    fn columns_follow_the_operator_order_and_version_floors() {
         assert_eq!(Column::Semver.header(), "SEMVER");
         assert_eq!(Column::Git.header(), "GIT");
         assert_eq!(min_width(Column::Semver), 6);
         assert_eq!(min_width(Column::Git), 7);
-        let order: Vec<Column> = Column::ALL.to_vec();
-        let autostart = order.iter().position(|&c| c == Column::Autostart).unwrap();
-        let semver = order.iter().position(|&c| c == Column::Semver).unwrap();
-        let git = order.iter().position(|&c| c == Column::Git).unwrap();
-        let time = order.iter().position(|&c| c == Column::Time).unwrap();
-        assert!(autostart < semver && semver < git && git < time);
-        assert_eq!(COLUMN_COUNT, 10);
+        assert_eq!(
+            Column::ALL,
+            [
+                Column::Module,
+                Column::Status,
+                Column::Time,
+                Column::Autostart,
+                Column::Role,
+                Column::Rank,
+                Column::Cost,
+                Column::Semver,
+                Column::Git,
+            ]
+        );
+        assert_eq!(COLUMN_COUNT, 9);
     }
 
     #[test]
     fn drop_order_spends_the_version_columns_before_the_row_identity() {
         let layout = ColumnLayout::new(40, natural(30, 20));
-        assert!(!layout.is_visible(Column::Rate), "RATE goes first");
+        assert!(!layout.is_visible(Column::Git), "GIT goes first");
         assert!(!layout.is_visible(Column::Git), "GIT goes second");
         assert!(!layout.is_visible(Column::Semver), "SEMVER goes third");
         assert!(layout.is_visible(Column::Module), "MODULE survives longest");
@@ -608,7 +562,7 @@ mod tests {
     #[test]
     fn an_impossibly_narrow_pane_drops_columns_in_priority_order() {
         let layout = ColumnLayout::new(24, natural(30, 20));
-        assert!(!layout.is_visible(Column::Rate), "RATE goes first");
+        assert!(!layout.is_visible(Column::Git), "GIT goes first");
         assert!(
             !layout.is_visible(Column::Autostart),
             "AUTOSTART goes second"
