@@ -54,7 +54,13 @@ struct TuiConfigColorFile {
 pub struct ColorConfig {
     pub borders: HashMap<String, Color>,
     pub status: HashMap<String, Color>,
+    /// The effective platform palette: built-in defaults merged with any
+    /// explicit overrides.
     pub platforms: HashMap<String, Color>,
+    /// ONLY the explicit `colorscheme.platforms` / legacy platform overrides.
+    /// Kept separate so a module-provided colour can beat a built-in default
+    /// while an operator override still beats the module.
+    pub platform_overrides: HashMap<String, Color>,
     /// The app's primary accent (active chrome such as the focused pane
     /// header). Set by `colorscheme.primary`; blank leaves the built-in default.
     pub primary: Color,
@@ -149,9 +155,86 @@ fn apply_maps(
     }
     for (k, v) in platforms {
         if let Some(c) = parse_opt(v) {
+            // Platform colours are drawn into the chart by whichever terminal
+            // is attached, so a truecolor hex override is reduced to the
+            // nearest xterm-256 entry rather than assuming truecolor support.
+            let c = terminal_safe(c);
             colors.platforms.insert(k.clone(), c);
+            // Record explicitness separately: this map is only ever populated
+            // from operator config, never from the built-in defaults.
+            colors.platform_overrides.insert(k.clone(), c);
         }
     }
+}
+
+/// Reduce a truecolor value to the nearest xterm-256 entry. Named/indexed
+/// colours already have a terminal-safe meaning and pass through unchanged.
+fn terminal_safe(c: Color) -> Color {
+    match c {
+        Color::Rgb(r, g, b) => nearest_xterm256(r, g, b),
+        other => other,
+    }
+}
+
+/// The six levels of the xterm-256 colour cube.
+fn cube_level(i: u8) -> u8 {
+    match i {
+        0 => 0,
+        1 => 95,
+        2 => 135,
+        3 => 175,
+        4 => 215,
+        _ => 255,
+    }
+}
+
+/// The closest xterm-256 palette entry to an RGB triple, by squared Euclidean
+/// distance over the 6x6x6 colour cube (16-231) and the 24-step grayscale ramp
+/// (232-255). The 16 system colours are deliberately excluded: their values are
+/// terminal-defined, so they would make the mapping non-deterministic.
+pub fn nearest_xterm256(r: u8, g: u8, b: u8) -> Color {
+    let dist = |cr: u8, cg: u8, cb: u8| -> u32 {
+        let dr = r as i32 - cr as i32;
+        let dg = g as i32 - cg as i32;
+        let db = b as i32 - cb as i32;
+        (dr * dr + dg * dg + db * db) as u32
+    };
+
+    let mut best_index: u8 = 16;
+    let mut best_dist = u32::MAX;
+    for ri in 0..6u8 {
+        for gi in 0..6u8 {
+            for bi in 0..6u8 {
+                let d = dist(cube_level(ri), cube_level(gi), cube_level(bi));
+                if d < best_dist {
+                    best_dist = d;
+                    best_index = 16 + 36 * ri + 6 * gi + bi;
+                }
+            }
+        }
+    }
+    for i in 0..24u8 {
+        let v = 8 + 10 * i;
+        let d = dist(v, v, v);
+        if d < best_dist {
+            best_dist = d;
+            best_index = 232 + i;
+        }
+    }
+    Color::Indexed(best_index)
+}
+
+/// Parse a module-provided hex colour (`#rrggbb`, or bare `rrggbb`) into the
+/// nearest xterm-256 entry. Empty and malformed values return `None`.
+fn parse_module_hex(s: &str) -> Option<Color> {
+    let hex = s.trim().strip_prefix('#').unwrap_or(s.trim());
+    if hex.len() != 6 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+    Some(nearest_xterm256(r, g, b))
 }
 
 /// Load the colour config for the TUI.
@@ -241,6 +324,8 @@ pub fn default_colors() -> ColorConfig {
         borders,
         status,
         platforms,
+        // No operator overrides in the built-in palette.
+        platform_overrides: HashMap::new(),
         // The app's accent pair: the active chrome is cyan, section headers are
         // magenta. Both are the colours the UI already used before they became
         // configurable, so a blank `colorscheme` changes nothing.
@@ -338,6 +423,21 @@ impl ColorConfig {
         } else {
             Color::White
         }
+    }
+
+    /// Resolve a platform's chart colour with the precedence
+    /// **operator override > module-provided colour > built-in default**.
+    ///
+    /// `module_color` is the module's own hex string; empty or malformed values
+    /// are ignored so they cannot accidentally override a sane default.
+    pub fn resolve_platform_color(&self, platform: &str, module_color: &str) -> Color {
+        if let Some(c) = self.platform_overrides.get(platform) {
+            return *c;
+        }
+        if let Some(c) = parse_module_hex(module_color) {
+            return c;
+        }
+        self.platform_color(platform)
     }
 }
 
@@ -448,6 +548,81 @@ mod tests {
             colors.status_color("building"),
             Color::Rgb(119, 158, 203),
             "a status missing from the colorscheme still gets its default"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nearest_xterm256_maps_rgb_into_the_palette() {
+        assert_eq!(nearest_xterm256(0, 0, 0), Color::Indexed(16));
+        assert_eq!(nearest_xterm256(255, 255, 255), Color::Indexed(231));
+        assert_eq!(nearest_xterm256(255, 0, 0), Color::Indexed(196));
+        assert_eq!(nearest_xterm256(0, 255, 0), Color::Indexed(46));
+        assert_eq!(nearest_xterm256(0, 0, 255), Color::Indexed(21));
+        // A near-gray lands on the grayscale ramp rather than a cube cell.
+        match nearest_xterm256(128, 128, 128) {
+            Color::Indexed(i) => assert!((232..=255).contains(&i), "got {i}"),
+            other => panic!("expected an indexed colour, got {other:?}"),
+        }
+        // Every result is in the usable palette range.
+        for r in [0u8, 1, 64, 127, 200, 255] {
+            for g in [0u8, 30, 128, 255] {
+                for b in [0u8, 99, 180, 255] {
+                    match nearest_xterm256(r, g, b) {
+                        Color::Indexed(i) => assert!((16..=255).contains(&i), "{i}"),
+                        other => panic!("expected Indexed, got {other:?}"),
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn platform_colour_precedence_is_config_then_module_then_default() {
+        let mut colors = default_colors();
+        // Module colour beats the built-in default.
+        assert_eq!(
+            colors.resolve_platform_color("twitch", "#ff0000"),
+            Color::Indexed(196)
+        );
+        // Invalid/empty module colours fall back to the default.
+        assert_eq!(colors.resolve_platform_color("twitch", ""), Color::Magenta);
+        assert_eq!(colors.resolve_platform_color("twitch", "not-a-hex"), Color::Magenta);
+        // An explicit operator override beats the module colour.
+        colors.platform_overrides.insert("twitch".to_string(), Color::Cyan);
+        colors.platforms.insert("twitch".to_string(), Color::Cyan);
+        assert_eq!(
+            colors.resolve_platform_color("twitch", "#ff0000"),
+            Color::Cyan
+        );
+        // The defaults themselves are NOT recorded as overrides.
+        let defaults = default_colors();
+        assert!(defaults.platform_overrides.is_empty());
+        assert_eq!(defaults.platform_color("twitch"), Color::Magenta);
+    }
+
+    #[test]
+    fn apply_maps_records_only_explicit_platform_overrides() {
+        let (dir, path) = temp_config_path("config.json");
+        std::fs::write(
+            &path,
+            r##"{"colorscheme":{"platforms":{"twitch":"#00ff00"}}}"##,
+        )
+        .unwrap();
+        let colors = load_colors(&path);
+        assert_eq!(
+            colors.platform_overrides.get("twitch"),
+            Some(&Color::Indexed(46)),
+            "a config hex override is reduced to the nearest xterm-256 entry"
+        );
+        assert!(
+            !colors.platform_overrides.contains_key("youtube"),
+            "a built-in default must not count as an explicit override"
+        );
+        assert_eq!(
+            colors.resolve_platform_color("youtube", "#ff0000"),
+            Color::Indexed(196),
+            "a module colour beats the built-in youtube default"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

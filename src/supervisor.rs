@@ -124,6 +124,20 @@ pub const AUDIT_LIMIT_KEY: &str = "audit_limit";
 /// [`crate::db::DEFAULT_AUDIT_LIMIT`].
 const DEFAULT_AUDIT_LIMIT: i64 = crate::db::DEFAULT_AUDIT_LIMIT as i64;
 
+/// The TUI's `config.json` key: the message chart's default window. Accepts a
+/// duration (`15m`, `2h`, `30 days`, `2` = hours) or `all-time`; an absent or
+/// invalid value falls back to [`DEFAULT_CHART_WINDOW`].
+pub const CHART_WINDOW_KEY: &str = "chart_window";
+
+/// The shipped chart window: 16 hours, matching [`crate::db::ChartTime`]'s
+/// default.
+pub const DEFAULT_CHART_WINDOW: &str = "16h";
+
+/// The TUI's `config.json` key: the support/donation URL shown in the
+/// autostart support pop-up. Empty (the default) means no URL is advertised;
+/// the pop-up still explains how to support the project.
+pub const SUPPORT_URL_KEY: &str = "support_url";
+
 /// The TUI's `config.json` key holding the whole colour scheme. Its scalar
 /// members are backfilled blank so the file advertises them; a blank value
 /// means "use the built-in default" (see [`crate::colors::load_colors`]).
@@ -466,6 +480,34 @@ pub fn read_audit_limit(path: &Path) -> Option<i32> {
         .map(|n| n.clamp(1, i32::MAX as i64) as i32)
 }
 
+/// The TUI's `chart_window` setting. A missing/non-string/invalid value all
+/// fall back to the shipped 16-hour default, so a typo never leaves the chart
+/// asking the engine for a nonsense window.
+pub fn read_chart_window(path: &Path) -> crate::db::ChartTime {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|content| serde_json::from_str::<serde_json::Value>(&content).ok())
+        .and_then(|config| {
+            config
+                .get(CHART_WINDOW_KEY)
+                .and_then(|v| v.as_str())
+                .and_then(crate::db::parse_chart_time)
+        })
+        .unwrap_or_default()
+}
+
+/// The TUI's `support_url` setting, or `None` when the file is missing, is not
+/// an object, or the key is not a string. A string is returned trimmed, so a
+/// blank value reads as `Some("")` (the caller then advertises no URL).
+pub fn read_support_url(path: &Path) -> Option<String> {
+    let content = std::fs::read_to_string(path).ok()?;
+    let config: serde_json::Value = serde_json::from_str(&content).ok()?;
+    config
+        .get(SUPPORT_URL_KEY)
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+}
+
 /// Make sure the TUI's `config.json` exists and carries every default key.
 ///
 /// This is THE writer for that file, so a fresh install (an empty directory, or
@@ -515,6 +557,17 @@ pub fn ensure_tui_config(path: &Path) {
     }
     if !map.contains_key(AUDIT_LIMIT_KEY) {
         map.insert(AUDIT_LIMIT_KEY.to_string(), serde_json::Value::Number(DEFAULT_AUDIT_LIMIT.into()));
+        changed = true;
+    }
+    if !map.contains_key(CHART_WINDOW_KEY) {
+        map.insert(
+            CHART_WINDOW_KEY.to_string(),
+            serde_json::Value::String(DEFAULT_CHART_WINDOW.to_string()),
+        );
+        changed = true;
+    }
+    if !map.contains_key(SUPPORT_URL_KEY) {
+        map.insert(SUPPORT_URL_KEY.to_string(), serde_json::Value::String(String::new()));
         changed = true;
     }
     // The `colorscheme` object: advertise every scalar key (blank = built-in
@@ -3838,6 +3891,80 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
+    #[test]
+    fn chart_window_is_backfilled_and_read_with_a_default_on_bad_values() {
+        let tmp = std::env::temp_dir().join(format!("cockatiel-chartwindow-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let path = tmp.join("config.json");
+
+        // A fresh install advertises the 16h default.
+        ensure_tui_config(&path);
+        let written: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(written[CHART_WINDOW_KEY], serde_json::json!(DEFAULT_CHART_WINDOW));
+        assert_eq!(read_chart_window(&path), crate::db::ChartTime::default());
+
+        // An operator's value is parsed through the shared duration parser.
+        std::fs::write(&path, r#"{"chart_window": " 2 Hr "}"#).unwrap();
+        assert_eq!(
+            read_chart_window(&path),
+            crate::db::ChartTime::Secs(2 * 3600)
+        );
+        std::fs::write(&path, r#"{"chart_window": "all-time"}"#).unwrap();
+        assert_eq!(read_chart_window(&path), crate::db::ChartTime::All);
+        std::fs::write(&path, r#"{"chart_window": 5}"#).unwrap();
+        assert_eq!(read_chart_window(&path), crate::db::ChartTime::default());
+
+        // Missing or invalid -> the default, never a nonsense window.
+        std::fs::write(&path, r#"{"operator_setting": 7}"#).unwrap();
+        assert_eq!(read_chart_window(&path), crate::db::ChartTime::default());
+        std::fs::write(&path, r#"{"chart_window": "banana"}"#).unwrap();
+        assert_eq!(read_chart_window(&path), crate::db::ChartTime::default());
+        assert_eq!(
+            read_chart_window(&tmp.join("missing.json")),
+            crate::db::ChartTime::default()
+        );
+
+        // The writer adds the key to a config that predates it, without
+        // clobbering an existing value.
+        std::fs::write(&path, r#"{"chart_window": "30m"}"#).unwrap();
+        ensure_tui_config(&path);
+        assert_eq!(
+            read_chart_window(&path),
+            crate::db::ChartTime::Secs(30 * 60)
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn support_url_is_backfilled_blank_and_read_trimmed() {
+        let tmp = std::env::temp_dir().join(format!("cockatiel-supporturl-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let path = tmp.join("config.json");
+
+        // A fresh install advertises the key as an empty string.
+        ensure_tui_config(&path);
+        let written: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(written[SUPPORT_URL_KEY], serde_json::json!(""));
+        assert_eq!(read_support_url(&path), Some(String::new()));
+
+        // A missing key is None (the caller falls back to no URL).
+        std::fs::write(&path, r#"{"operator_setting": 7}"#).unwrap();
+        assert_eq!(read_support_url(&path), None);
+
+        // A string is returned trimmed.
+        std::fs::write(&path, r#"{"support_url": "  https://example.com/donate  "}"#).unwrap();
+        assert_eq!(read_support_url(&path), Some("https://example.com/donate".to_string()));
+
+        // A non-string is "nothing said".
+        std::fs::write(&path, r#"{"support_url": 42}"#).unwrap();
+        assert_eq!(read_support_url(&path), None);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
     /// The writer advertises the whole `colorscheme` shape — the scalar keys
     /// blank (blank = built-in default) and the three maps empty (absence =
     /// defaults) — without dumping the default map CONTENTS in, and never
@@ -4527,6 +4654,7 @@ mod tests {
             authority: 0,
             price: 0,
             min_rank: 0.0,
+            color: String::new(),
         };
         // Simulate the stale pre-poll state: alpha was moved to the head of the
         // chain by a Shift+up, but the local entries still show the old order.

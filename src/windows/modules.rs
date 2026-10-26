@@ -11,7 +11,7 @@ use ratatui::widgets::{Block, Borders, Paragraph, Widget};
 use crate::app::{PendingPrompt, Window};
 
 use crate::colors::ColorConfig;
-use crate::db::GlobalStats;
+use crate::db::{GlobalStats, ModuleStatus};
 use crate::hotkeys::{Action, AdoptMode, HotkeyConfig};
 use crate::windows::module_columns::{
     self, Align, Column, ColumnLayout, COLUMN_COUNT,
@@ -546,6 +546,109 @@ pub fn scroll_for(selected: usize, scroll: usize, visible: usize, total: usize) 
     // does the list scroll behind it, holding the cursor in place. Shares the
     // editor list's margin logic so both lists scroll identically.
     editor_scroll_for(selected, scroll, visible, SCROLL_MARGIN, total)
+}
+
+/// A module's minimap marker: a fault, an unanswered prompt, or both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MinimapMarker {
+    Error,
+    Prompt,
+    Both,
+}
+
+/// Whether a module is in a FAULT state the minimap should mark red.
+///
+/// `offline`, `disconnected`, `stopped`, `starting`, `building` and
+/// `restarting` are lifecycle states, not faults — a stopped module is a
+/// deliberate act and a restarting one is coming back. Only a dead process
+/// (`!alive`), an explicit error/crash, or a failed startup is an error.
+pub fn module_error(module: &ModuleStatus) -> bool {
+    !module.alive
+        || module.status == "error"
+        || module.status == "crashed"
+        || module.status.starts_with("startup failed")
+}
+
+/// The minimap's `(height, thumb_start, thumb_len)` for a list of `total`
+/// display lines in a `visible`-line viewport scrolled by `scroll`.
+///
+/// The strip is always at most as tall as the viewport, so it never draws past
+/// the module list into the sections below it. A list shorter than the viewport
+/// has a thumb covering every row; a longer one gets a proportional thumb of at
+/// least one cell, placed from the scroll offset.
+pub fn minimap_geometry(total: usize, visible: usize, scroll: usize) -> (usize, usize, usize) {
+    let height = visible.min(total);
+    if height == 0 {
+        return (0, 0, 0);
+    }
+    if total <= visible {
+        return (height, 0, height);
+    }
+    let thumb_len = height
+        .saturating_mul(visible)
+        .div_ceil(total)
+        .max(1)
+        .min(height);
+    let span = height - thumb_len;
+    let denom = total - visible;
+    let thumb_start = scroll
+        .min(denom)
+        .saturating_mul(span)
+        .checked_div(denom)
+        .unwrap_or(0);
+    (height, thumb_start.min(span), thumb_len)
+}
+
+/// Map a display-line index onto a minimap strip row.
+fn minimap_line_row(line: usize, total: usize, height: usize) -> usize {
+    if total <= 1 || height <= 1 {
+        0
+    } else {
+        (line.saturating_mul(height - 1)) / (total - 1)
+    }
+}
+
+/// Resolve one marker per strip row, aggregating every module that maps there.
+///
+/// If any module at a row has both an error and a waiting prompt — even when
+/// they are different modules sharing the compressed cell — the row is `Both`,
+/// so neither condition is lost.
+fn minimap_markers(
+    stats: &GlobalStats,
+    rows: &[GroupedRow],
+    lines: &[GroupedLine],
+    prompts_waiting: &std::collections::HashSet<&str>,
+    height: usize,
+) -> Vec<Option<MinimapMarker>> {
+    if height == 0 {
+        return Vec::new();
+    }
+    let mut has_error = vec![false; height];
+    let mut has_prompt = vec![false; height];
+    for (line, entry) in lines.iter().enumerate() {
+        let GroupedLine::Row { index } = *entry else {
+            continue;
+        };
+        let EntryKind::Module(mi) = rows[index].kind else {
+            continue;
+        };
+        let module = &stats.module_entries[mi];
+        let row = minimap_line_row(line, lines.len(), height);
+        if module_error(module) {
+            has_error[row] = true;
+        }
+        if prompts_waiting.contains(module.name.as_str()) {
+            has_prompt[row] = true;
+        }
+    }
+    (0..height)
+        .map(|row| match (has_error[row], has_prompt[row]) {
+            (true, true) => Some(MinimapMarker::Both),
+            (true, false) => Some(MinimapMarker::Error),
+            (false, true) => Some(MinimapMarker::Prompt),
+            (false, false) => None,
+        })
+        .collect()
 }
 
 /// The window hint bar's action labels for one selected row.
@@ -2662,16 +2765,21 @@ impl Window for ModulesWindow {
         // engine row and the group headers, then allocated to the pane. The
         // header and every row below share the same layout, so labels sit over
         // their values and no row can push past the pane edge.
+        // The rightmost inner cell belongs to the minimap, so the table gets
+        // everything left of it. The strip is only drawn when the pane is wide
+        // enough to leave at least one table cell beside it.
+        let list_width = inner.width.saturating_sub(1);
         let natural = natural_column_widths(stats, &prompts_waiting);
-        let columns = ColumnLayout::new(inner.width as usize, natural);
-        debug_assert!(columns.used() <= inner.width as usize);
+        let columns = ColumnLayout::new(list_width as usize, natural);
+        debug_assert!(columns.used() <= list_width as usize);
         let header = columns.header_line();
         Line::from(Span::styled(
             header,
             Style::default().fg(Color::DarkGray).add_modifier(Modifier::BOLD),
         ))
-        .render(Rect { x: inner.x, y: inner.y, width: inner.width, height: 1 }, buf);
+        .render(Rect { x: inner.x, y: inner.y, width: list_width, height: 1 }, buf);
         let mut y = inner.y + 1;
+        let list_top = y;
 
         // ── the list: grouped sections, ENGINE first then each stage ──
         //
@@ -3082,11 +3190,67 @@ impl Window for ModulesWindow {
                             )
                         }
                     };
-                    line.render(Rect { x: inner.x, y, width: inner.width, height: 1 }, buf);
+                    line.render(Rect { x: inner.x, y, width: list_width, height: 1 }, buf);
                     if let Some(name) = name {
                         rendered_rows.insert(name, y);
                     }
                     y += 1;
+                }
+            }
+        }
+
+        // ── the minimap: a one-cell overview on the list's right edge ──
+        //
+        // It covers the LIST viewport only, not the whole pane: the strip must
+        // stop where the list stops or a long scroll bar would paint over the
+        // [DATABASES]/[PLATFORMS] sections below.
+        if inner.width >= 2 && !lines.is_empty() {
+            let (height, thumb_start, thumb_len) =
+                minimap_geometry(lines.len(), available_lines, scroll);
+            if height > 0 {
+                let markers = minimap_markers(
+                    stats,
+                    &rows,
+                    &lines,
+                    &prompts_waiting,
+                    height,
+                );
+                let x = inner.x + inner.width - 1;
+                for row in 0..height {
+                    let in_thumb = row >= thumb_start && row < thumb_start + thumb_len;
+                    let marker = markers.get(row).copied().flatten();
+                    // A prompt-only marker blinks: on the dark phase it yields
+                    // to the track/thumb. A cell that is BOTH error and prompt
+                    // stays visible in both phases — purple when lit, red when
+                    // dark — so the error can never blink out of sight.
+                    let visible_marker = match marker {
+                        Some(MinimapMarker::Prompt) if !prompt_flash_on => None,
+                        Some(MinimapMarker::Both) if !prompt_flash_on => Some(MinimapMarker::Error),
+                        other => other,
+                    };
+                    let (symbol, fg) = match visible_marker {
+                        Some(MinimapMarker::Error) => ("█", Some(Color::Red)),
+                        Some(MinimapMarker::Prompt) => ("█", Some(Color::LightBlue)),
+                        Some(MinimapMarker::Both) => ("█", Some(Color::Magenta)),
+                        None if in_thumb => (" ", None),
+                        None => ("│", Some(Color::DarkGray)),
+                    };
+                    let mut style = Style::default();
+                    if let Some(fg) = fg {
+                        style = style.fg(fg);
+                    }
+                    if in_thumb {
+                        style = style.bg(Color::DarkGray);
+                    }
+                    Line::from(Span::styled(symbol, style)).render(
+                        Rect {
+                            x,
+                            y: list_top + row as u16,
+                            width: 1,
+                            height: 1,
+                        },
+                        buf,
+                    );
                 }
             }
         }
@@ -3673,6 +3837,7 @@ mod tests {
             authority: 0,
             price: 0,
             min_rank: 0.0,
+            color: String::new(),
         }
     }
 
@@ -4180,7 +4345,7 @@ SECRET=s3
         let waiting: std::collections::HashSet<&str> =
             prompts.iter().map(|p| p.prompt.origin.as_str()).collect();
         let natural = super::natural_column_widths(stats, &waiting);
-        ColumnLayout::new(width.saturating_sub(2) as usize, natural)
+        ColumnLayout::new(width.saturating_sub(3) as usize, natural)
     }
 
     fn bg_at(buf: &ratatui::buffer::Buffer, x: usize, y: u16) -> Color {
@@ -4328,7 +4493,13 @@ SECRET=s3
             &prompts,
         );
         let y = row_y(&buf, "cockatiel-engine");
+        let strip_x = width - 2;
         for x in 0..width {
+            // The minimap's thumb legitimately shares the row; it is not the
+            // engine row blinking.
+            if x == strip_x {
+                continue;
+            }
             assert_ne!(
                 buf[(x, y)].bg,
                 Color::DarkGray,
@@ -4785,6 +4956,175 @@ SECRET=s3
         assert_eq!(cfg["port"], "abc", "cfg: {}", cfg);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    // ── minimap ─────────────────────────────────────────────────────────
+
+    #[test]
+    fn minimap_geometry_fills_short_lists_and_tracks_scroll() {
+        // A list that fits the viewport gets a full-height thumb.
+        assert_eq!(super::minimap_geometry(5, 10, 0), (5, 0, 5));
+        // Top of a scrollable list.
+        let (height, start, len) = super::minimap_geometry(100, 10, 0);
+        assert_eq!(height, 10);
+        assert_eq!(start, 0);
+        assert!(len >= 1 && len <= height);
+        // Bottom of the same list: the thumb ends exactly at the bottom.
+        let (height, start, len) = super::minimap_geometry(100, 10, 90);
+        assert_eq!(height, 10);
+        assert_eq!(start + len, height);
+        // Empty lists and zero-height viewports are safe.
+        assert_eq!(super::minimap_geometry(0, 0, 0), (0, 0, 0));
+        assert_eq!(super::minimap_geometry(0, 10, 0), (0, 0, 0));
+        assert_eq!(super::minimap_geometry(10, 0, 0), (0, 0, 0));
+        // A compressed list still has at least one thumb row.
+        let (height, _, len) = super::minimap_geometry(1000, 3, 0);
+        assert_eq!(height, 3);
+        assert!(len >= 1 && len <= height);
+    }
+
+    #[test]
+    fn only_fault_states_count_as_minimap_errors() {
+        let mut m = module("m");
+        for status in ["error", "crashed", "startup failed: boom"] {
+            m.status = status.to_string();
+            assert!(super::module_error(&m), "{status} must be an error");
+        }
+        m.status = "connected".to_string();
+        m.alive = false;
+        assert!(super::module_error(&m), "a dead module is an error");
+
+        m.alive = true;
+        for status in [
+            "offline",
+            "disconnected",
+            "stopped",
+            "starting",
+            "building",
+            "restarting",
+        ] {
+            m.status = status.to_string();
+            assert!(!super::module_error(&m), "{status} is lifecycle, not an error");
+        }
+    }
+
+    #[test]
+    fn minimap_marks_errors_prompts_and_both_across_the_flash_phase() {
+        let mut stats = stats_with(&[
+            ("err", "preprocess"),
+            ("wait", "preprocess"),
+            ("both", "preprocess"),
+        ]);
+        stats.module_entries[0].status = "error".to_string();
+        stats.module_entries[2].status = "crashed".to_string();
+        let prompts = [prompt_from("wait"), prompt_from("both")];
+        let (width, height) = (140u16, 40u16);
+        let layout = layout_with_prompts(&stats, &prompts, width);
+        let strip_x = width - 2;
+
+        let lit = render_buffer_with_prompts(
+            &mut ModulesWindow::new(),
+            &stats,
+            width,
+            height,
+            &prompts,
+        );
+        let err_y = module_row_y(&lit, &layout, "err");
+        let wait_y = module_row_y(&lit, &layout, "wait");
+        let both_y = module_row_y(&lit, &layout, "both");
+        assert_eq!(lit[(strip_x, err_y)].fg, Color::Red);
+        assert_eq!(lit[(strip_x, wait_y)].fg, Color::LightBlue);
+        assert_eq!(lit[(strip_x, both_y)].fg, Color::Magenta);
+
+        let mut dark_stats = stats.clone();
+        dark_stats.pause_flash_tick = crate::app::AppState::PROMPT_FLASH_TICKS;
+        let dark = render_buffer_with_prompts(
+            &mut ModulesWindow::new(),
+            &dark_stats,
+            width,
+            height,
+            &prompts,
+        );
+        let dark_wait_y = module_row_y(&dark, &layout, "wait");
+        let dark_both_y = module_row_y(&dark, &layout, "both");
+        assert_ne!(
+            dark[(strip_x, dark_wait_y)].fg,
+            Color::LightBlue,
+            "a prompt-only marker must blink off"
+        );
+        assert_ne!(dark[(strip_x, dark_wait_y)].symbol(), "█");
+        assert_eq!(
+            dark[(strip_x, dark_both_y)].fg,
+            Color::Red,
+            "the error half of a both-marker survives the dark phase"
+        );
+        assert_eq!(dark[(strip_x, err_y)].fg, Color::Red);
+    }
+
+    #[test]
+    fn minimap_thumb_is_contiguous_and_reaches_the_bottom_at_max_scroll() {
+        let stats = stats_with_modules(40);
+        let (width, height) = (140u16, 20u16);
+        let rows = super::grouped_rows(&stats);
+        let lines = super::grouped_lines(&rows);
+        let mut win = ModulesWindow::new();
+        win.selected = rows.len() - 1;
+        let buf = render_buffer_with_prompts(&mut win, &stats, width, height, &[]);
+        let strip_x = width - 2;
+        let list_top = 2u16;
+        let visible = height - 3;
+        let (strip_h, start, len) =
+            super::minimap_geometry(lines.len(), visible as usize, win.scroll);
+        assert!(strip_h > 0);
+        assert_eq!(start + len, strip_h, "the thumb must reach the bottom");
+
+        let thumb_rows: Vec<usize> = (0..strip_h)
+            .filter(|row| bg_at(&buf, strip_x as usize, list_top + *row as u16) == Color::DarkGray)
+            .collect();
+        assert!(!thumb_rows.is_empty(), "no thumb was drawn");
+        for pair in thumb_rows.windows(2) {
+            assert_eq!(pair[0] + 1, pair[1], "thumb rows must be contiguous");
+        }
+        assert_eq!(*thumb_rows.last().unwrap(), strip_h - 1);
+        assert!(
+            list_top + strip_h as u16 <= 1 + (height - 2),
+            "the strip must never draw past the list viewport"
+        );
+    }
+
+    #[test]
+    fn minimap_stops_before_the_database_section() {
+        let stats = stats_with_modules(2);
+        let (width, height) = (140u16, 40u16);
+        let buf = render_buffer_with_prompts(&mut ModulesWindow::new(), &stats, width, height, &[]);
+        let rows = super::grouped_rows(&stats);
+        let lines = super::grouped_lines(&rows);
+        let (strip_h, _, _) = super::minimap_geometry(lines.len(), (height - 3) as usize, 0);
+        let strip_x = width - 2;
+        let strip_bottom = 2 + strip_h as u16 - 1;
+        let db_y = row_y(&buf, "[DATABASES]");
+        assert!(strip_bottom < db_y, "the strip ran into [DATABASES]");
+        for y in db_y..height {
+            assert_ne!(buf[(strip_x, y)].symbol(), "│");
+            assert_ne!(buf[(strip_x, y)].symbol(), "█");
+            assert_ne!(buf[(strip_x, y)].bg, Color::DarkGray);
+        }
+    }
+
+    #[test]
+    fn the_table_stops_before_the_minimap_strip() {
+        let stats = stats_with(&[("m", "preprocess")]);
+        let width = 84u16;
+        let layout = layout_with_prompts(&stats, &[], width);
+        assert!(
+            layout.used() <= (width - 3) as usize,
+            "the table allocated {} cells past the strip",
+            layout.used()
+        );
+        assert!(
+            super::module_columns::display_width(&layout.header_line()) <= (width - 3) as usize,
+            "the header must not paint over the strip"
+        );
     }
 }
 
@@ -5257,7 +5597,7 @@ mod engine_row_tests {
     fn layout_for(stats: &GlobalStats, width: u16) -> ColumnLayout {
         let prompts = std::collections::HashSet::new();
         let natural = super::natural_column_widths(stats, &prompts);
-        ColumnLayout::new(width.saturating_sub(2) as usize, natural)
+        ColumnLayout::new(width.saturating_sub(3) as usize, natural)
     }
 
     /// The byte index just past the TIME cell in a rendered line, accounting
@@ -6889,7 +7229,7 @@ mod engine_row_tests {
         module.avg_ms = Some(0.4);
 
         let width = 84u16;
-        let inner = width.saturating_sub(2) as usize;
+        let inner = width.saturating_sub(3) as usize;
         let layout = layout_for(&stats, width);
         assert!(
             layout.used() <= inner,
@@ -6977,7 +7317,7 @@ mod engine_row_tests {
         let mut stats = stats_with(&[("clip", "preprocess")]);
         stats.engine_status = "connected".to_string();
         let width = 142u16;
-        let inner = width.saturating_sub(2) as usize;
+        let inner = width.saturating_sub(3) as usize;
         let prompts = std::collections::HashSet::new();
         let natural = super::natural_column_widths(&stats, &prompts);
         let layout = layout_for(&stats, width);
@@ -7045,7 +7385,7 @@ mod engine_row_tests {
             let _ = super::tests::render(&mut super::ModulesWindow::new(), &stats, width, 8);
             let layout = layout_for(&stats, width);
             assert!(
-                layout.used() <= width.saturating_sub(2) as usize,
+                layout.used() <= width.saturating_sub(3) as usize,
                 "width {width}: allocated {} cells",
                 layout.used()
             );

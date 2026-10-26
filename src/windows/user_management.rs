@@ -1,5 +1,3 @@
-use std::collections::HashMap;
-
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Margin, Rect};
@@ -39,15 +37,6 @@ pub struct UserManagementWindow {
     /// Whether the account being linked is already merged (more than one
     /// channel), captured alongside the candidates. Gates the 3-option prompt.
     link_source_merged: bool,
-    /// The `(uuid7, score)` of the user the action menu was opened on, captured
-    /// in [`UserManagementWindow::open_menu`] (the dialog-key path cannot reach
-    /// `stats`). A successful adjustment applies optimistically on top of this
-    /// base. Refreshed on every menu open and cleared once the dialog closes.
-    menu_base: Option<(String, i32)>,
-    /// Pending optimistic score deltas by uuid7: `(base_score, accumulated
-    /// delta)`. A row displays `base + delta` until the polled score moves off
-    /// `base`, at which point the entry is reconciled away.
-    optimistic: HashMap<String, (i32, i32)>,
     /// The selected user's linked channels (raw `"platform:channel_id (handle)"`
     /// strings), captured in [`UserManagementWindow::open_menu`] because the
     /// dialog-key path cannot reach `stats`. Drives the channels sub-menu.
@@ -330,8 +319,6 @@ impl UserManagementWindow {
             status: None,
             link_candidates: Vec::new(),
             link_source_merged: false,
-            menu_base: None,
-            optimistic: HashMap::new(),
             menu_channels: Vec::new(),
             menu_roles: (false, false, false, false),
         }
@@ -398,24 +385,10 @@ impl UserManagementWindow {
             user.is_admin,
             user.is_owner,
         );
-        // Capture the base score so a later adjustment can be shown instantly;
-        // the dialog-key path has no access to `stats`.
-        self.menu_base = Some((user.uuid7.clone(), user.score));
         self.dialog = Some(UserDialog::Menu {
             uuid7: user.uuid7.clone(),
             username: user.username.clone(),
         });
-    }
-
-    /// Apply an optimistic score delta for `uuid7`, but only when the open menu
-    /// was captured for that same user. A no-op otherwise (e.g. a dialog opened
-    /// directly in tests, or a stale menu from a previous selection).
-    fn bump_optimistic(&mut self, uuid7: &str, delta: i32) {
-        if let Some((base_uuid, base)) = self.menu_base.clone() {
-            if base_uuid == uuid7 {
-                apply_optimistic(&mut self.optimistic, uuid7, base, delta);
-            }
-        }
     }
 
     // ── key handling ────────────────────────────────────────────────
@@ -463,13 +436,11 @@ impl UserManagementWindow {
                     Some(Action::Noop)
                 }
                 KeyCode::Char('r') => {
-                    self.status = Some(format!("reprimand sent for {}", username));
+                    self.status = Some(format!("reprimand requested for {}", username));
                     Some(rate_query(&uuid7, RateKind::Reprimand, ""))
                 }
                 KeyCode::Char('c') => {
-                    self.status = Some(format!("commendation sent for {}", username));
-                    // A commendation adds +1; show it before the poll lands.
-                    self.bump_optimistic(&uuid7, 1);
+                    self.status = Some(format!("commendation requested for {}", username));
                     Some(rate_query(&uuid7, RateKind::Commend, ""))
                 }
                 KeyCode::Char('s') => {
@@ -533,8 +504,7 @@ impl UserManagementWindow {
                 }
                 KeyCode::Enter => match parse_delta(&input) {
                     Some(delta) => {
-                        self.status = Some(format!("score {:+} applied to {}", delta, username));
-                        self.bump_optimistic(&uuid7, delta);
+                        self.status = Some(format!("score {:+} requested for {}", delta, username));
                         Some(adjust_score_query(&uuid7, delta))
                     }
                     None => {
@@ -985,10 +955,10 @@ impl UserManagementWindow {
             } else {
                 Self::rank_color(&tier)
             };
-            // While an optimistic delta is pending, show `base + delta` instead
-            // of the (stale) polled score so the row reacts instantly.
-            let shown_score =
-                optimistic_score(user.score, self.optimistic.get(&user.uuid7).copied());
+            // The score ALWAYS comes from the user-db poll. The TUI never
+            // infers or optimistically applies an adjustment; a mutation is
+            // reflected only once the authoritative response/poll supplies it.
+            let shown_score = user.score;
             let score_color = if is_selected {
                 Color::Black
             } else if shown_score > 0 {
@@ -1200,38 +1170,6 @@ pub(crate) fn adjust_score_query(uuid7: &str, delta: i32) -> Action {
         "multiplier": false,
     });
     Action::UserQuery("userdb_adjust_score".to_string(), payload.to_string())
-}
-
-/// The score a row should display: the pending optimistic value while one is
-/// recorded for the user, otherwise the polled value.
-pub(crate) fn optimistic_score(user_score: i32, pending: Option<(i32, i32)>) -> i32 {
-    match pending {
-        Some((base, delta)) => base.saturating_add(delta),
-        None => user_score,
-    }
-}
-
-/// Accumulate an optimistic delta for `uuid7` on top of `base`. Multiple
-/// adjustments issued before the poll catches up sum together.
-pub(crate) fn apply_optimistic(
-    optimistic: &mut HashMap<String, (i32, i32)>,
-    uuid7: &str,
-    base: i32,
-    delta: i32,
-) {
-    let entry = optimistic.entry(uuid7.to_string()).or_insert((base, 0));
-    entry.1 = entry.1.saturating_add(delta);
-}
-
-/// Drop optimistic entries the poll has caught up on (the polled score no
-/// longer equals the captured base) or whose user has vanished.
-pub(crate) fn reconcile(optimistic: &mut HashMap<String, (i32, i32)>, polled: &[UserSummary]) {
-    optimistic.retain(|uuid, (base, _)| {
-        polled
-            .iter()
-            .find(|u| &u.uuid7 == uuid)
-            .is_some_and(|u| u.score == *base)
-    });
 }
 
 /// The fuzzy match score for a user: the best score across the cockatiel
@@ -1764,14 +1702,6 @@ impl Window for UserManagementWindow {
         let list = self.filtered_users(&stats.users);
         self.clamp_selection(list.len());
 
-        // A closed dialog re-captures its base on the next open. The optimistic
-        // map is then reconciled against the fresh poll: an entry whose user
-        // vanished or whose polled score moved off the base is dropped.
-        if self.dialog.is_none() {
-            self.menu_base = None;
-        }
-        reconcile(&mut self.optimistic, &stats.users);
-
         let border_color = if is_active {
             colors.active_border_color("user management")
         } else {
@@ -1876,20 +1806,27 @@ impl Window for UserManagementWindow {
         }
 
         let status_rows = u16::from(self.status.is_some());
+        let error_rows = u16::from(stats.user_last_error.is_some());
         let list_area = Rect {
             x: content.x,
             y: content.y + 2,
             width: content.width,
-            height: content.height.saturating_sub(2 + status_rows),
+            height: content
+                .height
+                .saturating_sub(2 + status_rows + error_rows),
         };
         self.render_rows(list_area, buf, &list);
 
-        // Band 3: the status line, pinned above the hotkey bar.
+        // Band 3: the status line, pinned above the userdb error line / hotkey
+        // bar. A status only says what was REQUESTED; the authoritative score
+        // still comes from the user-db poll.
+        let error_offset = u16::from(stats.user_last_error.is_some());
         if let Some(status) = &self.status {
-            if content.height >= 1 {
+            if content.height > error_offset {
                 let style = if status.contains("coming soon")
                     || status.contains("must be")
                     || status.contains("cancelled")
+                    || status.contains("requested")
                 {
                     Style::default().fg(Color::Yellow)
                 } else {
@@ -1902,7 +1839,34 @@ impl Window for UserManagementWindow {
                 .render(
                     Rect {
                         x: content.x,
-                        y: content.y + content.height.saturating_sub(1),
+                        y: content
+                            .y
+                            .saturating_add(content.height)
+                            .saturating_sub(1 + error_offset),
+                        width: content.width,
+                        height: 1,
+                    },
+                    buf,
+                );
+            }
+        }
+
+        // The last userdb failure stays visible until a successful response
+        // clears it. Rendered red so a denied/failed mutation is never mistaken
+        // for an applied one.
+        if let Some(err) = &stats.user_last_error {
+            if content.height >= 1 {
+                Line::from(Span::styled(
+                    format!("  userdb: {}", truncate(err, content.width as usize)),
+                    Style::default().fg(Color::LightRed),
+                ))
+                .render(
+                    Rect {
+                        x: content.x,
+                        y: content
+                            .y
+                            .saturating_add(content.height)
+                            .saturating_sub(1),
                         width: content.width,
                         height: 1,
                     },
@@ -2165,82 +2129,88 @@ mod tests {
         assert_eq!(parse_delta("+7"), Some(7));
     }
 
-    #[test]
-    fn optimistic_score_prefers_the_pending_value() {
-        assert_eq!(optimistic_score(60, None), 60);
-        assert_eq!(optimistic_score(60, Some((60, -5))), 55);
-        assert_eq!(optimistic_score(60, Some((60, 7))), 67);
-        assert_eq!(optimistic_score(-8, Some((-8, -1))), -9);
+    /// Render the window to a plain string for assertions.
+    fn rendered(w: &mut UserManagementWindow, stats: &GlobalStats) -> String {
+        let colors = default_colors();
+        let hotkeys = default_hotkeys();
+        let mut buf = Buffer::empty(Rect::new(0, 0, 100, 30));
+        w.render(
+            Rect::new(0, 0, 100, 30),
+            &mut buf,
+            true,
+            stats,
+            &colors,
+            &hotkeys,
+            &[],
+        );
+        let mut all = String::new();
+        for y in 0..30u16 {
+            for x in 0..100u16 {
+                all.push_str(buf[(x, y)].symbol());
+            }
+            all.push('\n');
+        }
+        all
     }
 
     #[test]
-    fn optimistic_entries_accumulate_then_reconcile() {
-        let mut pending = HashMap::new();
-        apply_optimistic(&mut pending, "u1", 60, -5);
-        apply_optimistic(&mut pending, "u1", 60, 3);
-        assert_eq!(pending.get("u1").copied(), Some((60, -2)));
-        assert_eq!(optimistic_score(60, pending.get("u1").copied()), 58);
+    fn a_polled_score_change_is_reflected_immediately() {
+        let mut w = UserManagementWindow::new();
+        let mut stats = stats_with_users();
+        let first = rendered(&mut w, &stats);
+        assert!(first.contains("     60"), "expected the polled score:\n{}", first);
 
-        // The poll still reports the base score: the pending delta is kept.
-        reconcile(&mut pending, &[user("u1", "alice", 60, 0.9, &[])]);
-        assert_eq!(pending.len(), 1);
-
-        // The poll catches up: the entry is dropped and the polled value shows.
-        reconcile(&mut pending, &[user("u1", "alice", 58, 0.9, &[])]);
-        assert!(pending.is_empty());
-        assert_eq!(optimistic_score(58, pending.get("u1").copied()), 58);
+        // The only score source is `UserSummary.score`; a fresh poll lands.
+        stats.users[0].score = 55;
+        let after = rendered(&mut w, &stats);
+        assert!(after.contains("     55"), "a poll change must show at once:\n{}", after);
+        assert!(!after.contains("     60"), "the stale score must not linger:\n{}", after);
     }
 
     #[test]
-    fn reconcile_drops_vanished_users() {
-        let mut pending = HashMap::new();
-        apply_optimistic(&mut pending, "gone", 10, 1);
-        reconcile(&mut pending, &[]);
-        assert!(pending.is_empty());
-    }
-
-    #[test]
-    fn applying_an_adjustment_updates_the_row_optimistically() {
+    fn issuing_an_adjustment_does_not_change_the_rendered_score() {
         let mut w = UserManagementWindow::new();
         let mut stats = stats_with_users();
 
-        // Enter opens the menu on alice (u1, score 60) and captures the base.
+        // Open the menu on alice (u1, score 60), then request -5.
         w.handle_key(
             KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()),
             &mut stats,
         );
-        assert_eq!(w.menu_base, Some(("u1".to_string(), 60)));
-
-        // `s` then entering `-2` emits the query and accumulates the delta.
         assert_eq!(w.dialog_key(key('s')), Some(Action::Noop));
         assert_eq!(w.dialog_key(key('-')), Some(Action::Noop));
-        assert_eq!(w.dialog_key(key('2')), Some(Action::Noop));
-        assert!(matches!(
-            w.dialog_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty())),
-            Some(Action::UserQuery(_, _))
-        ));
-        assert_eq!(w.optimistic.get("u1").copied(), Some((60, -2)));
-        assert_eq!(optimistic_score(60, w.optimistic.get("u1").copied()), 58);
+        assert_eq!(w.dialog_key(key('5')), Some(Action::Noop));
+        let action = w
+            .dialog_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()))
+            .unwrap();
+        assert!(matches!(action, Action::UserQuery(_, _)));
+
+        // The query was emitted, but until the user-db answers the row still
+        // shows the polled value — never a fabricated 55.
+        let after = rendered(&mut w, &stats);
+        assert!(after.contains("     60"), "the polled score must remain:\n{}", after);
+        assert!(!after.contains("     55"), "the TUI must not infer a new score:\n{}", after);
+        assert!(
+            after.contains("requested"),
+            "the status must say requested, not applied:\n{}",
+            after
+        );
     }
 
     #[test]
-    fn commend_bumps_score_optimistically_but_reprimand_does_not() {
+    fn a_failed_mutation_keeps_the_polled_score_and_shows_the_error() {
         let mut w = UserManagementWindow::new();
         let mut stats = stats_with_users();
-        w.handle_key(
-            KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()),
-            &mut stats,
-        );
-        w.dialog_key(key('c'));
-        assert_eq!(w.optimistic.get("u1").copied(), Some((60, 1)));
+        stats.user_last_error = Some("score adjustment denied".to_string());
 
-        let mut w2 = UserManagementWindow::new();
-        w2.handle_key(
-            KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()),
-            &mut stats,
+        let text = rendered(&mut w, &stats);
+        assert!(text.contains("     60"), "the polled score must stand:\n{}", text);
+        assert!(!text.contains("     55"), "no inferred score after a failure:\n{}", text);
+        assert!(
+            text.contains("userdb: score adjustment denied"),
+            "the userdb error line must render:\n{}",
+            text
         );
-        w2.dialog_key(key('r'));
-        assert!(w2.optimistic.is_empty(), "a reprimand changes no score");
     }
 
     #[test]

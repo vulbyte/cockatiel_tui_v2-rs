@@ -15,8 +15,10 @@ use crate::hotkeys::{Action, HotkeyConfig};
 ///
 /// The order is the `stream-leaderboard` module's (points earned, highest
 /// first); the TUI never re-sorts, so the window and the engine agree on the
-/// ranking. The user-db rows the parent polls are used only to colour each name
-/// by its rank tier.
+/// ranking. The leaderboard supplies the ORDER and the per-stream `earned`
+/// figure, but never the displayed total: that is always the user-db row's
+/// lifetime `total_score`, looked up by uuid7 (and rendered as `—` when the user
+/// has no user-db row). The user-db row also colours each name by rank tier.
 pub struct UsersWindow {
     /// Index into the filtered list.
     selected: usize,
@@ -159,13 +161,11 @@ impl UsersWindow {
                 break;
             }
             let is_selected = idx == self.selected;
-            // Colour the name by the user's tier when the user-db row is known.
-            let tier = stats
-                .users
-                .iter()
-                .find(|u| u.uuid7 == entry.uuid)
-                .map(|u| u.rank_tier())
-                .unwrap_or_default();
+            // The user-db row is the ONLY source of the displayed score. The
+            // leaderboard's `entry.score` is a per-message snapshot and is
+            // deliberately not used here.
+            let db_user = stats.users.iter().find(|u| u.uuid7 == entry.uuid);
+            let tier = db_user.map(|u| u.rank_tier()).unwrap_or_default();
             let name_color = if is_selected {
                 Color::Black
             } else if tier.is_empty() {
@@ -196,7 +196,10 @@ impl UsersWindow {
                     row_style(is_selected).fg(earned_color),
                 ),
                 Span::styled(
-                    format!("{:>9}", entry.score),
+                    match db_user {
+                        Some(u) => format!("{:>9}", u.total_score),
+                        None => format!("{:>9}", "—"),
+                    },
                     row_style(is_selected).fg(if is_selected { Color::Black } else { Color::Gray }),
                 ),
             ]);
@@ -489,6 +492,59 @@ mod tests {
         assert!(w.filter.is_empty());
         assert!(!w.filtering);
         assert_eq!(w.filtered_entries(&stats).len(), 4);
+    }
+
+    fn rendered(stats: &GlobalStats) -> String {
+        let mut w = UsersWindow::new();
+        let colors = default_colors();
+        let hotkeys = default_hotkeys();
+        let mut buf = Buffer::empty(Rect::new(0, 0, 80, 24));
+        w.render(Rect::new(0, 0, 80, 24), &mut buf, true, stats, &colors, &hotkeys, &[]);
+        let mut all = String::new();
+        for y in 0..24u16 {
+            for x in 0..80u16 {
+                all.push_str(buf[(x, y)].symbol());
+            }
+            all.push('\n');
+        }
+        all
+    }
+
+    #[test]
+    fn total_comes_from_the_userdb_not_the_leaderboard_snapshot() {
+        let mut stats = stats_with_users();
+        // The leaderboard's `score` is a stale per-message snapshot (999); the
+        // user-db row is authoritative (60, lifetime total 60).
+        stats.leaderboard[0].score = 999;
+        let text = rendered(&stats);
+        assert!(text.contains("       60"), "must render the user-db score:\n{}", text);
+        assert!(!text.contains("999"), "must never render the leaderboard score:\n{}", text);
+    }
+
+    #[test]
+    fn total_column_uses_lifetime_total_score() {
+        let mut stats = stats_with_users();
+        // Current score and lifetime total differ: the column is `total`.
+        stats.users[0].score = 60;
+        stats.users[0].total_score = 123;
+        stats.leaderboard[0].score = 999;
+        let text = rendered(&stats);
+        assert!(text.contains("      123"), "must render total_score:\n{}", text);
+        assert!(!text.contains("       60"), "must not render the current score:\n{}", text);
+        assert!(!text.contains("999"), "must not render the leaderboard score:\n{}", text);
+    }
+
+    #[test]
+    fn a_missing_userdb_row_renders_an_unknown_marker() {
+        let mut stats = stats_with_users();
+        // The leaderboard has a chatter the user-db poll does not know about.
+        stats
+            .leaderboard
+            .push(entry("u-unknown", "erin", 5, 999));
+        let text = rendered(&stats);
+        assert!(text.contains("erin"), "the leaderboard row still renders:\n{}", text);
+        assert!(text.contains("—"), "a missing user-db row shows the unknown marker:\n{}", text);
+        assert!(!text.contains("999"), "never fall back to the leaderboard score:\n{}", text);
     }
 
     #[test]

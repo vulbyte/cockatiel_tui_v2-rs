@@ -102,7 +102,7 @@ impl WsClient {
             event_tx,
             command_rx,
             stats: db::GlobalStats::default(),
-            poll_set: db::core_queries().into_iter().map(|(k, v)| (k.to_string(), v)).collect(),
+            poll_set: db::core_queries(db::ChartTime::default(), 240).into_iter().map(|(k, v)| (k.to_string(), v)).collect(),
             parent_mode: false,
             stopped: Arc::new(AtomicBool::new(false)),
         }
@@ -122,7 +122,7 @@ impl WsClient {
             event_tx,
             command_rx,
             stats: db::GlobalStats::default(),
-            poll_set: db::core_queries().into_iter().map(|(k, v)| (k.to_string(), v)).collect(),
+            poll_set: db::core_queries(db::ChartTime::default(), 240).into_iter().map(|(k, v)| (k.to_string(), v)).collect(),
             parent_mode: true,
             stopped: Arc::new(AtomicBool::new(false)),
         }

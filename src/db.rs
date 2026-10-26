@@ -43,6 +43,10 @@ pub struct ModuleStatus {
     /// message, from its manifest. 0.0 = no rank requirement. Displayed as a
     /// tier name (see `rank_chart`).
     pub min_rank: f32,
+    /// A module-provided chart colour, as a hex string (`#rrggbb`). Empty when
+    /// the module does not advertise one; an invalid value falls back to the
+    /// built-in platform colour.
+    pub color: String,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -90,7 +94,10 @@ pub struct LeaderboardEntry {
     pub username: String,
     /// Points earned this stream (current score − first-seen score).
     pub earned: i32,
-    /// The user's live total score.
+    /// The user's live total score as of the leaderboard snapshot. Kept in the
+    /// wire model but NOT rendered: the top-users window always shows the
+    /// user-db's authoritative score instead.
+    #[allow(dead_code)]
     pub score: i32,
 }
 
@@ -146,6 +153,192 @@ pub struct UserValue {
     pub value: String,
 }
 
+/// The span of time shown by the message chart.
+///
+/// `Secs(0)` is never produced by [`parse_chart_time`]; the engine's wire
+/// contract uses `window_secs = 0` for all-time, represented here as [`All`].
+/// [`All`]: ChartTime::All
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChartTime {
+    Secs(u64),
+    All,
+}
+
+impl Default for ChartTime {
+    fn default() -> Self {
+        // 16 hours is the shipped chart window.
+        ChartTime::Secs(16 * 3600)
+    }
+}
+
+/// The preset ladder, ascending in duration with all-time last. Consumers sort
+/// or cycle this order; it is the one place the preset values live.
+pub const CHART_PRESETS: &[ChartTime] = &[
+    ChartTime::Secs(5 * 60),
+    ChartTime::Secs(30 * 60),
+    ChartTime::Secs(60 * 60),
+    ChartTime::Secs(4 * 3600),
+    ChartTime::Secs(8 * 3600),
+    ChartTime::Secs(16 * 3600),
+    ChartTime::Secs(24 * 3600),
+    ChartTime::Secs(7 * 24 * 3600),
+    ChartTime::Secs(14 * 24 * 3600),
+    ChartTime::Secs(30 * 24 * 3600),
+    ChartTime::Secs(90 * 24 * 3600),
+    ChartTime::Secs(365 * 24 * 3600),
+    ChartTime::All,
+];
+
+impl ChartTime {
+    /// Seconds on the wire; all-time is the engine's sentinel `0`.
+    pub fn window_secs(self) -> u64 {
+        match self {
+            ChartTime::Secs(s) => s,
+            ChartTime::All => 0,
+        }
+    }
+
+    /// The friendly display label. Presets get their short ladder name; a
+    /// custom duration is formatted from its seconds.
+    pub fn label(self) -> String {
+        match self {
+            ChartTime::All => "all-time".to_string(),
+            ChartTime::Secs(s) => preset_label(s)
+                .map(|l| l.to_string())
+                .unwrap_or_else(|| format_duration(s)),
+        }
+    }
+
+    /// A narrower label for tight chrome (the pane title).
+    pub fn short_label(self) -> String {
+        match self {
+            ChartTime::All => "all".to_string(),
+            ChartTime::Secs(_) => self.label(),
+        }
+    }
+
+    /// The next preset in the ladder, wrapping past all-time. A custom duration
+    /// resolves to the next preset strictly longer than it (or all-time when it
+    /// is already longer than the longest preset).
+    pub fn next(self) -> ChartTime {
+        if let Some(i) = CHART_PRESETS.iter().position(|p| *p == self) {
+            return CHART_PRESETS[(i + 1) % CHART_PRESETS.len()];
+        }
+        let ChartTime::Secs(s) = self else {
+            return CHART_PRESETS[0];
+        };
+        CHART_PRESETS
+            .iter()
+            .copied()
+            .find(|p| matches!(p, ChartTime::Secs(ps) if *ps > s))
+            .unwrap_or(ChartTime::All)
+    }
+
+    /// The previous preset in the ladder, wrapping before 5m to all-time. A
+    /// custom duration resolves to the nearest preset strictly shorter than it
+    /// (or all-time when it is shorter than the first preset).
+    pub fn prev(self) -> ChartTime {
+        if let Some(i) = CHART_PRESETS.iter().position(|p| *p == self) {
+            return CHART_PRESETS[(i + CHART_PRESETS.len() - 1) % CHART_PRESETS.len()];
+        }
+        let ChartTime::Secs(s) = self else {
+            return CHART_PRESETS[CHART_PRESETS.len() - 1];
+        };
+        CHART_PRESETS
+            .iter()
+            .rev()
+            .copied()
+            .find(|p| matches!(p, ChartTime::Secs(ps) if *ps < s))
+            .unwrap_or(ChartTime::All)
+    }
+}
+
+fn preset_label(secs: u64) -> Option<&'static str> {
+    Some(match secs {
+        300 => "5m",
+        1_800 => "30m",
+        3_600 => "1h",
+        14_400 => "4h",
+        28_800 => "8h",
+        57_600 => "16h",
+        86_400 => "24h",
+        604_800 => "1w",
+        1_209_600 => "2w",
+        2_592_000 => "1mo",
+        7_776_000 => "3mo",
+        31_536_000 => "1y",
+        _ => return None,
+    })
+}
+
+/// Format a duration in seconds using the largest unit that divides it evenly.
+fn format_duration(secs: u64) -> String {
+    const UNITS: &[(u64, &str)] = &[
+        (31_536_000, "y"),
+        (2_592_000, "mo"),
+        (604_800, "w"),
+        (86_400, "d"),
+        (3_600, "h"),
+        (60, "m"),
+        (1, "s"),
+    ];
+    if secs == 0 {
+        return "0s".to_string();
+    }
+    for (unit, suffix) in UNITS {
+        if secs.is_multiple_of(*unit) {
+            return format!("{}{}", secs / unit, suffix);
+        }
+    }
+    format!("{}s", secs)
+}
+
+/// Parse a chart window from operator input / config.
+///
+/// Units are case-insensitive and surrounding/interior spaces are ignored. A
+/// bare integer means HOURS (`2` = 2h). `all`, `alltime` and `all-time` mean
+/// all-time. Units: `s/sec/secs/second/seconds`, `mi/min/mins/minute/minutes`,
+/// `h/hr/hrs/hour/hours`, `d/day/days`, `w/wk/wks/week/weeks`,
+/// `mo/mon/mons/month/months` (30 days), `y/yr/yrs/year/years` (365 days).
+/// Anything else is `None`.
+pub fn parse_chart_time(s: &str) -> Option<ChartTime> {
+    let compact: String = s
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    match compact.as_str() {
+        "all" | "alltime" | "all-time" => return Some(ChartTime::All),
+        _ => {}
+    }
+
+    let digits_end = compact
+        .char_indices()
+        .take_while(|(_, c)| c.is_ascii_digit())
+        .last()
+        .map(|(i, c)| i + c.len_utf8())?;
+    let (number, unit) = compact.split_at(digits_end);
+    let n: u64 = number.parse().ok()?;
+    if n == 0 {
+        // A zero-length window is meaningless; reject it rather than silently
+        // turning it into the engine's all-time sentinel.
+        return None;
+    }
+    let multiplier: u64 = match unit {
+        "" => 3_600, // a bare number is hours
+        "s" | "sec" | "secs" | "second" | "seconds" => 1,
+        "m" | "mi" | "min" | "mins" | "minute" | "minutes" => 60,
+        "h" | "hr" | "hrs" | "hour" | "hours" => 3_600,
+        "d" | "day" | "days" => 86_400,
+        "w" | "wk" | "wks" | "week" | "weeks" => 604_800,
+        "mo" | "mon" | "mons" | "month" | "months" => 2_592_000,
+        "y" | "yr" | "yrs" | "year" | "years" => 31_536_000,
+        _ => return None,
+    };
+    Some(ChartTime::Secs(n.saturating_mul(multiplier)))
+}
+
 #[derive(Debug, Clone)]
 pub struct GlobalStats {
     pub total_messages: u32,
@@ -154,6 +347,14 @@ pub struct GlobalStats {
     pub platform_counts: HashMap<String, u32>,
     pub platform_errors: HashMap<String, u32>,
     pub chart_data: Vec<TimeBucket>,
+    /// The selected chart span. Set by the operator/config, never overwritten
+    /// by a stats response.
+    pub chart_time: ChartTime,
+    /// The engine's chart domain, epoch milliseconds. `chart_bucket_ms == 0`
+    /// means the response carried no usable domain (older engine).
+    pub chart_start_ms: i64,
+    pub chart_end_ms: i64,
+    pub chart_bucket_ms: i64,
     pub db_size_mb: f32,
     pub db_target_mb: u64,
     pub engine_status: String,
@@ -259,6 +460,10 @@ impl Default for GlobalStats {
             platform_counts: HashMap::new(),
             platform_errors: HashMap::new(),
             chart_data: Vec::new(),
+            chart_time: ChartTime::default(),
+            chart_start_ms: 0,
+            chart_end_ms: 0,
+            chart_bucket_ms: 0,
             db_size_mb: 0.0,
             db_target_mb: 50,
             engine_status: "disconnected".to_string(),
@@ -314,8 +519,13 @@ impl GlobalStats {
     /// reads that map to decide whether a death was a crash).
     pub fn forget_engine(&mut self) {
         let blink = self.pause_flash_tick;
+        // The selected chart span belongs to the OPERATOR, not the engine: the
+        // same choice must survive a remove/re-attach. Everything else the
+        // chart showed goes with the engine.
+        let chart_time = self.chart_time;
         *self = GlobalStats {
             engine_removed: true,
+            chart_time,
             // Back to the safe default rather than to whatever the last poll
             // said. With no engine we know nothing, `paused` defaults to true
             // for exactly that reason (see the field doc), and the badge is
@@ -589,6 +799,20 @@ pub fn update_stats_from_query(stats: &mut GlobalStats, query_id: &str, result: 
                     }
                 }
             }
+            // The engine's chart domain, returned beside `chart_data`. A
+            // response without them (older engine) keeps the last known domain.
+            stats.chart_start_ms = v
+                .get("chart_start_ms")
+                .and_then(|x| x.as_i64())
+                .unwrap_or(stats.chart_start_ms);
+            stats.chart_end_ms = v
+                .get("chart_end_ms")
+                .and_then(|x| x.as_i64())
+                .unwrap_or(stats.chart_end_ms);
+            stats.chart_bucket_ms = v
+                .get("chart_bucket_ms")
+                .and_then(|x| x.as_i64())
+                .unwrap_or(stats.chart_bucket_ms);
             stats.chart_data.clear();
             if let Some(arr) = v.get("chart_data").and_then(|x| x.as_array()) {
                 let mut buckets: HashMap<i64, TimeBucket> = HashMap::new();
@@ -674,6 +898,7 @@ pub fn update_stats_from_query(stats: &mut GlobalStats, query_id: &str, result: 
                         let authority = row.get("authority").and_then(|v| v.as_u64()).map(|x| x as u32).unwrap_or(1);
                         let price = row.get("price").and_then(|v| v.as_u64()).map(|x| x as u32).unwrap_or(0);
                         let min_rank = row.get("min_rank").and_then(|v| v.as_f64()).map(|x| x as f32).unwrap_or(0.0);
+                        let color = row.get("color").and_then(|v| v.as_str()).unwrap_or("").to_string();
 
                         stats.module_entries.push(ModuleStatus {
                             name: name.to_string(),
@@ -691,6 +916,7 @@ pub fn update_stats_from_query(stats: &mut GlobalStats, query_id: &str, result: 
                             authority,
                             price,
                             min_rank,
+                            color,
                         });
                     }
                 }
@@ -701,21 +927,27 @@ pub fn update_stats_from_query(stats: &mut GlobalStats, query_id: &str, result: 
 /// Queries polled every tick regardless of which windows are open: the engine's
 /// `stats` aggregates (one virtual query replacing the six raw-SQL stats queries
 /// Phase 2 removed) plus the module list and DB/pipeline status the header shows.
-pub fn core_queries() -> Vec<(&'static str, String)> {
+pub fn core_queries(chart_time: ChartTime, columns: u32) -> Vec<(&'static str, String)> {
+    let stats_payload = serde_json::json!({
+        "window_secs": chart_time.window_secs(),
+        "columns": columns,
+    })
+    .to_string();
     vec![
-        ("stats", "{}".to_string()),
+        ("stats", stats_payload),
         ("module_list", "SELECT 1".to_string()), // virtual query, engine returns module list
         ("db_status", "SELECT 1".to_string()),   // virtual: timeline/userdb backup status + pipeline_paused
     ]
 }
 
-/// Queries polled ONLY while their owning window is open. Each maps to exactly
-/// the window that renders its result: `stream_leaderboard` → the top-users
-/// view, `userdb_list_users` → user management, `stream_schedule` → the stream
-/// manager, `audit_list` → the audit view. These are the heavier per-window
-/// reads; not firing them while their window is closed is the whole point — it
-/// lets the poll load scale with what is on screen instead of running
-/// unconditionally every tick.
+/// Queries polled ONLY while their owning window is open. Each maps to the
+/// window(s) that render its result: `stream_leaderboard` → the top-users view,
+/// `userdb_list_users` → user management AND the top-users view (which takes its
+/// displayed score/total from the user-db, keeping only the order/earned from
+/// the leaderboard), `stream_schedule` → the stream manager, `audit_list` → the
+/// audit view. These are the heavier per-window reads; not firing them while
+/// their window is closed is the whole point — it lets the poll load scale with
+/// what is on screen instead of running unconditionally every tick.
 ///
 /// `audit_limit` is the operator's configured row count (the TUI's
 /// `audit_limit` setting); it is only baked into the `audit_list` payload when
@@ -731,7 +963,9 @@ pub fn extended_queries(
     if show_top_users {
         q.push(("stream_leaderboard", "{}".to_string())); // virtual: current-stream ranking (cached report)
     }
-    if show_user_admin {
+    if show_top_users || show_user_admin {
+        // Both windows read the user-db: management renders it directly and
+        // top-users uses it for the authoritative score/total and tier colour.
         q.push(("userdb_list_users", r#"{"limit":500}"#.to_string())); // virtual: user DB list (score DESC)
     }
     if show_stream {
@@ -842,13 +1076,18 @@ fn parse_stream_schedule(v: &serde_json::Value) -> StreamScheduleView {
     }
 }
 
-/// Merge a fresh user object into the list + detail view.
+/// Merge a fresh user object into the list + detail view. The list is then
+/// stable-sorted by score DESC to match the engine's `userdb_list_users` order,
+/// so an authoritative mutation does not leave the row out of place between
+/// polls.
 fn apply_user(stats: &mut GlobalStats, user: UserSummary) {
     if let Some(existing) = stats.users.iter_mut().find(|x| x.uuid7 == user.uuid7) {
         *existing = user.clone();
     }
     stats.user_detail_for = Some(user.uuid7.clone());
     stats.user_detail = Some(user);
+    // Stable sort: equal scores keep their existing relative order.
+    stats.users.sort_by_key(|b| std::cmp::Reverse(b.score));
 }
 
 #[cfg(test)]
@@ -1000,6 +1239,100 @@ mod tests {
         assert_eq!(stats.user_values[0].value, "new");
     }
 
+    fn user_row(uuid: &str, username: &str, score: i32, total_score: i32) -> UserSummary {
+        UserSummary {
+            uuid7: uuid.to_string(),
+            username: username.to_string(),
+            score,
+            total_score,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_score_adjustment_response_replaces_the_row_authoritatively() {
+        let mut stats = GlobalStats {
+            users: vec![
+                user_row("u1", "alice", 60, 60),
+                user_row("u2", "bob", 10, 10),
+            ],
+            ..Default::default()
+        };
+        let result = userdb_result(
+            "userdb_adjust_score",
+            true,
+            "",
+            &serde_json::json!({
+                "success": true,
+                "user": {
+                    "uuid7": "u1", "username": "alice",
+                    "score": 55, "total_score": 60,
+                }
+            }),
+        );
+        update_stats_from_query(&mut stats, "userdb_adjust_score", &result);
+
+        let alice = stats.users.iter().find(|u| u.uuid7 == "u1").unwrap();
+        assert_eq!(alice.score, 55, "the response's score must replace the row");
+        assert_eq!(alice.total_score, 60, "total_score is carried too");
+        assert!(stats.user_last_error.is_none());
+        assert_eq!(stats.user_detail.as_ref().unwrap().score, 55);
+    }
+
+    #[test]
+    fn a_failed_adjustment_keeps_the_rows_and_surfaces_the_error() {
+        let mut stats = GlobalStats {
+            users: vec![
+                user_row("u1", "alice", 60, 60),
+                user_row("u2", "bob", 10, 10),
+            ],
+            ..Default::default()
+        };
+        let result = userdb_result(
+            "userdb_adjust_score",
+            false,
+            "score adjustment denied",
+            &serde_json::json!({}),
+        );
+        update_stats_from_query(&mut stats, "userdb_adjust_score", &result);
+
+        assert_eq!(stats.users.len(), 2, "a failure changes no row");
+        assert_eq!(stats.users[0].score, 60);
+        assert_eq!(stats.users[1].score, 10);
+        assert_eq!(
+            stats.user_last_error.as_deref(),
+            Some("score adjustment denied")
+        );
+    }
+
+    #[test]
+    fn apply_user_re_sorts_the_list_by_score_desc() {
+        let mut stats = GlobalStats {
+            users: vec![
+                user_row("u2", "bob", 10, 10),
+                user_row("u1", "alice", 60, 60),
+                user_row("u3", "carol", 30, 30),
+            ],
+            ..Default::default()
+        };
+        // An authoritative update raises bob above everyone.
+        apply_user(&mut stats, user_row("u2", "bob", 90, 90));
+        let order: Vec<&str> = stats.users.iter().map(|u| u.uuid7.as_str()).collect();
+        assert_eq!(order, vec!["u2", "u1", "u3"]);
+
+        // Equal scores keep their existing relative order (stable sort).
+        let mut stats = GlobalStats {
+            users: vec![
+                user_row("u1", "alice", 60, 60),
+                user_row("u2", "bob", 60, 60),
+            ],
+            ..Default::default()
+        };
+        apply_user(&mut stats, user_row("u2", "bob", 60, 60));
+        let order: Vec<&str> = stats.users.iter().map(|u| u.uuid7.as_str()).collect();
+        assert_eq!(order, vec!["u1", "u2"]);
+    }
+
     #[test]
     fn each_extended_query_is_gated_on_its_own_window() {
         let has = |qs: &[(&'static str, String)], id: &str| qs.iter().any(|(i, _)| *i == id);
@@ -1007,10 +1340,14 @@ mod tests {
         // (show_top_users, show_user_admin, show_stream, show_audit, audit_limit)
         assert!(extended_queries(false, false, false, false, 100).is_empty());
 
-        // Top-users window → the cached leaderboard.
+        // Top-users window → the cached leaderboard AND the user-db list (the
+        // authoritative source of the displayed score/total).
         let users = extended_queries(true, false, false, false, 100);
         assert!(has(&users, "stream_leaderboard"));
-        assert!(!has(&users, "userdb_list_users"));
+        assert!(
+            has(&users, "userdb_list_users"),
+            "top-users must poll the user-db for its score/total"
+        );
 
         // User-management window → the user list, with the expected payload.
         let admin = extended_queries(false, true, false, false, 100);
@@ -1020,6 +1357,13 @@ mod tests {
             .expect("user-management polls the user list");
         let payload: serde_json::Value = serde_json::from_str(&userdb.1).unwrap();
         assert_eq!(payload["limit"], 500);
+
+        // Both windows open must not poll the user list twice.
+        let both = extended_queries(true, true, false, false, 100);
+        assert_eq!(
+            both.iter().filter(|(id, _)| *id == "userdb_list_users").count(),
+            1
+        );
 
         // Stream-manager window → the schedule/control status.
         assert!(has(&extended_queries(false, false, true, false, 100), "stream_schedule"));
@@ -1040,7 +1384,7 @@ mod tests {
         assert_eq!(fb_payload["limit"], DEFAULT_AUDIT_LIMIT);
 
         // The always-on core set must never include a heavy per-window read.
-        assert!(core_queries().iter().all(|(id, _)| ![
+        assert!(core_queries(ChartTime::default(), 240).iter().all(|(id, _)| ![
             "userdb_list_users",
             "stream_leaderboard",
             "stream_schedule",
@@ -1456,9 +1800,14 @@ mod tests {
                 authority: 0,
                 price: 0,
                 min_rank: 0.0,
+                color: String::new(),
             }],
             connection: ConnectionInfo { ip: "10.0.0.1".into(), port: 9734, pin: 123456 },
             pipeline_paused: false,
+            chart_time: ChartTime::Secs(4 * 3600),
+            chart_start_ms: 1000,
+            chart_end_ms: 2000,
+            chart_bucket_ms: 100,
             pause_flash_tick: 77,
             ..Default::default()
         };
@@ -1497,7 +1846,156 @@ mod tests {
         // ...but the draw loop's own clock is NOT the engine's to reset: that
         // would rewind the PAUSED blink's phase.
         assert_eq!(stats.pause_flash_tick, 77);
+        // The operator's chosen window is not the engine's to forget...
+        assert_eq!(stats.chart_time, ChartTime::Secs(4 * 3600));
+        // ...but the engine's domain and buckets are.
+        assert_eq!(stats.chart_start_ms, 0);
+        assert_eq!(stats.chart_end_ms, 0);
+        assert_eq!(stats.chart_bucket_ms, 0);
         // A default-built struct must not claim to have been removed.
         assert!(!GlobalStats::default().engine_removed);
+    }
+
+    #[test]
+    fn parse_chart_time_accepts_every_alias_family() {
+        let secs = |s| Some(ChartTime::Secs(s));
+        // Seconds.
+        for alias in ["s", "sec", "secs", "second", "seconds", "S", "SECONDS"] {
+            assert_eq!(parse_chart_time(&format!("15{alias}")), secs(15), "{alias}");
+        }
+        // Minutes.
+        for alias in ["m", "mi", "min", "mins", "minute", "minutes", "MIN"] {
+            assert_eq!(parse_chart_time(&format!("15{alias}")), secs(15 * 60), "{alias}");
+        }
+        // Hours.
+        for alias in ["h", "hr", "hrs", "hour", "hours", "HOURS"] {
+            assert_eq!(parse_chart_time(&format!("15{alias}")), secs(15 * 3600), "{alias}");
+        }
+        // Days.
+        for alias in ["d", "day", "days", "DAYS"] {
+            assert_eq!(parse_chart_time(&format!("15{alias}")), secs(15 * 86_400), "{alias}");
+        }
+        // Weeks.
+        for alias in ["w", "wk", "wks", "week", "weeks"] {
+            assert_eq!(parse_chart_time(&format!("15{alias}")), secs(15 * 604_800), "{alias}");
+        }
+        // Months are 30 days.
+        for alias in ["mo", "mon", "mons", "month", "months"] {
+            assert_eq!(parse_chart_time(&format!("15{alias}")), secs(15 * 2_592_000), "{alias}");
+        }
+        // Years are 365 days.
+        for alias in ["y", "yr", "yrs", "year", "years"] {
+            assert_eq!(parse_chart_time(&format!("15{alias}")), secs(15 * 31_536_000), "{alias}");
+        }
+        // A bare integer means HOURS.
+        assert_eq!(parse_chart_time("2"), secs(2 * 3600));
+        assert_eq!(parse_chart_time(" 2 "), secs(2 * 3600));
+        // Interior spaces and mixed case are ignored.
+        assert_eq!(parse_chart_time("  2 Hr "), secs(2 * 3600));
+        // All-time spellings.
+        for alias in ["all", "alltime", "all-time", "ALL", "All-Time", " all time "] {
+            assert_eq!(parse_chart_time(alias), Some(ChartTime::All), "{alias}");
+        }
+    }
+
+    #[test]
+    fn parse_chart_time_rejects_invalid_input() {
+        for bad in ["", "   ", "h", "x5", "5x", "5.5h", "-5h", "5h30m", "all timez", "5,5", "0", "0h", "0s"] {
+            assert_eq!(parse_chart_time(bad), None, "{bad:?} must be invalid");
+        }
+    }
+
+    #[test]
+    fn chart_time_labels_and_cycling() {
+        assert_eq!(ChartTime::default(), ChartTime::Secs(16 * 3600));
+        assert_eq!(ChartTime::default().label(), "16h");
+        assert_eq!(ChartTime::All.label(), "all-time");
+        assert_eq!(ChartTime::All.short_label(), "all");
+        assert_eq!(ChartTime::Secs(3600).label(), "1h");
+        assert_eq!(ChartTime::Secs(6 * 3600).label(), "6h");
+        assert_eq!(ChartTime::Secs(90).label(), "90s");
+
+        // The preset ladder in order.
+        let labels: Vec<String> = CHART_PRESETS.iter().map(|p| p.label()).collect();
+        assert_eq!(
+            labels,
+            vec!["5m", "30m", "1h", "4h", "8h", "16h", "24h", "1w", "2w", "1mo", "3mo", "1y", "all-time"]
+        );
+
+        // Cycling a preset walks the ladder and wraps.
+        assert_eq!(ChartTime::Secs(300).prev(), ChartTime::All);
+        assert_eq!(ChartTime::Secs(300).next(), ChartTime::Secs(1800));
+        assert_eq!(ChartTime::All.next(), ChartTime::Secs(300));
+        assert_eq!(ChartTime::All.prev(), ChartTime::Secs(31_536_000));
+
+        // A custom duration snaps to the nearest preset in each direction.
+        assert_eq!(ChartTime::Secs(2 * 3600).next(), ChartTime::Secs(4 * 3600));
+        assert_eq!(ChartTime::Secs(2 * 3600).prev(), ChartTime::Secs(3600));
+        assert_eq!(ChartTime::Secs(100).prev(), ChartTime::All);
+        assert_eq!(ChartTime::Secs(99 * 365 * 24 * 3600).next(), ChartTime::All);
+        // Custom values are deterministic across repeated calls.
+        let custom = ChartTime::Secs(2 * 3600);
+        assert_eq!(custom.next(), custom.next());
+        assert_eq!(custom.prev(), custom.prev());
+    }
+
+    #[test]
+    fn stats_parses_the_chart_domain_without_touching_the_selected_window() {
+        let mut stats = GlobalStats {
+            chart_time: ChartTime::Secs(4 * 3600),
+            ..Default::default()
+        };
+        let result = DatabaseQueryResult {
+            query_id: "stats".to_string(),
+            success: true,
+            error: String::new(),
+            result_blob: br#"{
+                "total_messages": 10,
+                "chart_start_ms": 1000,
+                "chart_end_ms": 5000,
+                "chart_bucket_ms": 500,
+                "chart_data": [
+                    {"bucket": 1000, "platform": "twitch", "n": 3},
+                    {"bucket": 3000, "platform": "youtube", "n": 7}
+                ]
+            }"#
+            .to_vec(),
+        };
+        update_stats_from_query(&mut stats, "stats", &result);
+        assert_eq!(stats.chart_start_ms, 1000);
+        assert_eq!(stats.chart_end_ms, 5000);
+        assert_eq!(stats.chart_bucket_ms, 500);
+        assert_eq!(stats.chart_data.len(), 2);
+        assert_eq!(stats.chart_time, ChartTime::Secs(4 * 3600), "stats must not overwrite the window");
+    }
+
+    #[test]
+    fn core_queries_sends_the_selected_window_and_column_count() {
+        let secs = core_queries(ChartTime::Secs(8 * 3600), 123);
+        let payload: serde_json::Value = serde_json::from_str(&secs[0].1).unwrap();
+        assert_eq!(secs[0].0, "stats");
+        assert_eq!(payload["window_secs"], serde_json::json!(8 * 3600));
+        assert_eq!(payload["columns"], serde_json::json!(123));
+
+        let all = core_queries(ChartTime::All, 240);
+        let payload: serde_json::Value = serde_json::from_str(&all[0].1).unwrap();
+        assert_eq!(payload["window_secs"], serde_json::json!(0));
+        assert_eq!(payload["columns"], serde_json::json!(240));
+    }
+
+    #[test]
+    fn module_list_reads_the_module_colour() {
+        let mut stats = GlobalStats::default();
+        let envelope = serde_json::json!([
+            {"name": "twitch-adapter", "color": "#ff00aa"},
+            {"name": "youtube-adapter"}
+        ]);
+        update_stats_from_query(
+            &mut stats,
+            "module_list",
+            &userdb_result("module_list", true, "", &envelope),
+        );
+        assert_eq!(stats.module_entries[0].color, "#ff00aa");
+        assert_eq!(stats.module_entries[1].color, "", "absent colour is empty");
     }
 }

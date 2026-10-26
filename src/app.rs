@@ -92,7 +92,7 @@ pub fn clear_log_global() {
     log_core().set(Vec::new());
 }
 
-use crossterm::event::{KeyEvent, MouseEvent};
+use crossterm::event::{KeyCode, KeyEvent, MouseEvent};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 
@@ -155,6 +155,175 @@ impl WindowId {
             WindowId::Audit => "audit",
         }
     }
+}
+
+/// A mouse control drawn in a pane's 1-row header strip.
+///
+/// These reuse the existing pane actions — there are no header-only action
+/// variants, so the keyboard and the mouse share one dispatch path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaneHeaderButton {
+    PopOut,
+    SplitHorizontal,
+    SplitVertical,
+    Close,
+}
+
+impl PaneHeaderButton {
+    /// Left-to-right order of the controls (narrow panes reveal them from the
+    /// right, so `Close` is always the first one visible).
+    pub const ALL: [PaneHeaderButton; 4] = [
+        PaneHeaderButton::PopOut,
+        PaneHeaderButton::SplitHorizontal,
+        PaneHeaderButton::SplitVertical,
+        PaneHeaderButton::Close,
+    ];
+
+    /// The exact 3-cell label drawn for this control.
+    pub fn label(self) -> &'static str {
+        match self {
+            PaneHeaderButton::PopOut => "[w]",
+            PaneHeaderButton::SplitHorizontal => "[h]",
+            PaneHeaderButton::SplitVertical => "[v]",
+            PaneHeaderButton::Close => "[x]",
+        }
+    }
+
+    /// The existing pane action this control triggers, resolved against the
+    /// pane's current view.
+    pub fn action(self, view: crate::bsp::ViewType) -> Action {
+        match self {
+            PaneHeaderButton::PopOut => {
+                Action::PopOut(view.window_id().name().to_string())
+            }
+            PaneHeaderButton::SplitHorizontal => Action::SplitHorizontal,
+            PaneHeaderButton::SplitVertical => Action::SplitVertical,
+            PaneHeaderButton::Close => Action::JoinPanes,
+        }
+    }
+}
+
+/// Lay out the pane-header controls right-aligned inside `area`.
+///
+/// Each label is exactly 3 cells (`[w] [h] [v] [x]`) with one space between
+/// neighbours. Narrow panes reveal controls from the right, leaving at least
+/// ~6 cells for the ` [v] view_name ` label:
+///
+/// | header width | controls                  |
+/// |--------------|---------------------------|
+/// | `< 9`        | none                      |
+/// | `9..=12`     | `[x]`                     |
+/// | `13..=16`    | `[v] [x]`                 |
+/// | `17..=20`    | `[h] [v] [x]`             |
+/// | `>= 21`      | `[w] [h] [v] [x]`         |
+///
+/// `allow_close == false` drops `[x]` (a single-pane tree has nothing to
+/// join). Separators are gaps, not clickable cells.
+pub fn pane_header_controls(area: Rect, allow_close: bool) -> Vec<(PaneHeaderButton, Rect)> {
+    if area.width == 0 {
+        return Vec::new();
+    }
+    let count: usize = match area.width {
+        0..=8 => 0,
+        9..=12 => 1,
+        13..=16 => 2,
+        17..=20 => 3,
+        _ => 4,
+    };
+    // Drop `[x]` outright, then reveal the remaining controls from the right.
+    // At one-control width a single-leaf tree therefore shows `[v]`, not an
+    // empty strip.
+    let available: Vec<PaneHeaderButton> = PaneHeaderButton::ALL
+        .iter()
+        .copied()
+        .filter(|button| allow_close || *button != PaneHeaderButton::Close)
+        .collect();
+    let count = count.min(available.len());
+    let controls = &available[available.len() - count..];
+    let total = (count as u16) * 3 + count.saturating_sub(1) as u16;
+    let mut x = area
+        .x
+        .saturating_add(area.width)
+        .saturating_sub(total);
+    let mut out = Vec::with_capacity(count);
+    for (i, button) in controls.iter().enumerate() {
+        if i > 0 {
+            x = x.saturating_add(1);
+        }
+        out.push((
+            *button,
+            Rect { x, y: area.y, width: 3, height: 1 },
+        ));
+        x = x.saturating_add(3);
+    }
+    out
+}
+
+/// The control under `(x, y)` in a pane header, using the same layout as
+/// [`pane_header_controls`]. Separator gaps and the label area return `None`.
+pub fn pane_header_button_at(
+    area: Rect,
+    x: u16,
+    y: u16,
+    allow_close: bool,
+) -> Option<PaneHeaderButton> {
+    pane_header_controls(area, allow_close)
+        .into_iter()
+        .find(|(_, rect)| {
+            x >= rect.x
+                && x < rect.x.saturating_add(rect.width)
+                && y >= rect.y
+                && y < rect.y.saturating_add(rect.height)
+        })
+        .map(|(button, _)| button)
+}
+
+/// Clip header label spans to `max_width` display cells, appending an ellipsis
+/// when they do not fit. The ellipsis uses the last span's background so it
+/// stays part of the strip.
+fn clip_header_spans(
+    spans: Vec<ratatui::text::Span<'static>>,
+    max_width: u16,
+    bg: ratatui::style::Color,
+) -> Vec<ratatui::text::Span<'static>> {
+    use ratatui::style::{Color, Style};
+    use ratatui::text::Span;
+    use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+    let max = max_width as usize;
+    if max == 0 {
+        return Vec::new();
+    }
+    let total: usize = spans
+        .iter()
+        .map(|s| UnicodeWidthStr::width(s.content.as_ref()))
+        .sum();
+    if total <= max {
+        return spans;
+    }
+    let budget = max.saturating_sub(1);
+    let mut used = 0usize;
+    let mut out: Vec<Span<'static>> = Vec::new();
+    for span in spans {
+        if used >= budget {
+            break;
+        }
+        let style = span.style;
+        let mut piece = String::new();
+        for ch in span.content.chars() {
+            let w = UnicodeWidthChar::width(ch).unwrap_or(0);
+            if used + w > budget {
+                break;
+            }
+            piece.push(ch);
+            used += w;
+        }
+        if !piece.is_empty() {
+            out.push(Span::styled(piece, style));
+        }
+    }
+    out.push(Span::styled("…", Style::default().fg(Color::Black).bg(bg)));
+    out
 }
 
 /// An unanswered prompt from the engine (or another module), shown as a dialog.
@@ -311,6 +480,14 @@ pub struct ScreenShape {
     pub prompt_count: usize,
 }
 
+/// The view list exactly as the dropdown displays it, in display order. This is
+/// the single source of truth: rendering, navigation and the commit path all
+/// index it, so the highlighted row can never drift from the committed view.
+fn dropdown_items() -> &'static [crate::bsp::ViewType] {
+    static ITEMS: OnceLock<Vec<crate::bsp::ViewType>> = OnceLock::new();
+    ITEMS.get_or_init(crate::bsp::ViewType::all_sorted).as_slice()
+}
+
 /// State for the per-pane view dropdown (the `[v] view_type` header menu).
 #[derive(Debug, Clone, Default)]
 pub struct DropdownState {
@@ -324,7 +501,7 @@ impl DropdownState {
     /// Open the dropdown for `leaf_id`, keeping the cursor on the leaf's
     /// current view.
     pub fn open(&mut self, leaf_id: &str, current: crate::bsp::ViewType) {
-        let idx = crate::bsp::ViewType::all_sorted().iter().position(|v| *v == current).unwrap_or(0);
+        let idx = dropdown_items().iter().position(|v| *v == current).unwrap_or(0);
         self.open_for = Some(leaf_id.to_string());
         self.cursor = idx;
     }
@@ -337,15 +514,29 @@ impl DropdownState {
         self.open_for.is_some()
     }
 
+    /// The view at the highlighted row. The one place the cursor is translated
+    /// into a view, so display and commit agree.
+    pub fn selected(&self) -> Option<crate::bsp::ViewType> {
+        dropdown_items().get(self.cursor).copied()
+    }
+
     /// Move the cursor up one, wrapping.
     pub fn cursor_up(&mut self) {
-        let n = crate::bsp::ViewType::all_sorted().len();
+        let n = dropdown_items().len();
+        if n == 0 {
+            self.cursor = 0;
+            return;
+        }
         self.cursor = if self.cursor == 0 { n - 1 } else { self.cursor - 1 };
     }
 
     /// Move the cursor down one, wrapping.
     pub fn cursor_down(&mut self) {
-        let n = crate::bsp::ViewType::all_sorted().len();
+        let n = dropdown_items().len();
+        if n == 0 {
+            self.cursor = 0;
+            return;
+        }
         self.cursor = (self.cursor + 1) % n;
     }
 }
@@ -374,6 +565,16 @@ pub struct AppState {
     /// poll is built, so the per-window query stays gated but sized to the
     /// operator's setting instead of a hardcoded number.
     pub audit_limit: i32,
+    /// The support/donation URL advertised by the autostart pop-up (`support_url`
+    /// in the TUI's own config.json). Empty = no URL is shown.
+    pub support_url: String,
+    /// Whether the autostart support pop-up is open. Modal while open.
+    pub support_popup_open: bool,
+    /// Whether the `[ Continue ]` button is highlighted.
+    pub support_popup_selected: bool,
+    /// True once the pop-up has been offered (or dismissed) this session, so a
+    /// later connect/event cannot reopen it.
+    pub support_popup_shown: bool,
     /// Set by the Ctrl+L escape hatch: repaint every cell on the next frame
     /// instead of diffing, so any visual glitch can be cleared by hand.
     pub force_full_redraw: bool,
@@ -551,6 +752,62 @@ pub(crate) fn centered_overlay_rect(viewport: Rect, width: u16, height: u16) -> 
     Some(Rect { x, y, width: w, height: h })
 }
 
+/// Word-wrap `text` to at most `max_w` display columns, hard-breaking tokens
+/// wider than a line so a long URL can never overflow the pop-up.
+fn wrap_display(text: &str, max_w: usize) -> Vec<String> {
+    use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+    let max_w = max_w.max(1);
+    let mut out = Vec::new();
+    for raw in text.split('\n') {
+        if raw.is_empty() {
+            out.push(String::new());
+            continue;
+        }
+        let mut current = String::new();
+        let mut used = 0usize;
+        for word in raw.split(' ') {
+            let word_w = UnicodeWidthStr::width(word);
+            if used > 0 && used + 1 + word_w > max_w {
+                out.push(std::mem::take(&mut current));
+                used = 0;
+            }
+            if word_w > max_w {
+                if used > 0 {
+                    out.push(std::mem::take(&mut current));
+                }
+                let mut piece = String::new();
+                let mut piece_w = 0usize;
+                for ch in word.chars() {
+                    let ch_w = UnicodeWidthChar::width(ch).unwrap_or(0);
+                    if piece_w + ch_w > max_w && !piece.is_empty() {
+                        out.push(std::mem::take(&mut piece));
+                        piece_w = 0;
+                    }
+                    piece.push(ch);
+                    piece_w += ch_w;
+                }
+                current = piece;
+                used = piece_w;
+            } else {
+                if used > 0 {
+                    current.push(' ');
+                    used += 1;
+                }
+                current.push_str(word);
+                used += word_w;
+            }
+        }
+        if !current.is_empty() {
+            out.push(current);
+        }
+    }
+    if out.is_empty() {
+        out.push(String::new());
+    }
+    out
+}
+
 impl AppState {
     pub fn new(colors: ColorConfig, hotkeys: HotkeyConfig) -> Self {
         let tree = crate::bsp::default_tree();
@@ -564,6 +821,10 @@ impl AppState {
             tts: Box::new(crate::tts::MutedBackend),
             terminal_emulator: None,
             audit_limit: crate::db::DEFAULT_AUDIT_LIMIT,
+            support_url: String::new(),
+            support_popup_open: false,
+            support_popup_selected: false,
+            support_popup_shown: false,
             force_full_redraw: false,
             stats: GlobalStats::default(),
             colors,
@@ -748,6 +1009,27 @@ impl AppState {
         self.active_window = self.tree.focused_view().window_id();
     }
 
+    /// Confirm the open view dropdown: close it and mount the highlighted view
+    /// in the leaf it was opened for. Returns false (changing nothing) when no
+    /// dropdown is open.
+    ///
+    /// The highlighted view comes from [`DropdownState::selected`], which uses
+    /// the same ordered list as the renderer, so the committed view is exactly
+    /// the one the operator saw highlighted.
+    pub fn confirm_dropdown(&mut self) -> bool {
+        let Some(leaf_id) = self.dropdown.open_for.clone() else {
+            return false;
+        };
+        let Some(choice) = self.dropdown.selected() else {
+            self.dropdown.close();
+            return false;
+        };
+        self.dropdown.close();
+        self.tree.swap_view_by_id(&leaf_id, choice);
+        self.sync_active_window();
+        true
+    }
+
     /// Enable/disable spatial TTS announcements. Returns the new state.
     pub fn toggle_tts(&mut self) -> bool {
         self.tts_enabled = !self.tts_enabled;
@@ -798,6 +1080,64 @@ impl AppState {
         self.tts.speak("Context closed, returning to editor.");
     }
 
+    /// The autostart support note shown once per TUI session.
+    pub const SUPPORT_MESSAGE: &'static str = "Hi there, thank you for using Cockatiel! I've worked very hard on this and want to support it as long as I can! Because we're not charging money for it, we rely on donations — please continue subscribing or donating";
+
+    /// Open the support pop-up with the button unselected.
+    pub fn open_support_popup(&mut self) {
+        self.support_popup_open = true;
+        self.support_popup_selected = false;
+    }
+
+    /// Close the support pop-up and clear its selection.
+    pub fn dismiss_support_popup(&mut self) {
+        self.support_popup_open = false;
+        self.support_popup_selected = false;
+    }
+
+    /// Offer the support pop-up on the first engine connect of the session.
+    ///
+    /// Only the embedded TUI shows it (a single-leaf pop-out layout is a
+    /// detached window), and only once: the `shown` latch means a dismissed
+    /// pop-up is never reopened by a later event or reconnect.
+    pub fn maybe_open_support_popup_on_connect(&mut self, first_connect: bool) -> bool {
+        if !first_connect || self.support_popup_shown || self.support_popup_open {
+            return false;
+        }
+        if self.tree.leaf_order().len() <= 1 {
+            return false;
+        }
+        self.support_popup_shown = true;
+        self.open_support_popup();
+        true
+    }
+
+    /// Consume a key while the support pop-up is open. Returns true when the
+    /// pop-up was open (so the key never reaches the rest of the TUI).
+    pub fn support_popup_key(&mut self, key: KeyEvent) -> bool {
+        if !self.support_popup_open {
+            return false;
+        }
+        match key.code {
+            KeyCode::Down | KeyCode::Tab => self.support_popup_selected = true,
+            KeyCode::Up => self.support_popup_selected = false,
+            KeyCode::Enter if self.support_popup_selected => self.dismiss_support_popup(),
+            KeyCode::Esc => self.dismiss_support_popup(),
+            _ => {}
+        }
+        true
+    }
+
+    /// Consume a left-click while the support pop-up is open: any click
+    /// dismisses it. Returns false when the pop-up was not open.
+    pub fn support_popup_click(&mut self) -> bool {
+        if !self.support_popup_open {
+            return false;
+        }
+        self.dismiss_support_popup();
+        true
+    }
+
     /// The leaf whose rectangle contains `(x, y)`, if any. Leaves are checked
     /// against their computed rects (the header row is row `rect.y`).
     pub fn leaf_at_point(&self, x: u16, y: u16) -> Option<(String, bool)> {
@@ -809,6 +1149,29 @@ impl AppState {
             }
         }
         None
+    }
+
+    /// The pane-header control under `(x, y)`, resolved against the CLICKED
+    /// leaf (not the focused one). Only a header row of a pane tall enough to
+    /// have one (`height >= 2`) counts, and `[x]` is omitted when the tree has
+    /// a single leaf.
+    pub fn pane_header_button_under(
+        &self,
+        x: u16,
+        y: u16,
+    ) -> Option<(String, PaneHeaderButton)> {
+        let (leaf_id, is_header) = self.leaf_at_point(x, y)?;
+        if !is_header {
+            return None;
+        }
+        let rect = self.tree.leaf_rect_by_id(&leaf_id)?;
+        if rect.height < 2 {
+            return None;
+        }
+        let area = Rect { x: rect.x, y: rect.y, width: rect.width, height: 1 };
+        let allow_close = self.tree.leaf_order().len() > 1;
+        let button = pane_header_button_at(area, x, y, allow_close)?;
+        Some((leaf_id, button))
     }
 
     /// Compute the BSP layout and render every leaf into `frame`.
@@ -897,7 +1260,64 @@ impl AppState {
             if self.help_open {
                 self.render_help_modal(frame, size);
             }
+            if self.support_popup_open {
+                self.render_support_popup(frame, size);
+            }
         }
+    }
+
+    /// Render the autostart support pop-up: a centered bordered modal with the
+    /// wrapped note, an optional URL, the `[ Continue ]` button and a hint.
+    /// Drawn last so it is above the dropdown and help modal.
+    fn render_support_popup(&self, frame: &mut ratatui::Frame, size: ratatui::layout::Rect) {
+        use ratatui::style::{Color, Modifier, Style};
+        use ratatui::text::{Line, Span};
+        use ratatui::widgets::{Block, Borders, Paragraph, Widget};
+
+        let width = size.width.min(64);
+        let inner_w = width.saturating_sub(4) as usize;
+        if width == 0 || inner_w == 0 {
+            return;
+        }
+
+        let mut lines: Vec<Line<'static>> = wrap_display(Self::SUPPORT_MESSAGE, inner_w)
+            .into_iter()
+            .map(|line| Line::from(Span::styled(line, Style::default().fg(Color::White))))
+            .collect();
+
+        let url = self.support_url.trim();
+        if !url.is_empty() {
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                format!("at {url}"),
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::UNDERLINED),
+            )));
+        }
+
+        lines.push(Line::from(""));
+        let button_style = if self.support_popup_selected {
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Cyan)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::Cyan)
+        };
+        lines.push(Line::from(Span::styled("[ Continue ]", button_style)));
+        lines.push(Line::from(Span::styled(
+            "click anywhere or ↓ then enter",
+            Style::default().fg(Color::DarkGray),
+        )));
+
+        let height = (lines.len() as u16).saturating_add(2);
+        let Some(area) = centered_overlay_rect(size, width, height) else { return };
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .title(" support cockatiel ")
+            .border_style(Style::default().fg(Color::Cyan));
+        Paragraph::new(lines).block(block).render(area, frame.buffer_mut());
     }
 
     /// Render the F1 accessibility help modal (a bordered box describing the
@@ -917,6 +1337,7 @@ impl AppState {
             Line::from(Span::styled("  split-h: split this view horizontally", Style::default().fg(Color::Cyan))),
             Line::from(Span::styled("  join:    close this pane into its sibling", Style::default().fg(Color::Cyan))),
             Line::from(Span::styled("  Ctrl+T:  change this pane's view", Style::default().fg(Color::Cyan))),
+            Line::from(Span::styled("  header:  [w] popout · [h] split-h · [v] split-v · [x] close", Style::default().fg(Color::Cyan))),
         ];
         let w = text.iter().map(|l| l.width()).max().unwrap_or(30) as u16 + 4;
         let h = text.len() as u16 + 2;
@@ -938,11 +1359,38 @@ impl AppState {
         use ratatui::text::{Line, Span};
         use ratatui::widgets::{Paragraph, Widget};
         let bg = if is_active { self.colors.primary } else { Color::DarkGray };
-        let text = Line::from(vec![
-            Span::styled(" [v] ", Style::default().fg(Color::Black).bg(bg).add_modifier(Modifier::BOLD)),
-            Span::styled(format!(" {} ", view.name()), Style::default().fg(Color::Black).bg(bg)),
-        ]);
-        Paragraph::new(text).render(area, frame.buffer_mut());
+        let allow_close = self.tree.leaf_order().len() > 1;
+        let controls = pane_header_controls(area, allow_close);
+        let controls_start = controls
+            .first()
+            .map(|(_, rect)| rect.x)
+            .unwrap_or_else(|| area.x.saturating_add(area.width));
+        let label_width = controls_start
+            .saturating_sub(area.x)
+            .min(area.width);
+
+        // The label never draws under the buttons: it is clipped to the cells
+        // to the left of the first control, with an ellipsis when it does not
+        // fit. The leading ` [v] ` affordance is preserved as long as there is
+        // room for it.
+        if label_width > 0 {
+            let spans = vec![
+                Span::styled(" [v] ", Style::default().fg(Color::Black).bg(bg).add_modifier(Modifier::BOLD)),
+                Span::styled(format!(" {} ", view.name()), Style::default().fg(Color::Black).bg(bg)),
+            ];
+            let clipped = clip_header_spans(spans, label_width, bg);
+            let label_area = Rect { x: area.x, y: area.y, width: label_width, height: 1 };
+            Paragraph::new(Line::from(clipped)).render(label_area, frame.buffer_mut());
+        }
+
+        let button_style = Style::default()
+            .fg(Color::Black)
+            .bg(bg)
+            .add_modifier(Modifier::BOLD);
+        for (button, rect) in controls {
+            let text = Line::from(Span::styled(button.label(), button_style));
+            Paragraph::new(text).render(rect, frame.buffer_mut());
+        }
     }
 
     /// Render the open view-type dropdown, positioned 1 line below the focused
@@ -950,13 +1398,13 @@ impl AppState {
     fn render_dropdown(&self, frame: &mut ratatui::Frame, size: ratatui::layout::Rect) {
         let Some(leaf_id) = &self.dropdown.open_for else { return };
         let Some(rect) = self.tree.leaf_rect_by_id(leaf_id) else { return };
-        let items = crate::bsp::ViewType::all_sorted();
+        let items = dropdown_items();
 
         // The dropdown sits one line below the header, at the leaf's left edge.
         // Compute its width from the longest view name (with padding).
         let list_h = items.len() as u16 + 2; // items + select/exit footer (2 rows)
         let mut width = 12u16;
-        for v in &items {
+        for v in items {
             width = width.max(v.name().len() as u16 + 4);
         }
         // Plus the footer's width.
@@ -1027,6 +1475,191 @@ mod tests {
         assert_eq!(d.cursor, idx);
         d.close();
         assert!(!d.is_open());
+    }
+
+    /// A state with a single leaf showing `view`, so a dropdown confirmation
+    /// has exactly one pane to act on.
+    fn state_with_single_leaf(view: crate::bsp::ViewType) -> AppState {
+        let mut s = state();
+        s.tree = crate::bsp::LayoutTree {
+            root: Box::new(crate::bsp::Node::Leaf(crate::bsp::LeafNode {
+                id: "pane".to_string(),
+                content: crate::bsp::LeafContent {
+                    view,
+                    window: crate::bsp::make_window(view),
+                },
+                rect: ratatui::layout::Rect::default(),
+            })),
+            focus: vec![],
+            dragging: None,
+            drag_start: None,
+        };
+        s.active_window = view.window_id();
+        s
+    }
+
+    /// Regression for backlog #8: the renderer/navigation used `all_sorted`
+    /// while the commit path indexed `all()`, so confirming without moving
+    /// silently switched the pane to a different view. Opening and confirming
+    /// immediately must leave every view exactly where it was.
+    #[test]
+    fn confirming_without_moving_keeps_every_view() {
+        for view in crate::bsp::ViewType::all() {
+            let mut s = state_with_single_leaf(*view);
+            s.dropdown.open("pane", *view);
+            assert!(s.confirm_dropdown(), "confirm must report a change for {view:?}");
+            assert!(!s.dropdown.is_open(), "confirm must close the dropdown");
+            assert_eq!(s.tree.view_at("pane"), Some(*view), "confirming without moving changed {view:?}");
+        }
+    }
+
+    /// The cursor always resolves through the displayed order, both down and
+    /// up, including the wrap-around ends.
+    #[test]
+    fn selected_matches_the_displayed_order_while_moving() {
+        let mut d = DropdownState::default();
+        d.open("pane", crate::bsp::ViewType::Logs);
+        let items = dropdown_items();
+        for _ in 0..items.len() {
+            assert_eq!(d.selected(), Some(items[d.cursor]));
+            d.cursor_down();
+        }
+        for _ in 0..items.len() {
+            assert_eq!(d.selected(), Some(items[d.cursor]));
+            d.cursor_up();
+        }
+        d.cursor_down();
+        assert_eq!(d.selected(), Some(items[d.cursor]));
+    }
+
+    /// Regression for backlog #8: from `logs`, moving down highlights
+    /// `module_manager`; Enter must commit that, not the old `all()[cursor]`
+    /// result (`prompts`).
+    #[test]
+    fn enter_commits_the_highlighted_view() {
+        let mut s = state_with_single_leaf(crate::bsp::ViewType::Logs);
+        s.dropdown.open("pane", crate::bsp::ViewType::Logs);
+        s.dropdown.cursor_down();
+        assert_eq!(s.dropdown.selected(), Some(crate::bsp::ViewType::ModuleManager));
+        assert!(s.confirm_dropdown());
+        assert_eq!(s.tree.view_at("pane"), Some(crate::bsp::ViewType::ModuleManager));
+        assert_eq!(s.active_window, crate::bsp::ViewType::ModuleManager.window_id());
+    }
+
+    #[test]
+    fn confirm_is_a_noop_when_the_dropdown_is_closed() {
+        let mut s = state_with_single_leaf(crate::bsp::ViewType::Logs);
+        assert!(!s.confirm_dropdown());
+        assert_eq!(s.tree.view_at("pane"), Some(crate::bsp::ViewType::Logs));
+    }
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, crossterm::event::KeyModifiers::empty())
+    }
+
+    fn render_state(s: &mut AppState, w: u16, h: u16) -> String {
+        let area = ratatui::layout::Rect::new(0, 0, w, h);
+        let mut term =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+        term.draw(|f| s.render_windows(f, area, false)).unwrap();
+        let buf = term.backend().buffer().clone();
+        let mut out = String::new();
+        for y in buf.area.y..buf.area.y + buf.area.height {
+            for x in buf.area.x..buf.area.x + buf.area.width {
+                out.push_str(buf[(x, y)].symbol());
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    #[test]
+    fn support_popup_renders_the_note_and_button_and_is_keyboard_dismissable() {
+        let mut s = state();
+        s.open_support_popup();
+        let text = render_state(&mut s, 80, 24);
+        assert!(text.contains("support cockatiel"), "{text}");
+        assert!(text.contains("thank you for using Cockatiel"), "{text}");
+        assert!(text.contains("[ Continue ]"), "{text}");
+
+        // Down focuses Continue; Enter activates it.
+        assert!(s.support_popup_key(key(KeyCode::Down)));
+        assert!(s.support_popup_selected);
+        assert!(s.support_popup_key(key(KeyCode::Enter)));
+        assert!(!s.support_popup_open);
+        assert!(!s.support_popup_selected);
+
+        // Enter alone (unselected) must not dismiss.
+        s.open_support_popup();
+        assert!(s.support_popup_key(key(KeyCode::Enter)));
+        assert!(s.support_popup_open, "Enter without selecting Continue must be consumed, not activate");
+
+        // Up clears the selection; Esc dismisses.
+        assert!(s.support_popup_key(key(KeyCode::Down)));
+        assert!(s.support_popup_key(key(KeyCode::Up)));
+        assert!(!s.support_popup_selected);
+        assert!(s.support_popup_key(key(KeyCode::Esc)));
+        assert!(!s.support_popup_open);
+    }
+
+    #[test]
+    fn support_popup_click_dismisses_only_when_open() {
+        let mut s = state();
+        assert!(!s.support_popup_click());
+        s.open_support_popup();
+        assert!(s.support_popup_click());
+        assert!(!s.support_popup_open);
+        assert!(!s.support_popup_selected);
+    }
+
+    #[test]
+    fn support_popup_is_absent_when_closed() {
+        let mut s = state();
+        let text = render_state(&mut s, 80, 24);
+        assert!(!text.contains("support cockatiel"), "{text}");
+        assert!(!text.contains("[ Continue ]"), "{text}");
+    }
+
+    #[test]
+    fn support_popup_shows_the_url_when_configured_and_still_renders_without_one() {
+        let mut s = state();
+        s.open_support_popup();
+        let text = render_state(&mut s, 80, 24);
+        assert!(text.contains("thank you for using Cockatiel"), "{text}");
+        assert!(!text.contains("at https://"), "{text}");
+
+        s.support_url = "https://example.com/donate".to_string();
+        let text = render_state(&mut s, 80, 24);
+        assert!(text.contains("at https://example.com/donate"), "{text}");
+    }
+
+    #[test]
+    fn support_popup_renders_in_a_tiny_viewport_without_panicking() {
+        let mut s = state();
+        s.support_url = "https://example.com/a/very/long/donation/path/that/must/wrap".to_string();
+        s.open_support_popup();
+        let _ = render_state(&mut s, 20, 8);
+    }
+
+    #[test]
+    fn support_popup_opens_once_on_first_connect_and_never_reopens_after_dismissal() {
+        let mut s = state();
+        assert!(s.tree.leaf_order().len() > 1);
+        assert!(s.maybe_open_support_popup_on_connect(true));
+        assert!(s.support_popup_open);
+        assert!(!s.maybe_open_support_popup_on_connect(true), "must not open twice");
+
+        s.dismiss_support_popup();
+        assert!(!s.maybe_open_support_popup_on_connect(true), "a later connect must not reopen it");
+        assert!(!s.support_popup_open);
+        assert!(!s.maybe_open_support_popup_on_connect(false));
+    }
+
+    #[test]
+    fn support_popup_is_not_shown_in_a_single_leaf_pop_out() {
+        let mut s = state_with_single_leaf(crate::bsp::ViewType::Logs);
+        assert!(!s.maybe_open_support_popup_on_connect(true));
+        assert!(!s.support_popup_open);
     }
 
     #[test]
@@ -1150,6 +1783,282 @@ mod tests {
         // An unbound key is still inert.
         let z = KeyEvent::new(crossterm::event::KeyCode::Char('Z'), crossterm::event::KeyModifiers::empty());
         assert_eq!(s.handle_global_key(z), None);
+    }
+
+    fn header_area(width: u16) -> Rect {
+        Rect { x: 10, y: 3, width, height: 1 }
+    }
+
+    fn buttons(width: u16, allow_close: bool) -> Vec<PaneHeaderButton> {
+        pane_header_controls(header_area(width), allow_close)
+            .into_iter()
+            .map(|(button, _)| button)
+            .collect()
+    }
+
+    #[test]
+    fn header_controls_reveal_from_the_right_as_width_permits() {
+        assert!(buttons(8, true).is_empty(), "8 cells: no room for a control");
+        assert_eq!(buttons(12, true), vec![PaneHeaderButton::Close]);
+        assert_eq!(
+            buttons(16, true),
+            vec![PaneHeaderButton::SplitVertical, PaneHeaderButton::Close]
+        );
+        assert_eq!(
+            buttons(20, true),
+            vec![
+                PaneHeaderButton::SplitHorizontal,
+                PaneHeaderButton::SplitVertical,
+                PaneHeaderButton::Close
+            ]
+        );
+        assert_eq!(
+            buttons(21, true),
+            vec![
+                PaneHeaderButton::PopOut,
+                PaneHeaderButton::SplitHorizontal,
+                PaneHeaderButton::SplitVertical,
+                PaneHeaderButton::Close
+            ]
+        );
+        assert_eq!(buttons(24, true), buttons(21, true));
+    }
+
+    #[test]
+    fn header_controls_are_right_aligned_with_one_cell_gaps() {
+        for width in [9u16, 12, 13, 16, 17, 20, 21, 24, 80] {
+            let area = header_area(width);
+            let controls = pane_header_controls(area, true);
+            assert!(!controls.is_empty(), "width {width} must show a control");
+            let last = controls.last().unwrap().1;
+            assert_eq!(
+                last.x + last.width,
+                area.x + area.width,
+                "width {width}: controls must end at the right edge"
+            );
+            for pair in controls.windows(2) {
+                assert_eq!(
+                    pair[0].1.x + pair[0].1.width + 1,
+                    pair[1].1.x,
+                    "width {width}: exactly one cell between controls"
+                );
+            }
+            // Every button cell hits its own control ...
+            for (button, rect) in &controls {
+                for x in rect.x..rect.x + rect.width {
+                    assert_eq!(
+                        pane_header_button_at(area, x, area.y, true),
+                        Some(*button),
+                        "width {width}: cell {x} is not {button:?}"
+                    );
+                }
+            }
+            // ... while the label area, separators and the content row do not.
+            assert_eq!(pane_header_button_at(area, area.x, area.y, true), None);
+            assert_eq!(pane_header_button_at(area, area.x, area.y + 1, true), None);
+            for pair in controls.windows(2) {
+                let separator = pair[0].1.x + pair[0].1.width;
+                assert_eq!(
+                    pane_header_button_at(area, separator, area.y, true),
+                    None,
+                    "width {width}: separator at {separator} must not be clickable"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn disabling_close_drops_the_x_control() {
+        assert_eq!(
+            buttons(24, false),
+            vec![
+                PaneHeaderButton::PopOut,
+                PaneHeaderButton::SplitHorizontal,
+                PaneHeaderButton::SplitVertical
+            ]
+        );
+        // At one-control width `[v]` takes `[x]`'s slot; two slots show
+        // `[h] [v]`.
+        assert_eq!(buttons(12, false), vec![PaneHeaderButton::SplitVertical]);
+        assert_eq!(
+            buttons(16, false),
+            vec![PaneHeaderButton::SplitHorizontal, PaneHeaderButton::SplitVertical]
+        );
+    }
+
+    #[test]
+    fn header_buttons_map_onto_existing_pane_actions() {
+        use crate::bsp::ViewType;
+        assert_eq!(
+            PaneHeaderButton::PopOut.action(ViewType::Logs),
+            Action::PopOut("log".to_string())
+        );
+        assert_eq!(
+            PaneHeaderButton::PopOut.action(ViewType::ModuleManager),
+            Action::PopOut("modules".to_string())
+        );
+        assert_eq!(
+            PaneHeaderButton::SplitHorizontal.action(ViewType::Prompts),
+            Action::SplitHorizontal
+        );
+        assert_eq!(
+            PaneHeaderButton::SplitVertical.action(ViewType::Prompts),
+            Action::SplitVertical
+        );
+        assert_eq!(
+            PaneHeaderButton::Close.action(ViewType::Prompts),
+            Action::JoinPanes
+        );
+    }
+
+    fn leaf_box(id: &str, view: crate::bsp::ViewType) -> Box<crate::bsp::Node> {
+        Box::new(crate::bsp::Node::Leaf(crate::bsp::LeafNode {
+            id: id.to_string(),
+            content: crate::bsp::LeafContent {
+                view,
+                window: crate::bsp::make_window(view),
+            },
+            rect: Rect::default(),
+        }))
+    }
+
+    fn two_leaf_state(axis: crate::bsp::Axis) -> AppState {
+        let mut s = state();
+        s.tree = crate::bsp::LayoutTree {
+            root: Box::new(crate::bsp::Node::Split(crate::bsp::SplitNode {
+                axis,
+                ratio: 0.5,
+                child_a: leaf_box("a", crate::bsp::ViewType::Logs),
+                child_b: leaf_box("b", crate::bsp::ViewType::Logs),
+                rect: Rect::default(),
+            })),
+            focus: vec![0],
+            dragging: None,
+            drag_start: None,
+        };
+        s
+    }
+
+    fn rightmost_button(s: &AppState, leaf_id: &str) -> (PaneHeaderButton, Rect) {
+        let rect = s.tree.leaf_rect_by_id(leaf_id).expect("leaf rect");
+        let area = Rect { x: rect.x, y: rect.y, width: rect.width, height: 1 };
+        *pane_header_controls(area, s.tree.leaf_order().len() > 1)
+            .last()
+            .expect("a header control")
+    }
+
+    #[test]
+    fn a_header_button_targets_the_clicked_leaf_not_the_focused_one() {
+        let mut s = state();
+        s.tree.compute(Rect { x: 0, y: 0, width: 120, height: 40 });
+        assert_eq!(s.tree.focused_id(), "info");
+
+        let (button, rect) = rightmost_button(&s, "modules");
+        assert_eq!(button, PaneHeaderButton::Close);
+        assert_eq!(
+            s.pane_header_button_under(rect.x, rect.y),
+            Some(("modules".to_string(), PaneHeaderButton::Close)),
+            "the clicked pane's id must win over the focused pane's"
+        );
+
+        // Focusing the clicked leaf then joining removes exactly that pane.
+        s.tree.set_focus_to("modules");
+        assert!(s.tree.join_focused());
+        assert!(
+            s.tree.leaf_order().iter().all(|(id, _)| id != "modules"),
+            "the clicked pane must be the one removed"
+        );
+        assert_eq!(s.tree.leaf_order().len(), 4);
+    }
+
+    #[test]
+    fn a_header_button_wins_over_a_divider_on_the_same_row() {
+        // The lower child of a vertical split has its header on the divider
+        // row, so `split_at_point` also reports a hit. Button precedence is
+        // intentional: a control cell must never start a drag.
+        let mut s = two_leaf_state(crate::bsp::Axis::Vertical);
+        s.tree.compute(Rect { x: 0, y: 0, width: 120, height: 40 });
+        let (button, rect) = rightmost_button(&s, "b");
+        assert_eq!(button, PaneHeaderButton::Close);
+        assert!(
+            s.tree.split_at_point(rect.x, rect.y).is_some(),
+            "this row is also a draggable divider"
+        );
+        assert_eq!(
+            s.pane_header_button_under(rect.x, rect.y),
+            Some(("b".to_string(), PaneHeaderButton::Close))
+        );
+    }
+
+    #[test]
+    fn a_single_leaf_header_omits_close() {
+        let mut s = state_with_single_leaf(crate::bsp::ViewType::Logs);
+        s.tree.compute(Rect { x: 0, y: 0, width: 120, height: 40 });
+        let rect = s.tree.leaf_rect_by_id("pane").unwrap();
+        let area = Rect { x: rect.x, y: rect.y, width: rect.width, height: 1 };
+        assert!(
+            pane_header_controls(area, false)
+                .iter()
+                .all(|(button, _)| *button != PaneHeaderButton::Close)
+        );
+        let far_right = rect.x + rect.width - 1;
+        let hit = s
+            .pane_header_button_under(far_right, rect.y)
+            .map(|(_, button)| button);
+        assert_ne!(hit, Some(PaneHeaderButton::Close));
+        assert_eq!(
+            hit,
+            Some(PaneHeaderButton::SplitVertical),
+            "the rightmost cell becomes [v] when [x] is omitted"
+        );
+    }
+
+    #[test]
+    fn a_wide_header_renders_every_control() {
+        let mut s = state();
+        let text = render_state(&mut s, 120, 40);
+        assert!(text.contains("[w] [h] [v] [x]"), "{text}");
+    }
+
+    #[test]
+    fn a_narrow_header_renders_only_the_allowed_subset() {
+        // A 12-cell left pane can only fit `[x]`; the wide sibling shows all.
+        let mut s = state();
+        s.tree = crate::bsp::LayoutTree {
+            root: Box::new(crate::bsp::Node::Split(crate::bsp::SplitNode {
+                axis: crate::bsp::Axis::Horizontal,
+                ratio: 0.1,
+                child_a: leaf_box("narrow", crate::bsp::ViewType::Logs),
+                child_b: leaf_box("wide", crate::bsp::ViewType::Logs),
+                rect: Rect::default(),
+            })),
+            focus: vec![0],
+            dragging: None,
+            drag_start: None,
+        };
+        let text = render_state(&mut s, 120, 40);
+        let first_line = text.lines().next().unwrap_or_default();
+        let narrow: String = first_line.chars().take(12).collect();
+        assert!(narrow.contains("[x]"), "narrow header: {narrow:?}");
+        assert!(!narrow.contains("[w]"), "narrow header: {narrow:?}");
+        assert!(!narrow.contains("[h]"), "narrow header: {narrow:?}");
+        assert!(text.contains("[w] [h] [v] [x]"), "{text}");
+    }
+
+    #[test]
+    fn a_one_row_tall_pane_renders_without_a_header_or_panic() {
+        let mut s = state_with_single_leaf(crate::bsp::ViewType::Logs);
+        let _ = render_state(&mut s, 80, 1);
+    }
+
+    #[test]
+    fn the_help_modal_documents_the_header_controls() {
+        let mut s = state();
+        s.open_help();
+        let text = render_state(&mut s, 100, 40);
+        assert!(text.contains("header:"), "{text}");
+        assert!(text.contains("[w] popout"), "{text}");
+        assert!(text.contains("[x] close"), "{text}");
     }
 }
 
@@ -1587,6 +2496,7 @@ mod shared_snapshot_tests {
             authority: 0,
             price: 0,
             min_rank: 0.0,
+            color: String::new(),
         }
     }
 

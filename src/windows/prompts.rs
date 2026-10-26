@@ -1,24 +1,20 @@
 use std::time::Instant;
 
+use cockatiel_client::PromptKind;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph, Widget};
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::app::{PendingPrompt, Window};
 use crate::colors::ColorConfig;
 use crate::db::GlobalStats;
 use crate::hotkeys::{Action, HotkeyConfig};
 
-/// Dedicated prompt queue window: shows how many prompts are waiting and the
-/// dialog for the currently-selected one. Left/right arrows cycle the queue;
-/// y/n (or typed text + Enter) answers it. When no prompt is focused the rest
-/// of the TUI stays fully navigable.
 pub struct PromptsWindow {
-    /// Index into the pending-prompt queue that this window highlights.
     pub selected: usize,
-    /// Clickable region of the active prompt's link, set during render.
     pub link_rect: Option<Rect>,
     pub link_url: Option<String>,
 }
@@ -32,9 +28,16 @@ impl PromptsWindow {
         }
     }
 
-    /// Draw the active prompt as a dialog filling the window body.
-    fn draw_prompt_dialog(&mut self, area: Rect, buf: &mut Buffer, pending: &PendingPrompt) {
+    fn draw_prompt_dialog(
+        &mut self,
+        area: Rect,
+        buf: &mut Buffer,
+        pending: &PendingPrompt,
+        is_active: bool,
+        colors: &ColorConfig,
+    ) {
         let p = &pending.prompt;
+        let kind = p.kind();
         let yes = if p.yes_dialog.is_empty() {
             "Allow".to_string()
         } else {
@@ -50,113 +53,288 @@ impl PromptsWindow {
             .saturating_duration_since(Instant::now())
             .as_secs();
 
-        let inner = area.inner(ratatui::layout::Margin { horizontal: 1, vertical: 1 });
-        let max_text_w = (inner.width.saturating_sub(2) as usize).max(12);
-        let mut lines: Vec<String> = Vec::new();
+        let pad = if area.width > 2 { 1 } else { 0 };
+        let text_x = area.x.saturating_add(pad);
+        let text_w = area.width.saturating_sub(pad.saturating_mul(2));
+        let wrap_w = (text_w as usize).max(1);
+        let dim = Style::default().fg(Color::DarkGray);
+        let white = Style::default().fg(Color::White);
+
+        let mut pre: Vec<Line<'static>> = Vec::new();
+
+        let mut meta: Vec<Span<'static>> = Vec::new();
         if !p.origin.is_empty() {
-            lines.push(format!("  from: {}", p.origin));
-            lines.push(String::new());
+            meta.push(Span::styled(format!("from: {}", p.origin), dim));
         }
-        if !p.details.is_empty() {
-            for l in p.details.lines() {
-                lines.extend(wrap_text(l, max_text_w));
-            }
-            lines.push(String::new());
+        let countdown_style = if secs <= 3 {
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
+        } else if secs <= 10 {
+            Style::default().fg(Color::Yellow)
+        } else {
+            dim
+        };
+        if !meta.is_empty() {
+            meta.push(Span::styled("  ", dim));
         }
-        if !p.instructions.is_empty() {
-            for l in p.instructions.lines() {
-                for wrapped in wrap_text(l, max_text_w) {
-                    lines.push(format!("  {}", wrapped));
+        meta.push(Span::styled(
+            format!("{}s remaining", secs),
+            countdown_style,
+        ));
+        pre.push(Line::from(meta));
+
+        let title = if !p.prompt.is_empty() {
+            p.prompt.clone()
+        } else if !p.input_label.is_empty() {
+            p.input_label.clone()
+        } else {
+            "Question".to_string()
+        };
+        let title_style = Style::default()
+            .fg(colors.primary)
+            .add_modifier(Modifier::BOLD);
+        for line in wrap_text(&title, wrap_w) {
+            pre.push(Line::from(Span::styled(line, title_style)));
+        }
+
+        if !p.details.is_empty() || !p.instructions.is_empty() {
+            pre.push(section_header("PROMPT", colors));
+            if !p.details.is_empty() {
+                for line in wrap_text(&p.details, wrap_w) {
+                    pre.push(Line::from(Span::styled(line, white)));
                 }
             }
-            lines.push(String::new());
+            if !p.instructions.is_empty() {
+                for line in wrap_text(&p.instructions, wrap_w) {
+                    pre.push(Line::from(Span::styled(line, dim)));
+                }
+            }
         }
-        // Free-text / credential prompts: show the input field (masked for
-        // credentials so the secret never leaks on screen). Boolean prompts
-        // show the y/n choices instead.
-        let kind = p.kind();
-        if kind == cockatiel_client::PromptKind::Boolean {
-            lines.push(format!(" {} (y) / {} (n)", yes, no));
+
+        let mut answer: Vec<Line<'static>> = Vec::new();
+        if kind == PromptKind::Boolean {
+            answer.push(section_header("ANSWER", colors));
+            let yes_text = format!("[y] {}", yes);
+            let no_text = format!("[n] {}", no);
+            let yes_style = Style::default()
+                .fg(Color::Green)
+                .add_modifier(Modifier::BOLD);
+            let no_style = Style::default()
+                .fg(Color::Red)
+                .add_modifier(Modifier::BOLD);
+            let together = display_width(&yes_text)
+                .saturating_add(2)
+                .saturating_add(display_width(&no_text));
+            if together <= wrap_w {
+                answer.push(Line::from(vec![
+                    Span::styled(yes_text, yes_style),
+                    Span::styled("  ", dim),
+                    Span::styled(no_text, no_style),
+                ]));
+            } else {
+                answer.extend(choice_lines("[y] ", &yes, yes_style, wrap_w));
+                answer.extend(choice_lines("[n] ", &no, no_style, wrap_w));
+            }
         } else {
+            let credential = kind == PromptKind::Credential;
+            answer.push(section_header("INPUT", colors));
             let label = if p.input_label.is_empty() {
                 "Input".to_string()
             } else {
                 p.input_label.clone()
             };
-            let shown = if kind == cockatiel_client::PromptKind::Credential {
+            let label = if credential {
+                format!("{}  (masked)", label)
+            } else {
+                label
+            };
+            for line in wrap_text(&label, wrap_w) {
+                answer.push(Line::from(Span::styled(line, dim)));
+            }
+
+            let empty = pending.text_input.is_empty();
+            let shown = if credential {
                 "•".repeat(pending.text_input.chars().count())
             } else {
                 pending.text_input.clone()
             };
-            lines.push(format!(" {}: {}", label, shown));
-            lines.push(String::new());
-            if kind == cockatiel_client::PromptKind::Credential {
-                lines.push(" type or paste (masked), enter: submit   esc: cancel".to_string());
+            let (display, placeholder) = if empty {
+                (
+                    if credential {
+                        "(paste secret)"
+                    } else {
+                        "(type here)"
+                    },
+                    true,
+                )
             } else {
-                lines.push(" type text or number, paste to fill, enter: submit   esc: cancel".to_string());
+                (shown.as_str(), false)
+            };
+            let value_style = if placeholder { dim } else { white };
+            let value_wrap = wrap_w.saturating_sub(2).max(1);
+            let chunks = wrap_text(display, value_wrap);
+            let last = chunks.len().saturating_sub(1);
+            for (i, chunk) in chunks.into_iter().enumerate() {
+                let prefix = if i == 0 { "> " } else { "  " };
+                let mut spans = vec![
+                    Span::styled(prefix, dim),
+                    Span::styled(chunk, value_style),
+                ];
+                if is_active && i == last {
+                    spans.push(Span::styled(
+                        "█",
+                        Style::default()
+                            .fg(Color::White)
+                            .add_modifier(Modifier::BOLD),
+                    ));
+                }
+                answer.push(Line::from(spans));
             }
         }
-        lines.push(format!(" seconds remaining: {}", secs));
-        lines.push(String::new());
-        lines.push(" < / > : cycle prompts".to_string());
 
-        let mut y_cursor = inner.y;
-        for line in &lines {
-            if y_cursor >= inner.y + inner.height {
-                break;
-            }
-            let text = Line::from(Span::styled(line.as_str(), Style::default().fg(Color::White)));
-            text.render(Rect { x: inner.x, y: y_cursor, width: inner.width, height: 1 }, buf);
-            y_cursor += 1;
-        }
-
-        // Clickable link row (if the prompt carried one).
-        if !p.link.is_empty() && y_cursor < inner.y + inner.height {
-            let spans = vec![
-                Span::styled(
-                    "[open]",
+        let mut post: Vec<(Line<'static>, bool)> = Vec::new();
+        if !p.link.is_empty() {
+            let prefix_w = 7usize;
+            let url_w = wrap_w.saturating_sub(prefix_w).max(1);
+            for (i, chunk) in wrap_text(&p.link, url_w).into_iter().enumerate() {
+                let prefix = if i == 0 { "[open] " } else { "       " };
+                let mut spans = vec![Span::styled(
+                    prefix,
                     Style::default()
                         .fg(Color::Cyan)
                         .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
-                ),
-                Span::styled(
-                    format!("  {}", p.link),
+                )];
+                spans.push(Span::styled(
+                    chunk,
                     Style::default()
                         .fg(Color::LightBlue)
                         .add_modifier(Modifier::UNDERLINED),
-                ),
-            ];
-            let line = Line::from(spans);
-            line.render(Rect { x: inner.x, y: y_cursor, width: inner.width, height: 1 }, buf);
-            self.link_rect = Some(Rect { x: inner.x, y: y_cursor, width: inner.width, height: 1 });
-            self.link_url = Some(p.link.clone());
-        } else {
-            self.link_rect = None;
-            self.link_url = None;
+                ));
+                post.push((Line::from(spans), true));
+            }
+        }
+
+        let height = area.height as usize;
+        let answer_take = answer.len().min(height);
+        let pre_take = pre.len().min(height.saturating_sub(answer_take));
+
+        let mut chosen: Vec<(Line<'static>, bool)> =
+            pre.into_iter().take(pre_take).map(|l| (l, false)).collect();
+        chosen.extend(answer.into_iter().take(answer_take).map(|l| (l, false)));
+        let remaining = height.saturating_sub(chosen.len());
+        chosen.extend(post.into_iter().take(remaining));
+
+        let mut link_set = false;
+        for (offset, (line, is_link)) in chosen.into_iter().enumerate() {
+            let Ok(offset) = u16::try_from(offset) else {
+                break;
+            };
+            let Some(y) = area.y.checked_add(offset) else {
+                break;
+            };
+            if y >= area.y.saturating_add(area.height) {
+                break;
+            }
+            if is_link && !link_set {
+                self.link_rect = Some(Rect {
+                    x: text_x,
+                    y,
+                    width: text_w,
+                    height: 1,
+                });
+                self.link_url = Some(p.link.clone());
+                link_set = true;
+            }
+            line.render(
+                Rect {
+                    x: text_x,
+                    y,
+                    width: text_w,
+                    height: 1,
+                },
+                buf,
+            );
         }
     }
 }
 
-/// Wrap `text` to at most `max_w` characters per line (word-aware-ish).
+fn section_header(text: &str, colors: &ColorConfig) -> Line<'static> {
+    Line::from(Span::styled(
+        text.to_string(),
+        Style::default()
+            .fg(colors.secondary)
+            .add_modifier(Modifier::BOLD),
+    ))
+}
+
+fn display_width(text: &str) -> usize {
+    UnicodeWidthStr::width(text)
+}
+
+fn choice_lines(prefix: &str, label: &str, style: Style, width: usize) -> Vec<Line<'static>> {
+    let label_w = width.saturating_sub(display_width(prefix)).max(1);
+    wrap_text(label, label_w)
+        .into_iter()
+        .enumerate()
+        .map(|(i, chunk)| {
+            let pad = if i == 0 {
+                prefix.to_string()
+            } else {
+                " ".repeat(display_width(prefix))
+            };
+            Line::from(vec![
+                Span::styled(pad, style),
+                Span::styled(chunk, style),
+            ])
+        })
+        .collect()
+}
+
+/// Word-wrap to `max_w` display columns, hard-breaking tokens wider than a line.
 fn wrap_text(text: &str, max_w: usize) -> Vec<String> {
-    let max_w = max_w.max(8);
+    let max_w = max_w.max(1);
     let mut out = Vec::new();
-    let mut current = String::new();
-    for word in text.split(' ') {
-        let candidate = if current.is_empty() {
-            word.to_string()
-        } else {
-            format!("{} {}", current, word)
-        };
-        if candidate.chars().count() > max_w && !current.is_empty() {
-            out.push(current);
-            current = word.to_string();
-        } else {
-            current = candidate;
+    for raw in text.split('\n') {
+        if raw.is_empty() {
+            out.push(String::new());
+            continue;
         }
-    }
-    if !current.is_empty() {
-        out.push(current);
+        let mut current = String::new();
+        let mut used = 0usize;
+        for word in raw.split(' ') {
+            let word_w = display_width(word);
+            if used > 0 && used + 1 + word_w > max_w {
+                out.push(std::mem::take(&mut current));
+                used = 0;
+            }
+            if word_w > max_w {
+                if used > 0 {
+                    out.push(std::mem::take(&mut current));
+                }
+                let mut piece = String::new();
+                let mut piece_w = 0usize;
+                for ch in word.chars() {
+                    let ch_w = UnicodeWidthChar::width(ch).unwrap_or(0);
+                    if piece_w + ch_w > max_w && !piece.is_empty() {
+                        out.push(std::mem::take(&mut piece));
+                        piece_w = 0;
+                    }
+                    piece.push(ch);
+                    piece_w += ch_w;
+                }
+                current = piece;
+                used = piece_w;
+            } else {
+                if used > 0 {
+                    current.push(' ');
+                    used += 1;
+                }
+                current.push_str(word);
+                used += word_w;
+            }
+        }
+        if !current.is_empty() {
+            out.push(current);
+        }
     }
     if out.is_empty() {
         out.push(String::new());
@@ -165,7 +343,6 @@ fn wrap_text(text: &str, max_w: usize) -> Vec<String> {
 }
 
 impl Window for PromptsWindow {
-
     fn set_prompt_selected(&mut self, idx: usize) {
         self.selected = idx;
     }
@@ -177,31 +354,44 @@ impl Window for PromptsWindow {
         }
     }
 
-    fn render(&mut self, area: Rect, buf: &mut Buffer, is_active: bool, stats: &GlobalStats, colors: &ColorConfig, hotkeys: &HotkeyConfig, prompts: &[PendingPrompt]) {
+    fn render(
+        &mut self,
+        area: Rect,
+        buf: &mut Buffer,
+        is_active: bool,
+        stats: &GlobalStats,
+        colors: &ColorConfig,
+        _hotkeys: &HotkeyConfig,
+        prompts: &[PendingPrompt],
+    ) {
+        self.link_rect = None;
+        self.link_url = None;
+
         let pending_count = prompts.len();
-        // Border states: empty+focused = green, empty+unfocused = gray,
-        // queue+focused = orange, queue+unfocused = orange-red (blinking ~1/s).
-        // Missing backups escalate the border to red.
         let no_backup = !stats.timeline_backup || !stats.userdb_backup;
         let mut border_style = match (pending_count, is_active) {
             (0, true) => Style::default().fg(Color::Green),
             (0, false) => Style::default().fg(Color::DarkGray),
-            (_, true) => Style::default().fg(Color::Indexed(208)), // orange
+            (_, true) => Style::default().fg(Color::Indexed(208)),
             (_, false) => Style::default()
                 .fg(Color::Red)
-                .add_modifier(Modifier::SLOW_BLINK), // orange-red blink
+                .add_modifier(Modifier::SLOW_BLINK),
         };
         if no_backup {
-            border_style = Style::default().fg(Color::Red).add_modifier(Modifier::SLOW_BLINK);
+            border_style = Style::default()
+                .fg(Color::Red)
+                .add_modifier(Modifier::SLOW_BLINK);
         }
-        // If a custom border color for "prompts" is configured, prefer it for
-        // the non-blink states; the blink/attention states stay as above.
         if pending_count == 0 && !is_active && !no_backup {
             border_style = Style::default().fg(colors.border_color("inactive"));
         }
 
         let title = if pending_count > 0 {
-            format!(" prompts [{}/{}] ", self.selected.min(pending_count.saturating_sub(1)) + 1, pending_count)
+            format!(
+                " prompts [{}/{}] ",
+                self.selected.min(pending_count.saturating_sub(1)) + 1,
+                pending_count
+            )
         } else {
             " prompts ".to_string()
         };
@@ -210,13 +400,42 @@ impl Window for PromptsWindow {
             .title(title)
             .borders(Borders::ALL)
             .border_style(border_style);
-        let inner = area.inner(ratatui::layout::Margin { horizontal: 1, vertical: 1 });
+        let inner = area.inner(ratatui::layout::Margin {
+            horizontal: 1,
+            vertical: 1,
+        });
 
-        let mut y = inner.y;
+        let idx = if pending_count > 0 {
+            Some(self.selected.min(pending_count.saturating_sub(1)))
+        } else {
+            None
+        };
+        let selected_kind = idx.map(|i| prompts[i].prompt.kind());
+        let short = area.height < 8;
+        let hint = match (selected_kind, short) {
+            (None, _) => "nav:[<|>]  double-esc: quit".to_string(),
+            (Some(PromptKind::Boolean), false) => {
+                "y/n answer  esc deny  queue:[<|>]".to_string()
+            }
+            (Some(PromptKind::Boolean), true) => "y/n  queue:[<|>]".to_string(),
+            (Some(PromptKind::String), false) => {
+                "type/paste  enter submit  esc cancel  queue:[<|>]".to_string()
+            }
+            (Some(PromptKind::String), true) => "type  enter  esc".to_string(),
+            (Some(PromptKind::Credential), false) => {
+                "type/paste (masked)  enter submit  esc cancel  queue:[<|>]".to_string()
+            }
+            (Some(PromptKind::Credential), true) => "type(masked)  enter  esc".to_string(),
+        };
+        let hotkey = crate::windows::hotkey_wrap::layout(
+            &[(hint, Style::default().fg(Color::DarkGray))],
+            area,
+            inner,
+        );
+        let content = hotkey.content;
 
-        // Persistent backup warning — shown until BOTH the timeline and the
-        // user database have a backup location configured.
-        if no_backup {
+        let mut y = content.y;
+        if no_backup && y < content.y.saturating_add(content.height) {
             let mut missing = Vec::new();
             if !stats.timeline_backup {
                 missing.push("TIMELINE");
@@ -230,51 +449,256 @@ impl Window for PromptsWindow {
             );
             let warn = Line::from(vec![Span::styled(
                 msg,
-                Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
             )]);
-            warn.render(Rect { x: inner.x, y, width: inner.width, height: 1 }, buf);
+            warn.render(
+                Rect {
+                    x: content.x,
+                    y,
+                    width: content.width,
+                    height: 1,
+                },
+                buf,
+            );
             y += 1;
         }
 
-        // Hotkey bar: wrapped to this window's width, so hints are no longer
-        // clipped off the right edge. The dialog is centred in `area`, so `area`
-        // is shortened by the rows the wrapped bar claimed.
-        let mut hotkey_text = "nav:[<|>]".to_string();
-        hotkey_text.push(' ');
-        hotkey_text.push_str(&hotkeys.format_window("prompts", &[]));
-        hotkey_text.push(' ');
-        hotkey_text.push_str("type/paste answer  enter submit  esc cancel  double-esc: quit");
-        let hotkey = crate::windows::hotkey_wrap::layout(
-            &[(hotkey_text, Style::default().fg(Color::DarkGray))],
-            area,
-            inner,
-        );
-        let inner = hotkey.content;
-        let area = Rect {
-            height: area.height.saturating_sub(hotkey.claimed),
-            ..area
+        let body = Rect {
+            x: content.x,
+            y,
+            width: content.width,
+            height: content
+                .height
+                .saturating_sub(y.saturating_sub(content.y)),
         };
 
-        if pending_count == 0 {
-            let text = Paragraph::new(Line::from(Span::styled(
+        if let Some(idx) = idx {
+            self.draw_prompt_dialog(body, buf, &prompts[idx], is_active, colors);
+        } else {
+            Paragraph::new(Line::from(Span::styled(
                 "No pending prompts",
                 Style::default().fg(Color::DarkGray),
-            )));
-            text.render(Rect { x: inner.x, y, width: inner.width, height: inner.height.saturating_sub(1) }, buf);
-        } else {
-            let idx = self.selected.min(pending_count.saturating_sub(1));
-            self.draw_prompt_dialog(area, buf, &prompts[idx]);
+            )))
+            .render(
+                Rect {
+                    height: body.height.min(1),
+                    ..body
+                },
+                buf,
+            );
         }
 
-        // Hotkey bar (already wrapped above).
-        Paragraph::new(hotkey.lines).render(hotkey.area, buf);
-
         block.render(area, buf);
+        Paragraph::new(hotkey.lines).render(hotkey.area, buf);
     }
 
-    fn handle_key(&mut self, _key: crossterm::event::KeyEvent, _stats: &mut GlobalStats) -> Option<Action> {
-        // Prompt answering/cycling is handled by the app layer (it owns the
-        // prompt queue), so the window itself has no key actions.
+    fn handle_key(
+        &mut self,
+        _key: crossterm::event::KeyEvent,
+        _stats: &mut GlobalStats,
+    ) -> Option<Action> {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hotkeys::default_hotkeys;
+    use cockatiel_client::proto::PromptType;
+    use std::path::PathBuf;
+    use std::time::Duration;
+
+    fn stats() -> GlobalStats {
+        GlobalStats {
+            timeline_backup: true,
+            userdb_backup: true,
+            ..Default::default()
+        }
+    }
+
+    fn pending(prompt: cockatiel_client::proto::Prompt) -> PendingPrompt {
+        PendingPrompt {
+            prompt,
+            deadline: Instant::now() + Duration::from_secs(60),
+            text_input: String::new(),
+        }
+    }
+
+    fn base(title: &str, kind: PromptType) -> cockatiel_client::proto::Prompt {
+        cockatiel_client::proto::Prompt {
+            prompt: title.to_string(),
+            origin: "engine".to_string(),
+            prompt_type: kind as i32,
+            ..Default::default()
+        }
+    }
+
+    fn render(win: &mut PromptsWindow, prompts: &[PendingPrompt], w: u16, h: u16) -> Buffer {
+        let area = Rect::new(0, 0, w, h);
+        let mut buf = Buffer::empty(area);
+        let colors = crate::colors::load_colors(&PathBuf::from(""));
+        win.render(
+            area,
+            &mut buf,
+            true,
+            &stats(),
+            &colors,
+            &default_hotkeys(),
+            prompts,
+        );
+        buf
+    }
+
+    fn screen(buf: &Buffer) -> String {
+        let area = buf.area;
+        (area.y..area.y + area.height)
+            .map(|y| {
+                (area.x..area.x + area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn row_y(buf: &Buffer, needle: &str) -> usize {
+        let area = buf.area;
+        (area.y as usize..(area.y + area.height) as usize)
+            .find(|&y| {
+                (area.x..area.x + area.width)
+                    .map(|x| buf[(x, y as u16)].symbol())
+                    .collect::<String>()
+                    .contains(needle)
+            })
+            .unwrap_or_else(|| panic!("row containing {needle:?} not found"))
+    }
+
+    #[test]
+    fn string_prompt_has_ordered_title_prompt_and_input_sections() {
+        let mut p = base("Allow login?", PromptType::String);
+        p.details = "some details".to_string();
+        p.input_label = "Token".to_string();
+        let mut win = PromptsWindow::new();
+        let buf = render(&mut win, &[pending(p)], 80, 24);
+        let text = screen(&buf);
+        assert!(text.contains("Allow login?"), "{text}");
+        assert!(text.contains("PROMPT"), "{text}");
+        assert!(text.contains("some details"), "{text}");
+        assert!(text.contains("INPUT"), "{text}");
+        assert!(row_y(&buf, "Allow login?") < row_y(&buf, "PROMPT"));
+        assert!(row_y(&buf, "PROMPT") < row_y(&buf, "INPUT"));
+    }
+
+    #[test]
+    fn instructions_live_in_the_prompt_section_before_the_input() {
+        let mut p = base("Name?", PromptType::String);
+        p.instructions = "Use the token from settings".to_string();
+        p.input_label = "Token".to_string();
+        let mut win = PromptsWindow::new();
+        let buf = render(&mut win, &[pending(p)], 80, 24);
+        let text = screen(&buf);
+        assert!(text.contains("Use the token from settings"), "{text}");
+        assert!(
+            row_y(&buf, "PROMPT") < row_y(&buf, "Use the token")
+                && row_y(&buf, "Use the token") < row_y(&buf, "INPUT"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn empty_string_input_shows_placeholder_and_cursor() {
+        let mut p = base("Name?", PromptType::String);
+        p.input_label = "Name".to_string();
+        let mut win = PromptsWindow::new();
+        let buf = render(&mut win, &[pending(p)], 80, 24);
+        let text = screen(&buf);
+        assert!(text.contains("(type here)"), "{text}");
+        assert!(text.contains('█'), "{text}");
+    }
+
+    #[test]
+    fn boolean_prompt_shows_choices_without_an_input_field() {
+        let mut win = PromptsWindow::new();
+        let buf = render(&mut win, &[pending(base("Proceed?", PromptType::Boolean))], 80, 24);
+        let text = screen(&buf);
+        assert!(text.contains("[y] Allow"), "{text}");
+        assert!(text.contains("[n] Deny"), "{text}");
+        assert!(!text.contains("(type here)"), "{text}");
+    }
+
+    #[test]
+    fn credential_prompt_masks_the_secret() {
+        let mut p = base("API key", PromptType::Credential);
+        p.input_label = "Key".to_string();
+        let mut pending = pending(p);
+        pending.text_input = "supersecret".to_string();
+        let mut win = PromptsWindow::new();
+        let buf = render(&mut win, &[pending], 80, 24);
+        let text = screen(&buf);
+        assert!(!text.contains("supersecret"), "{text}");
+        assert!(text.contains('•'), "{text}");
+        assert!(text.contains("masked"), "{text}");
+    }
+
+    #[test]
+    fn footer_hint_survives_the_border_render() {
+        let mut p = base("Name?", PromptType::String);
+        p.input_label = "Name".to_string();
+        let mut win = PromptsWindow::new();
+        let buf = render(&mut win, &[pending(p)], 80, 24);
+        assert!(screen(&buf).contains("enter submit"), "{}", screen(&buf));
+    }
+
+    #[test]
+    fn empty_queue_clears_stale_links_and_shows_the_empty_state() {
+        let mut win = PromptsWindow::new();
+        win.link_rect = Some(Rect::new(1, 1, 5, 1));
+        win.link_url = Some("https://example.com".to_string());
+        let buf = render(&mut win, &[], 80, 24);
+        assert!(win.pending_link().is_none());
+        assert!(screen(&buf).contains("No pending prompts"));
+    }
+
+    #[test]
+    fn link_prompt_exposes_the_link_and_draws_the_open_row() {
+        let mut p = base("Visit?", PromptType::Boolean);
+        p.link = "https://example.com/page".to_string();
+        let mut win = PromptsWindow::new();
+        let buf = render(&mut win, &[pending(p)], 80, 24);
+        assert!(screen(&buf).contains("[open]"), "{}", screen(&buf));
+        let (_, url) = win.pending_link().expect("link should be exposed");
+        assert_eq!(url, "https://example.com/page");
+    }
+
+    #[test]
+    fn narrow_pane_with_long_unbroken_text_keeps_the_input_visible() {
+        let mut p = base(
+            "ThisIsAVeryLongUnbrokenTitleThatShouldNotPanicOrHideTheInput",
+            PromptType::String,
+        );
+        p.details = "A".repeat(200);
+        p.input_label = "Input".to_string();
+        let mut win = PromptsWindow::new();
+        let buf = render(&mut win, &[pending(p)], 24, 10);
+        let text = screen(&buf);
+        assert!(text.contains("INPUT"), "{text}");
+        assert!(text.contains("Input"), "{text}");
+    }
+
+    #[test]
+    fn selected_prompt_index_decides_which_prompt_is_drawn() {
+        let mut win = PromptsWindow::new();
+        win.selected = 1;
+        let prompts = vec![
+            pending(base("First prompt", PromptType::Boolean)),
+            pending(base("Second prompt", PromptType::Boolean)),
+        ];
+        let buf = render(&mut win, &prompts, 80, 24);
+        let text = screen(&buf);
+        assert!(text.contains("Second prompt"), "{text}");
+        assert!(!text.contains("First prompt"), "{text}");
     }
 }

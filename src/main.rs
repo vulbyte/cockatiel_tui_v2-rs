@@ -39,7 +39,7 @@ use ratatui::widgets::{Paragraph, Widget};
 use ratatui::Terminal;
 use tokio::sync::{mpsc, broadcast};
 
-use app::{AppState, CredentialSession, PendingPrompt, WindowId};
+use app::{AppState, CredentialSession, PaneHeaderButton, PendingPrompt, WindowId};
 use cockatiel_client::proto::{Prompt, PromptType};
 use cockatiel_client::PromptKind;
 use colors::load_colors;
@@ -422,6 +422,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // key is missing/unreadable, so a bad edit never requests zero rows.
     state.audit_limit = supervisor::read_audit_limit(&tui_config_path)
         .unwrap_or(crate::db::DEFAULT_AUDIT_LIMIT);
+    // The chart's initial window, from the same config file. Missing/invalid
+    // values fall back to the shipped 16h default.
+    state.stats.chart_time = supervisor::read_chart_window(&tui_config_path);
+    // The support/donation URL advertised by the autostart pop-up, from the
+    // same config file. Missing/non-string = no URL (the note still shows).
+    state.support_url = supervisor::read_support_url(&tui_config_path).unwrap_or_default();
 
     // Auto-rebuild channel: a crashed module's name is sent here and the main
     // loop rebuilds + relaunches it (capped to avoid infinite loops).
@@ -718,7 +724,18 @@ fn poll_set_for(state: &AppState) -> Vec<(String, String)> {
             _ => {}
         }
     }
-    let mut set: Vec<(String, String)> = crate::db::core_queries()
+    // The stats request is sized to the mounted chart pane: its inner width
+    // drives how many buckets are worth returning. With no chart on screen the
+    // engine still gets a sane default so nothing changes shape.
+    let mut chart_columns: Option<u32> = None;
+    for (_name, view, rect, _focused) in state.tree.leaves() {
+        if view == ViewType::EngineGraph {
+            chart_columns = Some(rect.width.saturating_sub(6).clamp(20, 1000) as u32);
+            break;
+        }
+    }
+    let columns = chart_columns.unwrap_or(240);
+    let mut set: Vec<(String, String)> = crate::db::core_queries(state.stats.chart_time, columns)
         .into_iter()
         .map(|(k, v)| (k.to_string(), v))
         .collect();
@@ -869,6 +886,10 @@ async fn run_app(
                     // not a setting: fire once per TUI session.
                     if matches!(ev, WsEvent::Connected) && !auto_start_done {
                         auto_start_done = true;
+                        // Once per session, in the embedded TUI only: the
+                        // support note rides the first connect alongside
+                        // autostart, and a dismissed note never reopens.
+                        state.maybe_open_support_popup_on_connect(true);
                         auto_start_once(
                             state,
                             supervisor,
@@ -1373,6 +1394,11 @@ fn handle_ws_event(
         WsEvent::StatsUpdate(mut stats) => {
             stats.engine_status = state.stats.engine_status.clone();
             stats.connection = state.stats.connection.clone();
+            // The chart span is an OPERATOR choice, not engine data. The
+            // client's stats struct starts at the default and never sees the
+            // keypresses, so replacing the whole struct would silently reset
+            // the selected window on every 2s poll.
+            stats.chart_time = state.stats.chart_time;
             state.stats = stats;
             sync_module_runs(state);
         }
@@ -1448,6 +1474,11 @@ async fn handle_input_event(
 ) -> Result<bool, Box<dyn std::error::Error>> {
     match ev {
         AppEvent::Key(key) => {
+            // The autostart support pop-up is modal: while it is open every
+            // key belongs to it (Down/Enter continue, Esc dismisses).
+            if state.support_popup_key(key) {
+                return Ok(false);
+            }
             // A window in config-editor mode consumes every key.
             let hotkeys = state.hotkeys.clone();
             if let Some(window) = state.get_window_mut(state.active_window) {
@@ -1597,12 +1628,7 @@ async fn handle_input_event(
                     KeyCode::Up | KeyCode::Char('k') => { state.dropdown.cursor_up(); return Ok(false); }
                     KeyCode::Down | KeyCode::Char('j') => { state.dropdown.cursor_down(); return Ok(false); }
                     KeyCode::Enter | KeyCode::Char('y') => {
-                        let choice = crate::bsp::ViewType::all()[state.dropdown.cursor];
-                        let target = state.dropdown.open_for.clone();
-                        state.dropdown.close();
-                        if let Some(leaf_id) = target {
-                            state.tree.swap_view_by_id(&leaf_id, choice);
-                            state.sync_active_window();
+                        if state.confirm_dropdown() {
                             state.force_full_redraw = true;
                             persist_layout(state);
                         }
@@ -1792,6 +1818,10 @@ async fn handle_input_event(
             Ok(false)
         }
         AppEvent::Paste(text) => {
+            // The support pop-up is modal; a paste never reaches a pane.
+            if state.support_popup_open {
+                return Ok(false);
+            }
             // Paste into the active config editor first.
             if let Some(window) = state.get_window_mut(state.active_window) {
                 if window.editor_paste(&text) {
@@ -1809,11 +1839,66 @@ async fn handle_input_event(
             Ok(false)
         }
         AppEvent::Mouse(mouse) => {
+            // The support pop-up is modal: a left click (anywhere) dismisses
+            // it, and every other mouse event is swallowed rather than routed
+            // to the panes underneath.
+            if state.support_popup_open {
+                if matches!(
+                    mouse.kind,
+                    crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left)
+                ) {
+                    state.support_popup_click();
+                }
+                return Ok(false);
+            }
             let size = terminal.size()?;
             let full_area = Rect::new(0, 0, size.width, size.height);
 
             match mouse.kind {
                 crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left) => {
+                    // Pane-header controls take precedence over every other
+                    // click target. In particular a lower child's header row
+                    // can also be a divider row, so the button hit-test must
+                    // run BEFORE `split_at_point`, the prompt links and the
+                    // dropdown: a button cell never starts a drag or opens the
+                    // `[v]` menu.
+                    if let Some((leaf_id, button)) =
+                        state.pane_header_button_under(mouse.column, mouse.row)
+                    {
+                        state.tree.dragging = None;
+                        state.tree.drag_start = None;
+                        state.dropdown.close();
+                        state.tree.set_focus_to(&leaf_id);
+                        state.sync_active_window();
+                        state.announce_focus();
+                        // Closing the last pane is a no-op; the helper already
+                        // omits `[x]` for a single-leaf tree, and this guard
+                        // keeps main consistent with it.
+                        let can_close = state.tree.leaf_order().len() > 1;
+                        if !matches!(button, PaneHeaderButton::Close) || can_close {
+                            if let Some(view) = state.tree.view_at(&leaf_id) {
+                                let action = button.action(view);
+                                if dispatch_action(
+                                    state,
+                                    action,
+                                    supervisor,
+                                    plugins,
+                                    port,
+                                    pin,
+                                    ws_command_tx,
+                                    ws_addr,
+                                    ws_auth_token,
+                                )
+                                .await?
+                                {
+                                    return Ok(true);
+                                }
+                            }
+                        }
+                        state.force_full_redraw = true;
+                        return Ok(false);
+                    }
+
                     // Clicking a prompt's link opens it in the browser.
                     if !state.pending_prompt.is_empty() {
                         if let Some((rect, url)) = state.tree.any_window_link() {
@@ -4608,6 +4693,26 @@ mod tests {
     }
 
     #[test]
+    fn a_stats_update_does_not_reset_the_operators_chart_window() {
+        let mut s = AppState::new(
+            crate::colors::load_colors(&std::path::PathBuf::from("")),
+            crate::hotkeys::default_hotkeys(),
+        );
+        s.stats.chart_time = crate::db::ChartTime::Secs(5 * 60);
+        let (tx, _rx) = mpsc::unbounded_channel::<WsCommand>();
+        let (btx, _brx) = broadcast::channel::<WsEvent>(4);
+        // The client's own stats struct starts at the 16h default; replacing
+        // the UI's stats wholesale must not undo the operator's keypress.
+        handle_ws_event(
+            WsEvent::StatsUpdate(crate::db::GlobalStats::default()),
+            &mut s,
+            &tx,
+            &btx,
+        );
+        assert_eq!(s.stats.chart_time, crate::db::ChartTime::Secs(5 * 60));
+    }
+
+    #[test]
     fn user_query_is_dispatchable() {
         assert!(is_dispatchable(&Action::UserQuery(
             "userdb_list_users".to_string(),
@@ -4663,6 +4768,7 @@ mod tests {
                     authority: 0,
                     price: 0,
                     min_rank: 0.0,
+                    color: String::new(),
                 })
                 .collect();
             s
@@ -4811,6 +4917,7 @@ mod tests {
                 authority: 0,
                 price: 0,
                 min_rank: 0.0,
+                color: String::new(),
             }];
 
             // Filled in by `fill_window_action` for a real keypress. With the
@@ -5120,6 +5227,7 @@ mod engine_lifecycle_tests {
             authority: 0,
             price: 0,
             min_rank: 0.0,
+            color: String::new(),
         }];
         s.stats.connection = db::ConnectionInfo { ip: "127.0.0.1".into(), port: 9734, pin: 4242 };
         s
@@ -6197,6 +6305,7 @@ mod module_stop_tests {
             authority: 0,
             price: 0,
             min_rank: 0.0,
+            color: String::new(),
         }];
 
         // The modules window opens on the engine row; move the cursor down onto
