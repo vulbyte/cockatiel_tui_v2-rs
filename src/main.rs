@@ -214,6 +214,25 @@ pub fn engine_start_decision(already_up: bool, should_launch: bool) -> bool {
     should_launch && !already_up
 }
 
+/// Map a pop-out window id (`WindowId::name`) to the view it hosts. Kept as a
+/// pure helper so every pop-out name is tested, including the views that do
+/// not have their own dedicated key binding.
+fn detached_view(name: &str) -> crate::bsp::ViewType {
+    use crate::bsp::ViewType;
+    match name {
+        "log" => ViewType::Logs,
+        "modules" => ViewType::ModuleManager,
+        "chart" => ViewType::EngineGraph,
+        "prompts" => ViewType::Prompts,
+        "users" => ViewType::TopUsers,
+        "stream_manager" => ViewType::StreamManager,
+        "user_management" => ViewType::UserManagement,
+        "audit" => ViewType::Audit,
+        "logo" => ViewType::CockatielInfo,
+        _ => ViewType::CockatielInfo,
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
@@ -229,6 +248,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let override_pin = cli.override_pin;
 
     let config_dir = crate::supervisor::tui_dir();
+    // First run after the split: adopt any pre-existing config/rank chart from
+    // the checkout or install root into ~/.cockatiel. Never overwrites.
+    crate::supervisor::migrate_user_config();
     // The TUI's own config, next to hotkey_config.json / color_config.json. The
     // writer runs first so a fresh install (an empty directory, or one whose
     // config.json predates a key) gets the default rather than silently
@@ -241,7 +263,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // site reads rather than a second launch site.
     let should_launch = should_launch_engine(cli.engine_launch, config_launch_engine);
 
-    let hotkeys = load_hotkeys(&config_dir.join("hotkey_config.json"));
+    let mut hotkeys = load_hotkeys(&config_dir.join("hotkey_config.json"));
+    hotkeys.concise_hotkeys = supervisor::read_concise_hotkeys(&tui_config_path);
     // Colours come from the `colorscheme` object in the TUI's own config.json,
     // with the legacy sibling `color_config.json` still merged underneath it.
     let colors = load_colors(&tui_config_path);
@@ -333,35 +356,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             std::env::set_var("COCKATIEL_TLS_CERT", cert);
         }
 
-        // Discover plugins recursively from the current directory and the repo's
-        // `modules/` folder (sibling to this crate, where the modules live). The
-        // modules dir is resolved relative to the TUI crate (not the launch cwd)
-        // so running the TUI from anywhere still finds the repo's modules.
-        let cwd = std::env::current_dir().unwrap_or_default();
-        let mut discovered = crate::plugins::discover_plugins(&cwd);
-        if let Some(parent) = cwd.parent() {
-            let modules_dir = parent.join("modules");
-            if modules_dir.exists() {
-                for p in crate::plugins::discover_plugins(&modules_dir) {
-                    if !discovered.iter().any(|x| x.manifest.name == p.manifest.name) {
-                        discovered.push(p);
-                    }
-                }
-            }
-        }
-        // The configured modules directory (installed `<root>/modules`, legacy
-        // monorepo `modules/`, or a `--modules-dir` override) — resolved at
-        // runtime so a relocated install still finds its modules.
-        let modules_dir = crate::supervisor::modules_dir();
-        if modules_dir.exists() {
-            for p in crate::plugins::discover_plugins(&modules_dir) {
-                if !discovered.iter().any(|x| x.manifest.name == p.manifest.name) {
-                    discovered.push(p);
-                }
-            }
-        }
-        discovered.sort_by(|a, b| a.manifest.name.cmp(&b.manifest.name));
-        plugins = discovered;
+        plugins = discover_all_plugins();
         for plugin in &plugins {
             // Register + add to ordering so the engine approves and routes.
             // NOTE: modules are intentionally NOT auto-launched at startup —
@@ -428,6 +423,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // The support/donation URL advertised by the autostart pop-up, from the
     // same config file. Missing/non-string = no URL (the note still shows).
     state.support_url = supervisor::read_support_url(&tui_config_path).unwrap_or_default();
+    // Periodic module rescan cadence, from the same config file. Only the
+    // embedded launcher owns discovery; a detached pop-out has no plugin list.
+    let module_rescan_secs = if detached_window.is_none() {
+        supervisor::read_module_rescan_secs(&tui_config_path)
+            .unwrap_or(supervisor::DEFAULT_MODULE_RESCAN_SECS)
+    } else {
+        0
+    };
 
     // Auto-rebuild channel: a crashed module's name is sent here and the main
     // loop rebuilds + relaunches it (capped to avoid infinite loops).
@@ -456,16 +459,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(ref window_name) = detached_window {
         // Detached mode: only show one window. The window's view becomes the
         // active window so its border/title colors render as focused.
-        let view = match window_name.as_str() {
-            "log" => crate::bsp::ViewType::Logs,
-            "modules" => crate::bsp::ViewType::ModuleManager,
-            "chart" => crate::bsp::ViewType::EngineGraph,
-            "prompts" => crate::bsp::ViewType::Prompts,
-            "users" => crate::bsp::ViewType::TopUsers,
-            "user_management" => crate::bsp::ViewType::UserManagement,
-            "audit" => crate::bsp::ViewType::Audit,
-            _ => crate::bsp::ViewType::CockatielInfo,
-        };
+        let view = detached_view(window_name);
         state.tree = crate::bsp::single_tree(view);
         state.sync_active_window();
     } else {
@@ -523,6 +517,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         retry_rx,
         launch_rx,
         detached_window.is_none(),
+        module_rescan_secs,
     ).await;
 
     // Tear down everything the TUI owns before exiting.
@@ -751,6 +746,62 @@ fn poll_set_for(state: &AppState) -> Vec<(String, String)> {
     set
 }
 
+/// Every root the launcher crawls for module manifests, in the same order as
+/// startup: the launch cwd, its sibling `modules/`, then the resolved
+/// configured modules directory (installed layout / legacy / `--modules-dir`).
+fn plugin_discovery_roots() -> Vec<PathBuf> {
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let mut roots = vec![cwd.clone()];
+    if let Some(parent) = cwd.parent() {
+        let modules_dir = parent.join("modules");
+        if modules_dir.exists() {
+            roots.push(modules_dir);
+        }
+    }
+    let modules_dir = crate::supervisor::modules_dir();
+    if modules_dir.exists() {
+        roots.push(modules_dir);
+    }
+    roots
+}
+
+/// Discover every module across [`plugin_discovery_roots`], de-duplicated by
+/// manifest name (the roots overlap: the repo's `modules/` is often inside the
+/// cwd as well as being the configured modules dir).
+fn discover_all_plugins() -> Vec<crate::plugins::Plugin> {
+    let mut discovered: Vec<crate::plugins::Plugin> = Vec::new();
+    for root in plugin_discovery_roots() {
+        for p in crate::plugins::discover_plugins(&root) {
+            if !discovered.iter().any(|x| x.manifest.name == p.manifest.name) {
+                discovered.push(p);
+            }
+        }
+    }
+    discovered.sort_by(|a, b| a.manifest.name.cmp(&b.manifest.name));
+    discovered
+}
+
+/// `module_rescan_secs` → a ticker period. `0` (or no config) disables the
+/// periodic rescan entirely.
+fn module_rescan_interval(secs: u32) -> Option<Duration> {
+    if secs == 0 {
+        None
+    } else {
+        Some(Duration::from_secs(secs as u64))
+    }
+}
+
+/// A module is "running" for merge purposes while its process exists OR it is
+/// mid-launch/restart. Its plugin entry must survive a lost folder so the
+/// process can keep running and the crash ladder can still find it.
+fn module_is_active(state: &AppState, name: &str) -> bool {
+    let runs = state.module_runs.lock().unwrap();
+    matches!(
+        runs.get(name).map(String::as_str),
+        Some("building" | "starting" | "connected" | "restarting")
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_app(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
@@ -769,10 +820,35 @@ async fn run_app(
     mut retry_rx: mpsc::UnboundedReceiver<(String, supervisor::LaunchMode)>,
     mut launch_rx: mpsc::UnboundedReceiver<(String, Result<(String, Vec<String>), String>)>,
     manage_user_db: bool,
+    module_rescan_secs: u32,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // Input events arrive instantly from a background crossterm reader thread.
     let (event_tx, mut event_rx) = mpsc::unbounded_channel::<AppEvent>();
     event::spawn_event_reader(event_tx);
+
+    // Periodic module rescan. Discovery runs on a blocking worker so a slow or
+    // network-mounted modules tree never stalls input/render; the result comes
+    // back through this channel for the main loop to merge. The sender is kept
+    // alive even when disabled so `recv()` pends instead of spinning.
+    let (rescan_tx, mut rescan_rx) =
+        mpsc::unbounded_channel::<Vec<crate::plugins::Plugin>>();
+    if let Some(interval) = module_rescan_interval(module_rescan_secs) {
+        let tx = rescan_tx.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(interval).await;
+                match tokio::task::spawn_blocking(discover_all_plugins).await {
+                    Ok(found) => {
+                        if tx.send(found).is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+    }
+    let _rescan_tx_keepalive = rescan_tx;
 
     // User-database provisioning runs in the background so a first-time build
     // never freezes the UI; the engine shows BLOCKED until the service is up.
@@ -817,6 +893,11 @@ async fn run_app(
     // pause_flash_on`). Held locally so an inbound StatsUpdate (which replaces
     // the whole stats struct) cannot rewind the phase mid-blink.
     let mut pause_flash_tick: u32 = 0;
+
+    // RSS sampling cadence. One `ps` scan every 2s, on the draw ticker, so the
+    // UI never runs a scan per frame; `None` makes the first tick sample
+    // immediately rather than waiting two seconds for the column to populate.
+    let mut last_rss_sample: Option<Instant> = None;
 
     // Autostart: fires ONCE on the first engine connect, launching autostart-tagged
     // modules (the `A` marker) and resuming the paused pipeline. A reconnect
@@ -954,12 +1035,57 @@ async fn run_app(
                     handle_user_db_provision(ev, state, supervisor);
                 }
             }
+            maybe_rescan = rescan_rx.recv() => {
+                if let Some(found) = maybe_rescan {
+                    let report = crate::plugins::merge_plugins(
+                        &mut plugins,
+                        found,
+                        |name| supervisor.contains_key(name) || module_is_active(state, name),
+                    );
+                    if !report.is_empty() {
+                        for name in &report.added {
+                            if let Some(plugin) = plugins.iter().find(|p| p.manifest.name == *name) {
+                                let position = plugin.manifest.capabilities.clone();
+                                crate::supervisor::register_module_approved(name, &position, 100);
+                                crate::supervisor::add_to_ordering(name, &position, 100);
+                                supervisor_log(
+                                    state,
+                                    format!("[supervisor] discovered new module '{}' — registered", name),
+                                );
+                            }
+                        }
+                        for name in &report.updated {
+                            supervisor_log(
+                                state,
+                                format!("[supervisor] module '{}' metadata changed — refreshed", name),
+                            );
+                        }
+                        for name in &report.removed {
+                            supervisor_log(
+                                state,
+                                format!("[supervisor] module '{}' is no longer on disk — removed from launcher list", name),
+                            );
+                        }
+                    }
+                }
+            }
             _ = redraw.tick() => {
                 // Blink phase: advance before anything below can `continue`
                 // past the draw, so the flash keeps its cadence even while the
                 // watchdog is skipping disconnected frames.
                 state.stats.pause_flash_tick = pause_flash_tick;
                 pause_flash_tick = pause_flash_tick.wrapping_add(1);
+                // Refresh the RAM column at most once every two seconds. The
+                // sample is one `ps` call for the whole supervisor; the map is
+                // copied onto the stats just before drawing (see below).
+                let now = Instant::now();
+                if last_rss_sample
+                    .is_none_or(|last| now.duration_since(last) >= Duration::from_secs(2))
+                {
+                    let sample = supervisor::sample_process_rss(supervisor);
+                    *state.module_ram.lock().unwrap_or_else(|e| e.into_inner()) = sample;
+                    last_rss_sample = Some(now);
+                }
                 // Keep the engine poll set in step with the open views: the
                 // heavy per-window queries only run while their window is on
                 // screen. Sent only on change (cheap; the tick is 100ms).
@@ -1202,6 +1328,9 @@ async fn run_app(
         // editor, a focus change, a resize -- clear the terminal first so the
         // frame is a full repaint. `force_full_redraw` is the manual Ctrl+L
         // escape hatch for any glitch this does not anticipate.
+        // The renderers read RAM from `stats`, not from the sampled map, so
+        // copy it across on every repaint (cheap: one small map clone).
+        crate::app::apply_module_ram(state);
         let terminal_size = terminal.size()?;
         let (term_w, term_h) = (terminal_size.width, terminal_size.height);
         let shape = state.screen_shape(term_w, term_h);
@@ -1521,7 +1650,7 @@ async fn handle_input_event(
                                     .collect::<Vec<_>>()
                                     .join("; ");
                                 supervisor_log(state, format!(
-                                    "[supervisor] engine config saved — restart the engine (R on the engine row) to apply: {}",
+                                    "[supervisor] engine config saved — restart the engine (Ctrl+R on the engine row) to apply: {}",
                                     list
                                 ));
                             }
@@ -1625,8 +1754,8 @@ async fn handle_input_event(
                 match key.code {
                     // j/k are the TUI-wide vim nav keys; the dropdown honours
                     // them alongside the arrows so navigation is consistent.
-                    KeyCode::Up | KeyCode::Char('k') => { state.dropdown.cursor_up(); return Ok(false); }
-                    KeyCode::Down | KeyCode::Char('j') => { state.dropdown.cursor_down(); return Ok(false); }
+                    KeyCode::Up | KeyCode::Char('k') | KeyCode::Char('w') => { state.dropdown.cursor_up(); return Ok(false); }
+                    KeyCode::Down | KeyCode::Char('j') | KeyCode::Char('s') => { state.dropdown.cursor_down(); return Ok(false); }
                     KeyCode::Enter | KeyCode::Char('y') => {
                         if state.confirm_dropdown() {
                             state.force_full_redraw = true;
@@ -2132,10 +2261,10 @@ fn handle_prompt_key(
                 // (keys kept).
                 if accepted {
                     if let Some(plugin) = plugins.iter().find(|p| p.manifest.name == mod_name) {
-                        match supervisor::clear_module_config(&plugin.directory) {
+                        match supervisor::clear_module_config_for(&plugin.manifest.name, &plugin.directory) {
                             Ok(()) => supervisor_log(
                                 state,
-                                format!("[supervisor] cleared all values from {}'s config (.env + config.json)", mod_name),
+                                format!("[supervisor] cleared all values from {}'s data-dir config (.env + config.json)", mod_name),
                             ),
                             Err(e) => supervisor_log(
                                 state,
@@ -2351,6 +2480,8 @@ fn is_dispatchable(action: &Action) -> bool {
             | Action::ToggleAutostart(_)
             | Action::EditModulePrice(_)
             | Action::EditModuleRank(_)
+            | Action::EditModuleAuthority(_)
+            | Action::SetModuleAuthority(_, _)
             | Action::DuplicateModule(_)
             | Action::EditCredentials(_)
             | Action::EditConfig(_)
@@ -2379,7 +2510,7 @@ fn is_dispatchable(action: &Action) -> bool {
 /// engine row.
 ///
 /// `StartModule` and `StopModule` are deliberately NOT in this list: the engine
-/// row reuses the standard `s`/`x` start/stop keys to launch/kill the ENGINE
+/// row reuses the standard `S`/`x` start/stop keys to launch/kill the ENGINE
 /// process (the dispatcher redirects them when the engine row is selected). The
 /// rest resolve to a module name with no engine meaning, so they are refused
 /// there rather than falling through — because the app's name resolution ends
@@ -2399,6 +2530,8 @@ fn is_module_scoped(action: &Action) -> bool {
             | Action::ToggleAutostart(_)
             | Action::EditModulePrice(_)
             | Action::EditModuleRank(_)
+            | Action::EditModuleAuthority(_)
+            | Action::SetModuleAuthority(_, _)
             | Action::DuplicateModule(_)
             | Action::ClearModuleConfig(_)
             | Action::EditCredentials(_)
@@ -2505,6 +2638,7 @@ fn fill_window_action(state: &AppState, window_name: &str, action: Action) -> Ac
         Action::ToggleAutostart(_) => Action::ToggleAutostart(name),
         Action::EditModulePrice(_) => Action::EditModulePrice(name),
         Action::EditModuleRank(_) => Action::EditModuleRank(name),
+        Action::EditModuleAuthority(_) => Action::EditModuleAuthority(name),
         Action::DuplicateModule(_) => Action::DuplicateModule(name),
         Action::EditCredentials(_) => Action::EditCredentials(name),
         Action::EditConfig(_) => Action::EditConfig(name),
@@ -2516,7 +2650,7 @@ fn fill_window_action(state: &AppState, window_name: &str, action: Action) -> Ac
         Action::AuditReject(_) => Action::AuditReject(selected_audit_uuid(state).unwrap_or_default()),
         // PopOut carries its own window name when the binding set one (e.g.
         // `u` → PopOut("users")); an empty payload falls back to the current
-        // window (the `w` per-window popout behavior).
+        // window (the `W` per-window popout behavior).
         Action::PopOut(inner) => {
             if inner.is_empty() {
                 Action::PopOut(window_name.to_string())
@@ -2846,9 +2980,14 @@ async fn handle_launch_result(
         // the module's own terminal (first enabled in discovery order, or the
         // legacy `terminal_emulator` string); fall back to the TUI-global
         // setting, then the system default.
-        let _ = supervisor::ensure_terminal_emulator_config(&plugin.directory);
-        let emulator = supervisor::first_enabled_terminal_emulator(&plugin.directory.join("config.json"))
-            .or_else(|| supervisor::read_module_terminal_emulator(&plugin.directory))
+        // Runtime config lives in the module data dir; the install config is
+        // only read as a fallback (prepare copies it when the data file is
+        // missing) and is never written here.
+        let data_dir = crate::paths::prepare_module_data_dir(&plugin.manifest.name, &plugin.directory)
+            .unwrap_or_else(|_| crate::paths::module_data_dir(&plugin.manifest.name));
+        let _ = supervisor::ensure_terminal_emulator_config(&data_dir);
+        let emulator = supervisor::first_enabled_terminal_emulator(&data_dir.join("config.json"))
+            .or_else(|| supervisor::read_module_terminal_emulator(&data_dir))
             .or_else(|| state.terminal_emulator.clone());
         supervisor::spawn_terminal_from_parts(
             plugin,
@@ -3518,6 +3657,14 @@ async fn dispatch_action(
             return Ok(false);
         }
         Action::PopOut(window_name) => {
+            // A global `W` arrives with an empty payload: it means "pop out the
+            // focused pane", exactly like the header button. Per-window
+            // bindings still carry their own name.
+            let window_name = if window_name.is_empty() {
+                state.active_window.name().to_string()
+            } else {
+                window_name
+            };
             state.popped_out.insert(window_name.clone());
             let exe = std::env::current_exe().unwrap_or_default();
             // A detached window is a full-screen TUI of its own, so it must get
@@ -3547,7 +3694,7 @@ async fn dispatch_action(
             }
         }
         Action::StartModule(name) => {
-            // The standard start key (`s`) means something different on the
+            // The standard start key (`S`) means something different on the
             // engine row: it launches the ENGINE process rather than a module.
             // The redirect is checked here, not in `is_module_scoped`, so the
             // "first known module" fallback never eats the engine case.
@@ -3780,7 +3927,7 @@ async fn dispatch_action(
             }
         }
         Action::EditModulePrice(name) => {
-            // `c`: open a text editor for the module's price (points). The
+            // `C`: open a text editor for the module's price (points). The
             // editor resolves to `SetModulePrice`.
             let current = state
                 .stats
@@ -3794,7 +3941,7 @@ async fn dispatch_action(
             }
         }
         Action::EditModuleRank(name) => {
-            // `r`: open a text editor for the module's minimum rank (0-1). The
+            // `R`: open a text editor for the module's minimum rank (0-1). The
             // editor resolves to `SetModuleRank`.
             let current = state
                 .stats
@@ -3805,6 +3952,42 @@ async fn dispatch_action(
                 .unwrap_or_default();
             if let Some(window) = state.get_window_mut(WindowId::Modules) {
                 window.open_rank_dialog(name, current);
+            }
+        }
+        Action::EditModuleAuthority(name) => {
+            // `G`: open the permissions popup for the selected module. The
+            // popup resolves to `SetModuleAuthority` on Enter.
+            let current = state
+                .stats
+                .module_entries
+                .iter()
+                .find(|m| m.name == name)
+                .map(|m| m.authority)
+                .unwrap_or(2);
+            let tiers = state.stats.authority_tiers.clone();
+            if let Some(window) = state.get_window_mut(WindowId::Modules) {
+                window.open_authority_dialog(name, current, tiers);
+            }
+        }
+        Action::SetModuleAuthority(name, authority) => {
+            // Write the chosen tier to the module manifest and update the row
+            // immediately, so the tag changes without waiting for a rediscovery.
+            let wrote = write_manifest_field(
+                plugins,
+                &name,
+                "authority",
+                serde_json::json!(authority),
+            );
+            for m in &mut state.stats.module_entries {
+                if m.name == name {
+                    m.authority = authority;
+                }
+            }
+            if wrote {
+                supervisor_log(
+                    state,
+                    format!("[supervisor] {} authority set to {}", name, authority),
+                );
             }
         }
         Action::SetModulePrice(name, value) => {
@@ -3875,7 +4058,7 @@ async fn dispatch_action(
             // terminal_emulator, ...). Missing keys are backfilled by
             // ensure_tui_config first, so the option the operator wants is
             // always present to edit.
-            let dir = std::env::current_dir().unwrap_or_default();
+            let dir = supervisor::tui_dir();
             supervisor::ensure_tui_config(&dir.join("config.json"));
             if let Some(window) = state.get_window_mut(WindowId::Modules) {
                 window.start_config_editor(
@@ -3911,6 +4094,13 @@ async fn dispatch_action(
                     .map(|p| (crate::app::ConfigTarget::Module, name.clone(), p.directory.clone()))
             });
             match target {
+                Some((crate::app::ConfigTarget::Module, label, install_dir)) => {
+                    if let Some(window) = state.get_window_mut(WindowId::Modules) {
+                        window.start_module_config_editor(&label, &install_dir);
+                        state.active_window = WindowId::Modules;
+                        supervisor_log(state, format!("[supervisor] editing config for {} in the data dir (j/k move, Enter to edit, Esc save+exit)", label));
+                    }
+                }
                 Some((kind, label, dir)) => {
                     if let Some(window) = state.get_window_mut(WindowId::Modules) {
                         window.start_config_editor(kind, &label, dir);
@@ -4380,7 +4570,7 @@ fn finish_engine_removal(
 
 // ── restarting the engine ──────────────────────────────────────────────
 
-/// Outcomes of an engine `start` (`s`) from the engine row. Like
+/// Outcomes of an engine `start` (`S`) from the engine row. Like
 /// [`RestartOutcome`], the refusals are distinct: `Removed` is "the TUI has no
 /// engine", `AlreadySupervised` is "the TUI already owns one", and
 /// `AlreadyRunning` is "somebody's engine is on the port".
@@ -4408,7 +4598,7 @@ impl EngineStartOutcome {
     /// with `{"paused": false}`) after this outcome.
     ///
     /// "Start the engine" from the operator's seat means "make it run", and a
-    /// running-but-paused engine is precisely the trap of pressing `s` and
+    /// running-but-paused engine is precisely the trap of pressing `S` and
     /// getting "already listening" while nothing moves. So every way this
     /// outcome ends with the engine available re-opens the pipeline; only a
     /// refusal or a failed launch does not.
@@ -4435,7 +4625,7 @@ pub enum EngineStopOutcome {
 }
 
 /// Launch and supervise the engine, if it is not already running. This is the
-/// `s` (start) key on the engine row, mirroring the startup launch site.
+/// `S` (start) key on the engine row, mirroring the startup launch site.
 ///
 /// `spawn` and `probe` are injected (`FnOnce`/`Fn`, because a `Child` is not
 /// `Copy` and the port probe is a real socket call) so the decision sequence is
@@ -4634,6 +4824,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn module_rescan_cadence_is_disabled_at_zero() {
+        assert_eq!(module_rescan_interval(0), None);
+        assert_eq!(module_rescan_interval(5), Some(Duration::from_secs(5)));
+        assert_eq!(module_rescan_interval(1), Some(Duration::from_secs(1)));
+    }
+
+    #[test]
     fn strips_ansi_and_carriage_returns() {
         // CSI color sequence.
         assert_eq!(strip_ansi("\u{1b}[31mred\u{1b}[0m"), "red");
@@ -4774,7 +4971,7 @@ mod tests {
         let state = AppState::new(colors, crate::hotkeys::default_hotkeys());
         let a = fill_window_action(&state, "modules", Action::PopOut("users".to_string()));
         assert_eq!(a, Action::PopOut("users".to_string()));
-        // An empty payload still pops out the current window (per-window `w`).
+        // An empty payload still pops out the current window (per-window `W`).
         let b = fill_window_action(&state, "modules", Action::PopOut(String::new()));
         assert_eq!(b, Action::PopOut("modules".to_string()));
     }
@@ -4809,6 +5006,7 @@ mod tests {
                     config_complete: true,
                     alive: true,
                     avg_ms: None,
+                    ram_bytes: None,
                     autostart: false,
                     version: String::new(),
                     git_commit: String::new(),
@@ -4842,7 +5040,7 @@ mod tests {
             );
         }
         // Start and stop are NOT module-scoped: the engine row reuses the
-        // standard `s`/`x` keys to launch/kill the ENGINE process, so the
+        // standard `S`/`x` keys to launch/kill the ENGINE process, so the
         // module-scope refusal must not block them. The dispatcher redirects
         // them when the engine row is selected (covered elsewhere).
         assert!(!is_module_scoped(&Action::StartModule(String::new())));
@@ -4958,6 +5156,7 @@ mod tests {
                 config_complete: true,
                 alive: true,
                 avg_ms: None,
+                ram_bytes: None,
                 autostart: false,
                 version: String::new(),
                 git_commit: String::new(),
@@ -5217,6 +5416,29 @@ mod terminal_hygiene_tests {
     }
 
     #[test]
+    fn every_window_name_maps_to_its_detached_view() {
+        use crate::app::WindowId;
+        for id in [
+            WindowId::Logo,
+            WindowId::Log,
+            WindowId::Modules,
+            WindowId::Chart,
+            WindowId::Prompts,
+            WindowId::Users,
+            WindowId::StreamManager,
+            WindowId::UserManagement,
+            WindowId::Audit,
+        ] {
+            let view = super::detached_view(id.name());
+            assert_eq!(
+                view.window_id(),
+                id,
+                "detached '{}' must open the matching view",
+                id.name()
+            );
+        }
+    }
+
     fn the_popout_gets_its_own_terminal_instead_of_the_parents_tty() {
         let src = include_str!("main.rs");
         let start = src.find("Action::PopOut(window_name) =>").expect("PopOut arm missing");
@@ -5268,6 +5490,7 @@ mod engine_lifecycle_tests {
             config_complete: true,
             alive: true,
             avg_ms: None,
+            ram_bytes: None,
             autostart: false,
             version: String::new(),
             git_commit: String::new(),
@@ -5874,7 +6097,7 @@ mod engine_lifecycle_tests {
         cmd.spawn().expect("spawn a stand-in engine")
     }
 
-    // ── engine start / stop (`s` / `x` on the engine row) ───────────────
+    // ── engine start / stop (`S` / `x` on the engine row) ───────────────
 
     #[test]
     fn starting_an_engine_launches_and_supervises_it() {
@@ -6347,6 +6570,7 @@ mod module_stop_tests {
             config_complete: true,
             alive: true,
             avg_ms: None,
+            ram_bytes: None,
             autostart: true,
             version: String::new(),
             git_commit: String::new(),

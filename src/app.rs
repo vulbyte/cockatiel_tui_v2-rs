@@ -72,6 +72,26 @@ pub fn shared_snapshot() -> Arc<Mutex<SharedSnapshot>> {
         .clone()
 }
 
+/// Copy the draw loop's sampled RSS map onto the stats the windows render:
+/// each module row's `ram_bytes` and the engine row's `engine_ram_bytes`.
+/// Missing keys become `None` (external/untracked modules show `—`).
+pub fn apply_module_ram(state: &mut AppState) {
+    let ram = state
+        .module_ram
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    for entry in &mut state.stats.module_entries {
+        // A module's own report (which also covers remote modules) wins. Only
+        // fill the gap from the local process sample, which exists solely for
+        // modules this TUI launched; anything else stays `—`.
+        if entry.ram_bytes.is_none() {
+            entry.ram_bytes = ram.get(&entry.name).copied();
+        }
+    }
+    state.stats.engine_ram_bytes = ram.get("engine").copied();
+}
+
 /// Overlay a snapshot's per-module statuses onto `entries` (by name). Used by a
 /// detached window to reproduce the parent's supervisor-status overlay.
 pub fn apply_module_status(
@@ -182,7 +202,7 @@ impl PaneHeaderButton {
     /// The exact 3-cell label drawn for this control.
     pub fn label(self) -> &'static str {
         match self {
-            PaneHeaderButton::PopOut => "[w]",
+            PaneHeaderButton::PopOut => "[W]",
             PaneHeaderButton::SplitHorizontal => "[h]",
             PaneHeaderButton::SplitVertical => "[v]",
             PaneHeaderButton::Close => "[x]",
@@ -205,7 +225,7 @@ impl PaneHeaderButton {
 
 /// Lay out the pane-header controls right-aligned inside `area`.
 ///
-/// Each label is exactly 3 cells (`[w] [h] [v] [x]`) with one space between
+/// Each label is exactly 3 cells (`[W] [h] [v] [x]`) with one space between
 /// neighbours. Narrow panes reveal controls from the right, leaving at least
 /// ~6 cells for the ` [v] view_name ` label:
 ///
@@ -215,7 +235,7 @@ impl PaneHeaderButton {
 /// | `9..=12`     | `[x]`                     |
 /// | `13..=16`    | `[v] [x]`                 |
 /// | `17..=20`    | `[h] [v] [x]`             |
-/// | `>= 21`      | `[w] [h] [v] [x]`         |
+/// | `>= 21`      | `[W] [h] [v] [x]`         |
 ///
 /// `allow_close == false` drops `[x]` (a single-pane tree has nothing to
 /// join). Separators are gaps, not clickable cells.
@@ -425,6 +445,9 @@ pub trait Window {
     /// Enter the window's inline config editor for `target` (loads `.env` +
     /// `config.json` into editable rows, labelled `label`).
     fn start_config_editor(&mut self, _target: ConfigTarget, _label: &str, _dir: std::path::PathBuf) {}
+    /// Open a module's config editor: reads prefer the module data dir with a
+    /// read-only install fallback, saves always go to the data dir.
+    fn start_module_config_editor(&mut self, _label: &str, _install_dir: &std::path::Path) {}
     /// The config the editor key should open, when THIS window can answer for
     /// its own selection. `None` means "the caller decides" — which is what a
     /// module row wants, because plugin directories live with the supervisor
@@ -463,6 +486,14 @@ pub trait Window {
     fn open_price_dialog(&mut self, _module: String, _current: String) {}
     /// Open the minimum-rank (0-1) editor for `module`, prefilled with `current`.
     fn open_rank_dialog(&mut self, _module: String, _current: String) {}
+    /// Open the permissions popup for `module`, prefilled with its current
+    /// numeric `authority` and the engine's tier list.
+    fn open_authority_dialog(
+        &mut self,
+        _module: String,
+        _current: u32,
+        _tiers: Vec<crate::db::AuthorityTier>,
+    ) {}
     /// The module whose config the editor most recently saved, if any (cleared
     /// when read). Lets the app warn that the module must be restarted.
     fn take_saved_module(&mut self) -> Option<String> { None }
@@ -623,6 +654,10 @@ pub struct AppState {
     /// Supervisor-side module lifecycle status: "starting" / "connected" /
     /// "crashed" / "stopped". Merged over the engine-reported status at render.
     pub module_runs: Arc<Mutex<HashMap<String, String>>>,
+    /// Approximate resident memory per TUI-managed process group (module name,
+    /// plus `"engine"` / `"user-database"`), refreshed by the draw loop's 2s
+    /// `ps` sample. External/untracked modules are absent.
+    pub module_ram: Arc<Mutex<HashMap<String, u64>>>,
     /// Sender for auto-rebuild requests: a module that crashed unexpectedly is
     /// rebuilt from source (see `rebuild_attempts`). Created by the supervisor.
     pub rebuild_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
@@ -847,6 +882,7 @@ impl AppState {
             pending_launch: None,
             pending_launch_confirmed: false,
             module_runs: Arc::new(Mutex::new(HashMap::new())),
+            module_ram: Arc::new(Mutex::new(HashMap::new())),
             rebuild_tx: None,
             rebuild_attempts: Arc::new(Mutex::new(HashMap::new())),
             restart_tx: None,
@@ -1354,7 +1390,7 @@ impl AppState {
             Line::from(Span::styled("  join:    close this pane into its sibling", Style::default().fg(Color::Cyan))),
             Line::from(Span::styled("  Ctrl+T:  change this pane's view", Style::default().fg(Color::Cyan))),
             Line::from(Span::styled("  Ctrl+Alt+arrows: resize this pane", Style::default().fg(Color::Cyan))),
-            Line::from(Span::styled("  header:  [w] popout · [h] split-h · [v] split-v · [x] close", Style::default().fg(Color::Cyan))),
+            Line::from(Span::styled("  header:  [W] popout · [h] split-h · [v] split-v · [x] close", Style::default().fg(Color::Cyan))),
         ];
         let w = text.iter().map(|l| l.width()).max().unwrap_or(30) as u16 + 4;
         let h = text.len() as u16 + 2;
@@ -2067,7 +2103,7 @@ mod tests {
     fn a_wide_header_renders_every_control() {
         let mut s = state();
         let text = render_state(&mut s, 120, 40);
-        assert!(text.contains("[w] [h] [v] [x]"), "{text}");
+        assert!(text.contains("[W] [h] [v] [x]"), "{text}");
     }
 
     #[test]
@@ -2090,9 +2126,9 @@ mod tests {
         let first_line = text.lines().next().unwrap_or_default();
         let narrow: String = first_line.chars().take(12).collect();
         assert!(narrow.contains("[x]"), "narrow header: {narrow:?}");
-        assert!(!narrow.contains("[w]"), "narrow header: {narrow:?}");
+        assert!(!narrow.contains("[W]"), "narrow header: {narrow:?}");
         assert!(!narrow.contains("[h]"), "narrow header: {narrow:?}");
-        assert!(text.contains("[w] [h] [v] [x]"), "{text}");
+        assert!(text.contains("[W] [h] [v] [x]"), "{text}");
     }
 
     #[test]
@@ -2107,7 +2143,7 @@ mod tests {
         s.open_help();
         let text = render_state(&mut s, 100, 40);
         assert!(text.contains("header:"), "{text}");
-        assert!(text.contains("[w] popout"), "{text}");
+        assert!(text.contains("[W] popout"), "{text}");
         assert!(text.contains("[x] close"), "{text}");
     }
 }
@@ -2540,6 +2576,7 @@ mod shared_snapshot_tests {
             config_complete: false,
             alive: true,
             avg_ms: None,
+            ram_bytes: None,
             autostart: false,
             version: String::new(),
             git_commit: String::new(),
@@ -2590,6 +2627,34 @@ mod shared_snapshot_tests {
 
     /// The parent's per-module statuses overlay the child's engine-reported list
     /// by NAME, leaving other entries untouched.
+    #[test]
+    fn apply_module_ram_prefers_the_engine_value_and_falls_back_to_the_local_sample() {
+        let mut state = AppState::new(
+            crate::colors::load_colors(&std::path::PathBuf::from("")),
+            crate::hotkeys::default_hotkeys(),
+        );
+        let mut self_reported = module("self", "connected");
+        self_reported.ram_bytes = Some(900);
+        state.stats.module_entries = vec![
+            self_reported,
+            module("local", "connected"),
+            module("remote", "connected"),
+        ];
+        state.stats.engine_ram_bytes = Some(1);
+        state.module_ram.lock().unwrap().extend([
+            ("self".to_string(), 111),
+            ("local".to_string(), 222),
+            ("engine".to_string(), 333),
+        ]);
+
+        apply_module_ram(&mut state);
+
+        assert_eq!(state.stats.module_entries[0].ram_bytes, Some(900), "self-report wins");
+        assert_eq!(state.stats.module_entries[1].ram_bytes, Some(222), "local fallback fills a gap");
+        assert_eq!(state.stats.module_entries[2].ram_bytes, None, "an unmanaged module is never guessed");
+        assert_eq!(state.stats.engine_ram_bytes, Some(333));
+    }
+
     #[test]
     fn apply_module_status_overlays_by_name() {
         let mut entries = vec![module("a", "connected"), module("b", "connected")];

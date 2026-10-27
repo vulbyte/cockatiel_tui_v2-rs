@@ -168,10 +168,18 @@ impl UsersWindow {
             let tier = db_user.map(|u| u.rank_tier()).unwrap_or_default();
             let name_color = if is_selected {
                 Color::Black
-            } else if tier.is_empty() {
-                Color::White
+            } else if let Some(u) = db_user {
+                crate::rank_chart::chart()
+                    .color_for_rank(u.rank)
+                    .unwrap_or_else(|| {
+                        if tier.is_empty() {
+                            Color::White
+                        } else {
+                            self.rank_color(&tier)
+                        }
+                    })
             } else {
-                self.rank_color(&tier)
+                Color::White
             };
             let earned_color = if is_selected {
                 Color::Black
@@ -323,13 +331,13 @@ impl Window for UsersWindow {
 
         match key.code {
             KeyCode::Esc => Some(Action::Quit),
-            KeyCode::Char('j') | KeyCode::Down => {
+            KeyCode::Char('j') | KeyCode::Char('s') | KeyCode::Down => {
                 if !list.is_empty() {
                     self.selected = (self.selected + 1).min(list.len() - 1);
                 }
                 Some(Action::Noop)
             }
-            KeyCode::Char('k') | KeyCode::Up => {
+            KeyCode::Char('k') | KeyCode::Char('w') | KeyCode::Up => {
                 self.selected = self.selected.saturating_sub(1);
                 Some(Action::Noop)
             }

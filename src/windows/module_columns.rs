@@ -27,6 +27,7 @@ pub enum Column {
     Module,
     Status,
     Time,
+    Ram,
     Autostart,
     Role,
     Rank,
@@ -36,7 +37,7 @@ pub enum Column {
 }
 
 /// The number of columns the table knows about.
-pub const COLUMN_COUNT: usize = 9;
+pub const COLUMN_COUNT: usize = 10;
 
 /// The two cells every row reserves before its first column, matching the
 /// list's long-standing indent.
@@ -51,6 +52,7 @@ impl Column {
         Column::Module,
         Column::Status,
         Column::Time,
+        Column::Ram,
         Column::Autostart,
         Column::Role,
         Column::Rank,
@@ -100,6 +102,7 @@ pub const COLUMNS: [ColumnSpec; COLUMN_COUNT] = [
     ColumnSpec { header: "MODULE", min_width: 20, weight: 3, align: Align::Left },
     ColumnSpec { header: "STATUS", min_width: 9, weight: 2, align: Align::Left },
     ColumnSpec { header: "TIME", min_width: 6, weight: 2, align: Align::Right },
+    ColumnSpec { header: "RAM", min_width: 4, weight: 1, align: Align::Right },
     ColumnSpec { header: "AUTOSTART", min_width: 9, weight: 1, align: Align::Left },
     ColumnSpec { header: "ROLE", min_width: 4, weight: 1, align: Align::Left },
     ColumnSpec { header: "RANK", min_width: 4, weight: 1, align: Align::Left },
@@ -109,16 +112,17 @@ pub const COLUMNS: [ColumnSpec; COLUMN_COUNT] = [
 ];
 
 /// Columns are dropped in this order when even their minimum widths cannot
-/// fit. Rate is the most expendable (engine-only), then the version metadata
-/// (GIT, then SEMVER), then the narrower gated columns. Module, status and
-/// time are the row's identity and its latency, so they survive longest; at an
-/// absurdly narrow pane the layout may become empty rather than overflow.
+/// fit. Version metadata (GIT, then SEMVER) goes first, then the narrower gated
+/// columns; RAM is dropped after RANK. Module, status and time are the row's
+/// identity and its latency, so they survive longest; at an absurdly narrow
+/// pane the layout may become empty rather than overflow.
 const DROP_ORDER: [Column; COLUMN_COUNT] = [
     Column::Git,
     Column::Semver,
     Column::Autostart,
     Column::Cost,
     Column::Rank,
+    Column::Ram,
     Column::Role,
     Column::Status,
     Column::Time,
@@ -522,6 +526,7 @@ mod tests {
                 Column::Module,
                 Column::Status,
                 Column::Time,
+                Column::Ram,
                 Column::Autostart,
                 Column::Role,
                 Column::Rank,
@@ -530,7 +535,9 @@ mod tests {
                 Column::Git,
             ]
         );
-        assert_eq!(COLUMN_COUNT, 9);
+        assert_eq!(COLUMN_COUNT, 10);
+        assert_eq!(Column::Ram.header(), "RAM");
+        assert_eq!(Column::Ram.index(), Column::Time.index() + 1);
     }
 
     #[test]

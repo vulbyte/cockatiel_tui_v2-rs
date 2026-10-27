@@ -11,7 +11,7 @@ use ratatui::widgets::{Block, Borders, Paragraph, Widget};
 use crate::app::{PendingPrompt, Window};
 
 use crate::colors::ColorConfig;
-use crate::db::{GlobalStats, ModuleStatus};
+use crate::db::{AuthorityTier, GlobalStats, ModuleStatus};
 use crate::hotkeys::{Action, AdoptMode, HotkeyConfig};
 use crate::windows::module_columns::{
     self, Align, Column, ColumnLayout, COLUMN_COUNT,
@@ -60,13 +60,9 @@ const ENGINE_ROW_LABEL: &str = "engine";
 /// operator comes back to, via `E`) and says the one true thing about it.
 const ENGINE_REMOVED_STATUS: &str = "no engine";
 
-/// The key the hint bar prints for the `edit` label, which has two bindings.
-///
-/// `E` and not `e`, because `E` is the key the operator asked for and the one
-/// they will reach for; `e` stays bound so nothing that used to work stops
-/// working. Printing both would spend two of the bar's one line on one action,
-/// on the row whose bar is the most crowded in the app. See
-/// [`crate::hotkeys::PrimaryKeys`].
+/// The key the hint bar prints for the `edit` label. `E` is the only binding;
+/// lowercase `e` was deliberately removed. See [`crate::hotkeys::PrimaryKeys`]
+/// for the narrowing mechanism (still used by other labels).
 const EDIT_PRIMARY_KEY: (&str, &str) = ("edit", "E");
 
 /// Row index of the ENGINE row in the grouped list. Row 0 is the `[ENGINE]`
@@ -302,6 +298,36 @@ fn format_ms(avg_ms: Option<f32>) -> String {
     }
 }
 
+/// Format approximate resident memory for the right-aligned RAM column.
+/// Unknown (`None`) reads as `UNKN` in dim grey, so external/untracked modules
+/// never masquerade as using zero bytes and do not look like an error. Below
+/// 1 GiB is rounded to whole MB; at or above it is one decimal in GB. Both
+/// units are base 1024.
+fn format_ram(bytes: Option<u64>) -> String {
+    const MIB: u64 = 1024 * 1024;
+    const GIB: u64 = 1024 * 1024 * 1024;
+    let Some(bytes) = bytes else {
+        return "UNKN".to_string();
+    };
+    if bytes < GIB {
+        format!("{} MB", (bytes as f64 / MIB as f64).round() as u64)
+    } else {
+        format!("{:.1} GB", bytes as f64 / GIB as f64)
+    }
+}
+
+/// A minimal heat gauge for the RAM column: unknown is dim, a live process is
+/// white, and only the really heavy process groups turn yellow/red.
+fn ram_color(bytes: Option<u64>) -> Color {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    match bytes {
+        None => Color::DarkGray,
+        Some(v) if v >= 2 * GIB => Color::Red,
+        Some(v) if v >= GIB => Color::Yellow,
+        Some(_) => Color::White,
+    }
+}
+
 /// The points-cost marker for a module's per-use price, right-aligned in the
 /// price column. `0` (free) shows a blank — the column only lights up when a
 /// module actually costs points, so a free module reads as cleanly as an
@@ -399,6 +425,7 @@ fn natural_column_widths(
         grow(Column::Git, &module.git_commit);
         let ms = format_ms(module.avg_ms);
         grow(Column::Time, &ms);
+        grow(Column::Ram, &format_ram(module.ram_bytes));
     }
 
     grow(Column::Module, "cockatiel-engine");
@@ -413,6 +440,7 @@ fn natural_column_widths(
     let total_ms = engine_total_ms(stats);
     let total_text = format_ms(Some(total_ms));
     grow(Column::Time, &total_text);
+    grow(Column::Ram, &format_ram(stats.engine_ram_bytes));
 
     for group in PIPELINE_GROUPS {
         let name = header_label(group);
@@ -493,14 +521,15 @@ pub enum StageDirection {
     Later,
 }
 
-/// The authority-gate tag (`user`/`mod`/`admin`/`owner`) shown on every module
-/// row after the status. A value outside the known gate levels reads as the
-/// least-privileged tag, exactly as the row always rendered it.
+/// The authority-gate tag (`user`/`sponsor`/`mod`/`admin`/`owner`) shown on
+/// every module row after the status. A value outside the known gate levels
+/// reads as the least-privileged tag, exactly as the row always rendered it.
 fn authority_tag(authority: u32) -> &'static str {
     match authority {
-        3 => "owner",
-        2 => "admin",
-        1 => "mod",
+        4 => "owner",
+        3 => "admin",
+        2 => "mod",
+        1 => "sponsor",
         _ => "user",
     }
 }
@@ -891,30 +920,37 @@ pub struct ModulesWindow {
 
     browser: Option<ModuleBrowser>,
 
-    /// Active modal dialog: the `a` autostart confirmation, or the `c`/`r`
-    /// cost/rank editors. Consumes every key until it resolves or is cancelled,
-    /// so the operator sees exactly what is about to be written.
+    /// Active modal dialog: the `A` autostart confirmation, the `C`/`R`
+    /// cost/rank editors, or the `G` permissions popup. Consumes every key
+    /// until it resolves or is cancelled, so the operator sees exactly what is
+    /// about to be written.
 
     dialog: Option<ModuleDialog>,
 
 }
 
-/// The modules window's modal dialog. `a` confirms an autostart toggle; `c` and
-/// `r` are small text editors for the module's cost (points) and minimum-rank
-/// (0-1) gates.
+/// The modules window's modal dialog. `A` confirms an autostart toggle; `C` and
+/// `R` are small text editors for the module's cost (points) and minimum-rank
+/// (0-1) gates; `G` is the permissions popup.
 #[derive(Debug, Clone)]
 enum ModuleDialog {
-    /// `a`: confirm toggling autostart to `enable`.
+    /// `A`: confirm toggling autostart to `enable`.
     Autostart { module: String, enable: bool },
-    /// `c`: type a new price (points).
+    /// `C`: type a new price (points).
     Price { module: String, input: String },
-    /// `r`: type a new minimum rank (0-1).
+    /// `R`: type a new minimum rank (0-1).
     Rank { module: String, input: String },
+    /// `G`: pick one of the engine's authority tiers.
+    Authority {
+        module: String,
+        tiers: Vec<AuthorityTier>,
+        selected: usize,
+    },
 }
 
-/// Draw the modules window's modal dialog centered over `area`: the `a`
-/// autostart confirmation, or the `c`/`r` cost/rank editors. A no-op when
-/// `dialog` is `None`.
+/// Draw the modules window's modal dialog centered over `area`: the `A`
+/// autostart confirmation, the `C`/`R` cost/rank editors, or the `G`
+/// permissions popup. A no-op when `dialog` is `None`.
 fn render_dialog(dialog: &Option<ModuleDialog>, area: Rect, buf: &mut Buffer, colors: &ColorConfig) {
     let Some(dialog) = dialog else { return };
     let bold = Style::default().fg(Color::White).add_modifier(Modifier::BOLD);
@@ -968,6 +1004,36 @@ fn render_dialog(dialog: &Option<ModuleDialog>, area: Rect, buf: &mut Buffer, co
                 ),
             ],
         ),
+        ModuleDialog::Authority {
+            module,
+            tiers,
+            selected,
+        } => {
+            let mut lines = vec![
+                (format!(" Authority for {module}:"), bold),
+                (String::new(), Style::default()),
+            ];
+            for (idx, tier) in tiers.iter().enumerate() {
+                let cursor = if idx == *selected { ">" } else { " " };
+                let style = if idx == *selected {
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(Color::White)
+                };
+                lines.push((
+                    format!(" {cursor} {:<10} ({})", tier.name, tier.value),
+                    style,
+                ));
+            }
+            lines.push((String::new(), Style::default()));
+            lines.push((
+                " Enter to save   esc to cancel   j/k/w/s to move".to_string(),
+                Style::default().fg(Color::DarkGray),
+            ));
+            (" permissions ", lines)
+        }
     };
 
     let w = 66u16.min(area.width.saturating_sub(2)).max(24);
@@ -1127,6 +1193,8 @@ struct ConfigEditor {
     target: EditorTarget,
     /// Shown in the editor's title bar; a module name, or `ENGINE_ROW_LABEL`.
     label: String,
+    /// Destination for saves. For modules this is the writable data dir; the
+    /// install dir is only ever read from.
     dir: PathBuf,
     rows: Vec<EditorRow>,
     selected: usize,
@@ -1549,9 +1617,16 @@ impl ModulesWindow {
 
     /// Load a module's `.env` + `config.json` into a flat, editable row list.
     fn load_rows(module_name: &str, dir: &std::path::Path) -> Vec<EditorRow> {
+        Self::load_rows_from(&dir.join(".env"), &dir.join("config.json"), module_name)
+    }
+
+    /// Load rows from explicit source paths. The data-dir resolver may point
+    /// `.env` and `config.json` at different roots (when only one has been
+    /// migrated), so each file gets its own path.
+    fn load_rows_from(env_path: &std::path::Path, json_path: &std::path::Path, module_name: &str) -> Vec<EditorRow> {
         let mut rows: Vec<EditorRow> = Vec::new();
 
-        if let Ok(content) = std::fs::read_to_string(dir.join(".env")) {
+        if let Ok(content) = std::fs::read_to_string(env_path) {
             for line in content.lines() {
                 let line = line.trim();
                 if line.is_empty() || line.starts_with('#') {
@@ -1586,7 +1661,7 @@ impl ModulesWindow {
             original: String::new(),
         });
 
-        if let Ok(content) = std::fs::read_to_string(dir.join("config.json")) {
+        if let Ok(content) = std::fs::read_to_string(json_path) {
             if let Ok(root) = serde_json::from_str::<serde_json::Value>(&content) {
                 if let Some(obj) = root.as_object() {
                     for (k, val) in obj {
@@ -2435,15 +2510,15 @@ impl ModulesWindow {
         // Navigation.
         let total = b.entries.len();
         match key.code {
-            KeyCode::Char('j') | KeyCode::Down => {
+            KeyCode::Char('j') | KeyCode::Char('s') | KeyCode::Down => {
                 if total > 0 {
                     b.selected = (b.selected + 1).min(total - 1);
                 }
             }
-            KeyCode::Char('k') | KeyCode::Up => {
+            KeyCode::Char('k') | KeyCode::Char('w') | KeyCode::Up => {
                 b.selected = b.selected.saturating_sub(1);
             }
-            KeyCode::Backspace | KeyCode::Left => {
+            KeyCode::Backspace | KeyCode::Left | KeyCode::Char('a') => {
                 let parent = b.cwd.parent().map(|p| p.to_path_buf());
                 if let Some(parent) = parent {
                     b.cwd = parent;
@@ -2652,6 +2727,39 @@ impl ModulesWindow {
     }
 }
 
+impl ModulesWindow {
+    /// Open the config editor for a module: reads prefer the module's data dir
+    /// and fall back to the install copy (read-only) when a file is absent;
+    /// every save goes to the data dir, never the install dir.
+    fn open_module_config_editor(&mut self, label: &str, install_dir: &Path) {
+        self.open_module_config_editor_at(label, install_dir, crate::paths::module_data_dir(label));
+    }
+
+    fn open_module_config_editor_at(&mut self, label: &str, install_dir: &Path, data_dir: PathBuf) {
+        let _ = std::fs::create_dir_all(&data_dir);
+        let env_read = crate::paths::resolve_module_file_for(&data_dir, install_dir, ".env");
+        let json_read = crate::paths::resolve_module_file_for(&data_dir, install_dir, "config.json");
+        // Crawl emulators into the DATA config only when a data config already
+        // exists. When the editor is falling back to the install config, do not
+        // create a partial data file that would shadow it.
+        if data_dir.join("config.json").exists() {
+            let _ = crate::supervisor::ensure_terminal_emulator_config(&data_dir);
+        }
+        let rows = Self::load_rows_from(&env_read, &json_read, label);
+        self.editing = Some(ConfigEditor {
+            target: EditorTarget::Module,
+            label: label.to_string(),
+            dir: data_dir,
+            rows,
+            selected: 0,
+            scroll: 0,
+            confirm_save: false,
+            edit_mode: false,
+        });
+    }
+
+}
+
 impl Window for ModulesWindow {
 
     fn selected_module_name(&self, stats: &GlobalStats) -> Option<String> {
@@ -2747,10 +2855,10 @@ impl Window for ModulesWindow {
         // Cannot be out of range: the clamp keeps `selected` inside the list
         // and the list always contains the engine header + engine row.
         let selected_row = rows[selected];
-        let mut hotkey_text = "nav:[j|k|arrows]".to_string();
+        let mut hotkey_text = "nav:[j|k|w|s|arrows]".to_string();
         hotkey_text.push(' ');
-        // `edit` has two bindings on purpose (`e` and `E`); the bar prints the
-        // one the operator presses, which is `E` (see `EDIT_PRIMARY_KEY`).
+        // `edit` advertises `E` (see `EDIT_PRIMARY_KEY`); the other shifted
+        // actions are advertised by the window map itself.
         hotkey_text.push_str(&hotkeys.format_window_selected(
             "modules",
             hint_labels(selected_row, stats.engine_removed),
@@ -2997,17 +3105,34 @@ impl Window for ModulesWindow {
                                     }),
                                 );
                             }
+                            if columns.is_visible(Column::Ram) {
+                                push_cell_at(
+                                    &mut spans,
+                                    &mut cursor,
+                                    columns.x(Column::Ram),
+                                    row_style,
+                                    columns.cell(
+                                        Column::Ram,
+                                        &format_ram(stats.engine_ram_bytes),
+                                    ),
+                                    row_style.fg(if is_selected {
+                                        Color::Black
+                                    } else {
+                                        ram_color(stats.engine_ram_bytes)
+                                    }),
+                                );
+                            }
                             // Flashing PAUSED/BLOCKED in the space before the
                             // next visible column, truncated to whatever that
                             // span is once the columns have been allocated. BLOCKED
                             // (a fault) is red; PAUSED (a live gate doing its
                             // job) uses the stopped colour.
                             if let Some(badge) = badge {
-                                // TIME now sits immediately after STATUS, so the
-                                // badge uses the unused gate columns between TIME
-                                // and SEMVER instead of painting over latency.
+                                // RAM now sits immediately after TIME, so the
+                                // badge uses the unused gate columns between RAM
+                                // and SEMVER instead of painting over either.
                                 let (badge_x, badge_width) =
-                                    columns.span_between(Column::Time, Column::Semver);
+                                    columns.span_between(Column::Ram, Column::Semver);
                                 if badge_width > 0 {
                                     let badge_color = if stats.blocked_reason.is_some() {
                                         Color::Red
@@ -3119,7 +3244,9 @@ impl Window for ModulesWindow {
                                         row_style.fg(if is_selected {
                                             Color::Black
                                         } else {
-                                            Color::Yellow
+                                            crate::rank_chart::chart()
+                                                .color_for_rank(module.min_rank)
+                                                .unwrap_or(Color::Yellow)
                                         }),
                                     ),
                                     Column::Cost => (
@@ -3160,6 +3287,14 @@ impl Window for ModulesWindow {
                                             Color::Black
                                         } else {
                                             ms_color(module.avg_ms)
+                                        }),
+                                    ),
+                                    Column::Ram => (
+                                        format_ram(module.ram_bytes),
+                                        row_style.fg(if is_selected {
+                                            Color::Black
+                                        } else {
+                                            ram_color(module.ram_bytes)
                                         }),
                                     ),
                                 };
@@ -3385,7 +3520,9 @@ impl Window for ModulesWindow {
         // key with SHIFT set, and without the guard the navigation arms below
         // would swallow the very keys Shift+arrow is supposed to mean.
         match key.code {
-            KeyCode::Char('j') | KeyCode::Down if !key.modifiers.contains(KeyModifiers::SHIFT) => {
+            KeyCode::Char('j') | KeyCode::Char('s') | KeyCode::Down
+                if !key.modifiers.contains(KeyModifiers::SHIFT) =>
+            {
                 // Group headers are DISPLAY-ONLY: selection lands on the engine
                 // row or a module row, so down/up skip the `[NAME]` lines.
                 self.selected = next_selectable(self.selected, total, &rows, 1);
@@ -3394,7 +3531,9 @@ impl Window for ModulesWindow {
                 // top of the viewport when scrolling down.
                 Some(Action::Noop)
             }
-            KeyCode::Char('k') | KeyCode::Up if !key.modifiers.contains(KeyModifiers::SHIFT) => {
+            KeyCode::Char('k') | KeyCode::Char('w') | KeyCode::Up
+                if !key.modifiers.contains(KeyModifiers::SHIFT) =>
+            {
                 self.selected = next_selectable(self.selected, total, &rows, -1);
                 Some(Action::Noop)
             }
@@ -3424,7 +3563,7 @@ impl Window for ModulesWindow {
             // before the focused window's own key handling, so the pause toggle
             // works from every window and keeps working with the engine row
             // selected — reaching for it in here would shadow the global.
-            KeyCode::Char('w') => Some(Action::PopOut("modules".to_string())),
+            KeyCode::Char('W') => Some(Action::PopOut("modules".to_string())),
             _ => None,
         }
     }
@@ -3453,6 +3592,10 @@ impl Window for ModulesWindow {
             confirm_save: false,
             edit_mode: false,
         });
+    }
+
+    fn start_module_config_editor(&mut self, label: &str, install_dir: &Path) {
+        ModulesWindow::open_module_config_editor(self, label, install_dir);
     }
 
     fn config_editor_target(&self, stats: &GlobalStats) -> Option<(crate::app::ConfigTarget, String, PathBuf)> {
@@ -3546,6 +3689,45 @@ impl Window for ModulesWindow {
                     Some(Action::Noop)
                 }
             },
+            ModuleDialog::Authority {
+                module,
+                tiers,
+                mut selected,
+            } => match key.code {
+                KeyCode::Enter => tiers
+                    .get(selected)
+                    .map(|tier| Action::SetModuleAuthority(module, tier.value))
+                    .or(Some(Action::Noop)),
+                KeyCode::Esc => Some(Action::Noop),
+                KeyCode::Down | KeyCode::Char('j') | KeyCode::Char('s') => {
+                    if !tiers.is_empty() {
+                        selected = (selected + 1).min(tiers.len() - 1);
+                    }
+                    self.dialog = Some(ModuleDialog::Authority {
+                        module,
+                        tiers,
+                        selected,
+                    });
+                    Some(Action::Noop)
+                }
+                KeyCode::Up | KeyCode::Char('k') | KeyCode::Char('w') => {
+                    selected = selected.saturating_sub(1);
+                    self.dialog = Some(ModuleDialog::Authority {
+                        module,
+                        tiers,
+                        selected,
+                    });
+                    Some(Action::Noop)
+                }
+                _ => {
+                    self.dialog = Some(ModuleDialog::Authority {
+                        module,
+                        tiers,
+                        selected,
+                    });
+                    Some(Action::Noop)
+                }
+            },
         }
     }
 
@@ -3562,6 +3744,23 @@ impl Window for ModulesWindow {
 
     fn open_rank_dialog(&mut self, module: String, current: String) {
         self.dialog = Some(ModuleDialog::Rank { module, input: current });
+    }
+
+    fn open_authority_dialog(
+        &mut self,
+        module: String,
+        current: u32,
+        tiers: Vec<AuthorityTier>,
+    ) {
+        let selected = tiers
+            .iter()
+            .position(|t| t.value == current)
+            .unwrap_or_else(|| tiers.iter().position(|t| t.value == 2).unwrap_or(0));
+        self.dialog = Some(ModuleDialog::Authority {
+            module,
+            tiers,
+            selected,
+        });
     }
 
 fn editor_key(&mut self, key: crossterm::event::KeyEvent, hotkeys: &HotkeyConfig) -> bool {
@@ -3827,6 +4026,7 @@ mod tests {
             config_complete: true,
             alive: true,
             avg_ms: None,
+            ram_bytes: None,
             autostart: false,
             version: String::new(),
             git_commit: String::new(),
@@ -3903,6 +4103,32 @@ mod tests {
         assert_eq!(ModulesWindow::json_value("123", false), serde_json::json!(123));
         assert_eq!(ModulesWindow::json_value("true", false), serde_json::json!(true));
         assert_eq!(ModulesWindow::json_value("hello world", false), serde_json::json!("hello world"));
+    }
+
+    #[test]
+    fn module_editor_reads_install_fallback_and_saves_to_data_dir() {
+        let root = std::env::temp_dir().join(format!("cockatiel-editor-data-{}", uuid::Uuid::now_v7()));
+        let install = root.join("install");
+        let data = root.join("data");
+        std::fs::create_dir_all(&install).unwrap();
+        std::fs::write(install.join(".env"), "TOKEN=install-secret\n").unwrap();
+        std::fs::write(install.join("config.json"), r#"{"port":1234}"#).unwrap();
+
+        let mut w = ModulesWindow::new();
+        w.open_module_config_editor_at("test-mod", &install, data.clone());
+        assert!(w.in_editor());
+        let ed = w.editing.as_ref().unwrap();
+        assert_eq!(ed.dir, data, "saves must target the data dir");
+        assert!(ed.rows.iter().any(|r| r.value == "install-secret"), "rows must fall back to the install .env");
+        assert!(ed.rows.iter().any(|r| r.value == "1234"), "rows must fall back to the install config.json");
+
+        w.save_editor();
+        assert_eq!(std::fs::read_to_string(data.join(".env")).unwrap(), "TOKEN=install-secret\n");
+        assert!(std::fs::read_to_string(data.join("config.json")).unwrap().contains("1234"));
+        assert_eq!(std::fs::read_to_string(install.join(".env")).unwrap(), "TOKEN=install-secret\n");
+        assert!(std::fs::read_to_string(install.join("config.json")).unwrap().contains("1234"));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -4241,7 +4467,8 @@ SECRET=s3
         let stats = stats_with_modules(2);
         let screen = render(&mut w, &stats, 120, 30);
         for label in [
-            "MODULE", "STATUS", "TIME", "AUTOSTART", "ROLE", "RANK", "COST", "SEMVER", "GIT",
+            "MODULE", "STATUS", "TIME", "RAM", "AUTOSTART", "ROLE", "RANK", "COST", "SEMVER",
+            "GIT",
         ] {
             assert!(screen.contains(label), "missing column header {label:?}:\n{screen}");
         }
@@ -4295,6 +4522,83 @@ SECRET=s3
         };
         assert!(cell_at(Column::Semver).trim().is_empty(), "{row:?}");
         assert!(cell_at(Column::Git).trim().is_empty(), "{row:?}");
+    }
+
+    #[test]
+    fn format_ram_rounds_mb_below_a_gib_and_uses_one_decimal_gb_above() {
+        const MIB: u64 = 1024 * 1024;
+        const GIB: u64 = 1024 * MIB;
+        assert_eq!(super::format_ram(None), "UNKN");
+        assert_eq!(super::format_ram(Some(0)), "0 MB");
+        assert_eq!(super::format_ram(Some(MIB / 4)), "0 MB");
+        assert_eq!(super::format_ram(Some(MIB * 3 / 2)), "2 MB");
+        assert_eq!(super::format_ram(Some(1023 * MIB)), "1023 MB");
+        assert_eq!(super::format_ram(Some(GIB)), "1.0 GB");
+        assert_eq!(super::format_ram(Some(GIB + GIB / 2)), "1.5 GB");
+    }
+
+    #[test]
+    fn the_ram_column_shows_self_reported_local_fallback_and_unknown() {
+        const MIB: u64 = 1024 * 1024;
+        let mut state = crate::app::AppState::new(
+            crate::colors::load_colors(&std::path::PathBuf::from("")),
+            default_hotkeys(),
+        );
+        state.stats = stats_with(&[
+            ("self", "preprocess"),
+            ("local", "preprocess"),
+            ("remote", "preprocess"),
+        ]);
+        // The engine's self-report wins; the local sample only fills the gap.
+        state.stats.module_entries[0].ram_bytes = Some(512 * MIB);
+        state
+            .module_ram
+            .lock()
+            .unwrap()
+            .insert("local".to_string(), 256 * MIB);
+        crate::app::apply_module_ram(&mut state);
+
+        let width = 140u16;
+        let screen = render(&mut ModulesWindow::new(), &state.stats, width, 40);
+        let layout = layout_with_prompts(&state.stats, &[], width);
+        let cell = |name: &str| -> String {
+            let row = screen
+                .lines()
+                .find(|l| l.contains(name))
+                .unwrap_or_else(|| panic!("row for {name:?} missing:\n{screen}"));
+            row.chars()
+                .skip(1 + layout.x(Column::Ram))
+                .take(layout.width(Column::Ram))
+                .collect()
+        };
+        assert_eq!(cell("self").trim(), "512 MB");
+        assert_eq!(cell("local").trim(), "256 MB");
+        assert_eq!(cell("remote").trim(), "UNKN");
+    }
+
+    #[test]
+    fn the_engine_row_shows_the_locally_sampled_rss() {
+        const MIB: u64 = 1024 * 1024;
+        let width = 140u16;
+        let mut stats = stats_with(&[("m0", "preprocess")]);
+        stats.engine_ram_bytes = Some(300 * MIB);
+
+        let layout = layout_with_prompts(&stats, &[], width);
+        let cell = |stats: &GlobalStats| -> String {
+            let screen = render(&mut ModulesWindow::new(), stats, width, 40);
+            let row = screen
+                .lines()
+                .find(|l| l.contains("cockatiel-engine"))
+                .unwrap_or_else(|| panic!("engine row missing:\n{screen}"));
+            row.chars()
+                .skip(1 + layout.x(Column::Ram))
+                .take(layout.width(Column::Ram))
+                .collect()
+        };
+        assert_eq!(cell(&stats).trim(), "300 MB");
+
+        stats.engine_ram_bytes = None;
+        assert_eq!(cell(&stats).trim(), "UNKN");
     }
 
     fn prompt_from(origin: &str) -> crate::app::PendingPrompt {
@@ -4616,6 +4920,71 @@ SECRET=s3
             screen.contains("Minimum rank (0-1) for m0:"),
             "rank prompt missing:\n{screen}"
         );
+    }
+
+    #[test]
+    fn authority_dialog_opens_on_the_current_tier_and_lists_all_five() {
+        use crate::db::default_authority_tiers;
+        let mut w = ModulesWindow::new();
+        let tiers = default_authority_tiers();
+        assert_eq!(
+            tiers.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
+            vec!["user", "sponsor", "mod", "admin", "owner"]
+        );
+        w.open_authority_dialog("m0".to_string(), 3, tiers.clone());
+        match &w.dialog {
+            Some(super::ModuleDialog::Authority {
+                module,
+                tiers: got,
+                selected,
+            }) => {
+                assert_eq!(module, "m0");
+                assert_eq!(got, &tiers);
+                assert_eq!(*selected, 3, "admin (3) must be highlighted");
+            }
+            other => panic!("wrong dialog: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn authority_dialog_navigates_and_submits_the_selected_value() {
+        use crate::db::default_authority_tiers;
+        use crate::hotkeys::Action;
+        use crossterm::event::KeyCode;
+        let mut w = ModulesWindow::new();
+        w.open_authority_dialog("m0".to_string(), 2, default_authority_tiers());
+        // Down with `s`, then up with `w`, then down again with `j`.
+        w.dialog_key(dialog_key(KeyCode::Char('s')));
+        w.dialog_key(dialog_key(KeyCode::Char('w')));
+        w.dialog_key(dialog_key(KeyCode::Char('j')));
+        let action = w.dialog_key(dialog_key(KeyCode::Enter));
+        assert_eq!(
+            action,
+            Some(Action::SetModuleAuthority("m0".to_string(), 3)),
+            "mod (2) + one down = admin (3)"
+        );
+        assert!(!w.in_dialog(), "submit closes the dialog");
+
+        // Esc cancels.
+        w.open_authority_dialog("m0".to_string(), 2, default_authority_tiers());
+        assert_eq!(w.dialog_key(dialog_key(KeyCode::Esc)), Some(Action::Noop));
+        assert!(!w.in_dialog());
+    }
+
+    #[test]
+    fn authority_dialog_renders_the_tiers_and_hint() {
+        use crate::db::default_authority_tiers;
+        let mut w = ModulesWindow::new();
+        let stats = stats_with_modules(1);
+        w.open_authority_dialog("m0".to_string(), 2, default_authority_tiers());
+        let screen = render(&mut w, &stats, 120, 30);
+        assert!(screen.contains(" permissions "), "title missing:\n{screen}");
+        assert!(screen.contains("Authority for m0:"), "module missing:\n{screen}");
+        for tier in ["user", "sponsor", "mod", "admin", "owner"] {
+            assert!(screen.contains(tier), "tier {tier} missing:\n{screen}");
+        }
+        assert!(screen.contains("> mod"), "current tier not highlighted:\n{screen}");
+        assert!(screen.contains("Enter to save"), "hint missing:\n{screen}");
     }
 
     #[test]
@@ -5922,6 +6291,24 @@ mod engine_row_tests {
     }
 
     #[test]
+    fn w_and_s_navigate_the_module_list_like_k_and_j() {
+        let mut w = super::ModulesWindow::new();
+        let mut stats = stats_with_modules(2);
+        let rows = grouped_rows(&stats);
+        let m0 = row_index(&rows, Group::PreProcess, EntryKind::Module(0)).expect("m0");
+        let m1 = row_index(&rows, Group::PreProcess, EntryKind::Module(1)).expect("m1");
+
+        w.handle_key(key('s'), &mut stats);
+        assert_eq!(w.selected, m0, "s moves down");
+        w.handle_key(key('s'), &mut stats);
+        assert_eq!(w.selected, m1, "s moves down again");
+        w.handle_key(key('w'), &mut stats);
+        assert_eq!(w.selected, m0, "w moves up");
+        w.handle_key(key('w'), &mut stats);
+        assert_eq!(w.selected, ENGINE_ROW, "w walks back onto the engine row");
+    }
+
+    #[test]
     fn a_shrunken_module_list_pulls_the_selection_onto_a_selectable_row() {
         let mut w = super::ModulesWindow::new();
         let mut stats = stats_with_modules(3);
@@ -6082,7 +6469,7 @@ mod engine_row_tests {
         // keep-visible that forgot the index shift would leave it stranded.
         let mut w = super::ModulesWindow::new();
         let mut stats = stats_with_modules(8);
-        let (width, height) = (60u16, 12u16);
+        let (width, height) = (60u16, 16u16);
 
         for _ in 0..grouped_rows(&stats).len() {
             w.handle_key(down(), &mut stats);
@@ -6113,7 +6500,7 @@ mod engine_row_tests {
         let mut w = super::ModulesWindow::new();
         let stats = stats_with_modules(8);
         let rows = grouped_rows(&stats);
-        let (width, height) = (60u16, 12u16);
+        let (width, height) = (60u16, 16u16);
         use ratatui::buffer::Buffer;
         use ratatui::layout::Rect;
         for (selected, grouped) in rows.iter().enumerate() {
@@ -6193,11 +6580,11 @@ mod engine_row_tests {
         // ...and the bar offers nothing that goes nowhere.
         assert_eq!(
             bar_labels(&screen),
-            vec!["nav", "edit", "select", "users", "pause"],
+            vec!["nav", "edit", "select", "popout", "users", "pause"],
             "the removed engine's bar must not offer restart/detach:\n{}",
             screen
         );
-        for gone in ["restart:[R]", "detach:[X]"] {
+        for gone in ["restart:[ctrl+r]", "detach:[X]"] {
             assert!(!screen.contains(gone), "{} must not be advertised:\n{}", gone, screen);
         }
         // `edit` is still there — it is the way back.
@@ -6365,13 +6752,14 @@ mod engine_row_tests {
         assert_eq!(
             bar_labels(&bar),
             vec![
-                "nav", "edit", "start", "stop", "restart", "detach", "select", "users", "pause"
+                "nav", "edit", "start", "stop", "restart", "detach", "select", "popout", "users",
+                "pause"
             ],
             "engine bar:\n{}",
             bar
         );
         // Spelled out, so a regression names the key that leaked back in.
-        for gone in ["del:[d]", "auto:[a]", "copy:[c]", "clear:[b]", "test:[t]"] {
+        for gone in ["del:[D]", "auto:[A]", "copy:[y]", "clear:[b]", "test:[t]"] {
             assert!(
                 !bar.contains(gone),
                 "the engine row must not advertise {:?}:\n{}",
@@ -6381,9 +6769,9 @@ mod engine_row_tests {
         }
         assert!(!bar.contains("creds:"), "the engine has no credentials form:\n{}", bar);
         // The engine-specific keys, named so the failure is legible.
-        assert!(bar.contains("start:[s]"), "engine bar:\n{}", bar);
+        assert!(bar.contains("start:[S]"), "engine bar:\n{}", bar);
         assert!(bar.contains("stop:[x]"), "engine bar:\n{}", bar);
-        assert!(bar.contains("restart:[R]"), "engine bar:\n{}", bar);
+        assert!(bar.contains("restart:[ctrl+r]"), "engine bar:\n{}", bar);
         assert!(bar.contains("detach:[X]"), "engine bar:\n{}", bar);
     }
 
@@ -6400,7 +6788,7 @@ mod engine_row_tests {
             bar_labels(&bar),
             vec![
                 "nav", "start", "stop", "del", "cost", "rank", "auto", "copy", "creds", "edit",
-                "clear", "test", "select", "users", "pause"
+                "clear", "test", "select", "popout", "users", "pause"
             ],
             "module bar:\n{}",
             bar
@@ -6422,11 +6810,11 @@ mod engine_row_tests {
         let bar = super::tests::render_with(&mut w, &stats, 220, 20, &keymap());
         assert_eq!(
             bar_labels(&bar),
-            vec!["nav", "select", "users", "pause"],
+            vec!["nav", "select", "popout", "users", "pause"],
             "a header names no module and no engine:\n{}",
             bar
         );
-        for gone in ["start:[s]", "del:[d]", "restart:[R]", "detach:[X]", "edit:[E]"] {
+        for gone in ["start:[S]", "del:[D]", "restart:[ctrl+r]", "detach:[X]", "edit:[E]"] {
             assert!(!bar.contains(gone), "a header must not advertise {:?}:\n{}", gone, bar);
         }
     }
@@ -6815,6 +7203,34 @@ mod engine_row_tests {
         );
     }
 
+    #[test]
+    fn the_rank_column_uses_the_tier_color_not_a_fixed_yellow() {
+        let mut w = super::ModulesWindow::new();
+        let mut stats = stats_with(&[
+            ("tts-service", "postprocess"),
+            ("language-constrainer", "inprocess"),
+        ]);
+        stats.module_entries.iter_mut().for_each(|m| {
+            if m.name == "language-constrainer" {
+                m.min_rank = 0.4;
+            }
+        });
+        let buf = super::tests::render_buffer_with_prompts(&mut w, &stats, 120, 30, &[]);
+        let chart = crate::rank_chart::chart();
+        let tier = chart.name_for_rank(0.4);
+        let want = chart.color_for_rank(0.4).expect("rank 0.4 must have a color");
+        let mut found = None;
+        for y in 0..30 {
+            let row: String = (0..120).map(|x| buf[(x, y)].symbol()).collect();
+            if let Some(byte) = row.find(tier) {
+                let x = row[..byte].chars().count() as u16;
+                found = Some(buf[(x, y)].fg);
+                break;
+            }
+        }
+        assert_eq!(found, Some(want), "module-manager rank cell must use the chart color");
+    }
+
     /// The engine's end-to-end latency is shown in ONE place (the engine row,
     /// with the throughput it sustains), not also on the `[ENGINE]` header.
     #[test]
@@ -6856,6 +7272,16 @@ mod engine_row_tests {
     }
 
     #[test]
+    fn authority_tag_maps_the_full_engine_scale() {
+        assert_eq!(super::authority_tag(0), "user");
+        assert_eq!(super::authority_tag(1), "sponsor");
+        assert_eq!(super::authority_tag(2), "mod");
+        assert_eq!(super::authority_tag(3), "admin");
+        assert_eq!(super::authority_tag(4), "owner");
+        assert_eq!(super::authority_tag(99), "user", "unknown falls back to user");
+    }
+
+    #[test]
     fn the_authority_tag_is_rendered_after_the_status() {
         let mut w = super::ModulesWindow::new();
         let mut stats = stats_with(&[
@@ -6867,7 +7293,7 @@ mod engine_row_tests {
         stats.module_entries.iter_mut().for_each(|m| match m.name.as_str() {
             "banned-words" => { m.authority = 0; m.avg_ms = Some(15.7); }
             "language-constrainer" => { m.authority = 2; m.avg_ms = Some(7.3); }
-            "tts-service" => { m.authority = 1; m.avg_ms = Some(4.5); }
+            "tts-service" => { m.authority = 3; m.avg_ms = Some(4.5); }
             _ => {}
         });
         let screen = super::tests::render(&mut w, &stats, 110, 30);
@@ -6878,8 +7304,8 @@ mod engine_row_tests {
                 .unwrap_or_else(|| panic!("{needle} missing:\n{screen}"))
         };
         assert!(line("banned-words").contains(" user"), "authority 0 -> user tag");
-        assert!(line("language-constrainer").contains(" admin"), "authority 2 -> admin tag");
-        assert!(line("tts-service").contains(" mod"), "authority 1 -> mod tag");
+        assert!(line("language-constrainer").contains(" mod"), "authority 2 -> mod tag");
+        assert!(line("tts-service").contains(" admin"), "authority 3 -> admin tag");
         // The tag is inside the fixed authority column, so the ms still lines up on
         // the SAME module row (not the group header's sum).
         let l = line("banned-words");
@@ -7403,6 +7829,7 @@ mod browser_tests {
             global: HashMap::new(),
             window_actions: HashMap::new(),
             editor_actions: HashMap::new(),
+            concise_hotkeys: true,
         }
     }
 
@@ -7493,6 +7920,40 @@ mod browser_tests {
             other => panic!("expected Move adopt, got {:?}", other),
         }
         assert!(w.browser.is_none(), "browser closes on adopt");
+
+        let _ = std::fs::remove_dir_all(&t);
+    }
+
+    #[test]
+    fn browser_w_s_navigate_and_a_goes_to_the_parent() {
+        let t = scratch("wasd");
+        let sub = t.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(sub.join("child")).unwrap();
+
+        let mut w = ModulesWindow::new();
+        w.open_browser(sub.clone());
+        let hk = empty_hotkeys();
+        let b = w.browser.as_ref().unwrap();
+        let child = b.entries.iter().position(|e| e.name == "child").unwrap();
+        let parent_row = b.entries.iter().position(|e| e.name == "../").unwrap();
+
+        // `s` moves down, `w` moves up.
+        w.browser_key_impl(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::empty()), &hk);
+        let selected = w.browser.as_ref().unwrap().selected;
+        if child != 0 {
+            assert_eq!(selected, 1, "s moves the cursor down");
+        }
+        w.browser_key_impl(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::empty()), &hk);
+        assert_eq!(
+            w.browser.as_ref().unwrap().selected,
+            parent_row.min(selected.saturating_sub(1)),
+            "w moves back up"
+        );
+
+        // `a` goes to the parent directory.
+        w.browser_key_impl(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::empty()), &hk);
+        assert_eq!(w.browser.as_ref().unwrap().cwd, t);
 
         let _ = std::fs::remove_dir_all(&t);
     }

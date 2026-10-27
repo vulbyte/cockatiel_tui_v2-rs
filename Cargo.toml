@@ -6,7 +6,7 @@ edition = "2021"
 [workspace]
 
 [dependencies]
-cockatiel-client = { git = "https://github.com/vulbyte/cockatiel_client-rs", rev = "a3e2533daf17b3c735e1cfc850cd26ce465f0be5" }
+cockatiel-client = { path = "../../cockatiel_lib/rust/cockatiel-client" }
 ratatui = "0.29"
 # Display-cell width for the module table columns (CJK/fullwidth safe).
 unicode-width = "0.2"

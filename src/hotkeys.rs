@@ -20,16 +20,22 @@ pub enum Action {
     StartModule(String),
     StopModule(String),
     DeleteModule(String),
-    /// The `a` key: open the autostart CONFIRMATION dialog for the selected
+    /// The `A` key: open the autostart CONFIRMATION dialog for the selected
     /// module (the dialog resolves to [`Action::SetAutostart`]).
     ToggleAutostart(String),
     /// Write the module's autostart flag to `value`. Produced by the autostart
     /// confirmation dialog — never bound to a key directly.
     SetAutostart(String, bool),
-    /// The `c` key: open the cost (points) editor for the selected module.
+    /// The `C` key: open the cost (points) editor for the selected module.
     EditModulePrice(String),
-    /// The `r` key: open the minimum-rank (0-1) editor for the selected module.
+    /// The `R` key: open the minimum-rank (0-1) editor for the selected module.
     EditModuleRank(String),
+    /// The `G` key: open the permissions popup for the selected module. Resolves
+    /// to [`Action::SetModuleAuthority`] on Enter.
+    EditModuleAuthority(String),
+    /// Write the module's authority tier (numeric value) to its manifest.
+    /// Produced by the permissions popup — never bound to a key directly.
+    SetModuleAuthority(String, u32),
     /// Write the module's price to `value` (parsed). Produced by the cost
     /// editor dialog — never bound to a key directly.
     SetModulePrice(String, String),
@@ -177,8 +183,12 @@ pub struct HotkeyConfig {
     pub global: HashMap<KeyEvent, Action>,
     #[allow(dead_code)]
     pub window_actions: HashMap<String, HashMap<KeyEvent, Action>>,
-    /// Config-editor bindings (j/k/arrows/Enter/Esc by default).
+    /// Config-editor bindings (j/k/w/s/arrows/Enter/Esc by default).
     pub editor_actions: HashMap<KeyEvent, EditorAction>,
+    /// Display shifted letters as `A` (true) or `shift+A` (false). A display
+    /// preference only: both spellings always work. Read from the TUI's
+    /// `config.json` at startup; defaults to true.
+    pub concise_hotkeys: bool,
 }
 
 impl HotkeyConfig {
@@ -245,6 +255,7 @@ fn parse_action(s: &str) -> Action {
         "ToggleAutostart" => Action::ToggleAutostart(String::new()),
         "EditModulePrice" => Action::EditModulePrice(String::new()),
         "EditModuleRank" => Action::EditModuleRank(String::new()),
+        "EditModuleAuthority" => Action::EditModuleAuthority(String::new()),
         "DuplicateModule" => Action::DuplicateModule(String::new()),
         "AddNote" => Action::AddNote,
         "ShowInfo" => Action::ShowInfo,
@@ -261,6 +272,7 @@ fn parse_action(s: &str) -> Action {
         "EditUserDbConfig" => Action::EditUserDbConfig,
         "EditTuiConfig" => Action::EditTuiConfig,
         "ClearModuleConfig" => Action::ClearModuleConfig(String::new()),
+        "PopOut" => Action::PopOut(String::new()),
         "RunTests" => Action::RunTests,
         "TogglePipelinePause" => Action::TogglePipelinePause,
         "RemoveEngine" => Action::RemoveEngine,
@@ -280,7 +292,7 @@ fn parse_action(s: &str) -> Action {
 
 pub fn load_hotkeys(path: &PathBuf) -> HotkeyConfig {
     // Start from the defaults and overlay the file on top, so default
-    // bindings (e.g. `e` → EditConfig) always apply unless the file rebinds
+    // bindings (e.g. `E` → EditConfig) always apply unless the file rebinds
     // that key.
     let mut cfg = default_hotkeys();
 
@@ -354,6 +366,8 @@ pub fn action_label(action: &Action) -> &'static str {
         Action::SetAutostart(_, _) => "autostart",
         Action::EditModulePrice(_) => "cost",
         Action::EditModuleRank(_) => "rank",
+        Action::EditModuleAuthority(_) => "auth",
+        Action::SetModuleAuthority(_, _) => "set-auth",
         Action::SetModulePrice(_, _) => "set-cost",
         Action::SetModuleRank(_, _) => "set-rank",
         Action::DuplicateModule(_) => "copy",
@@ -365,7 +379,7 @@ pub fn action_label(action: &Action) -> &'static str {
         Action::RunTests => "test",
         Action::SelectModule => "select",
         // The users pop-out gets its own label (`users:[u]`); the per-window
-        // `w` pop-out stays `popout`.
+        // `W` pop-out stays `popout`.
         Action::PopOut(name) if name == "users" => "users",
         Action::PopOut(_) => "popout",
         Action::UserQuery(_, _) => "userdb",
@@ -408,7 +422,7 @@ pub fn action_label(action: &Action) -> &'static str {
     }
 }
 
-fn key_to_str(k: &KeyEvent) -> String {
+fn key_to_str(k: &KeyEvent, concise: bool) -> String {
     let mut prefix = String::new();
     if k.modifiers.contains(KeyModifiers::CONTROL) {
         prefix.push_str("ctrl+");
@@ -416,19 +430,26 @@ fn key_to_str(k: &KeyEvent) -> String {
     if k.modifiers.contains(KeyModifiers::ALT) {
         prefix.push_str("alt+");
     }
-    // A capital letter IS the shift — `E` already reads as "shift+e", so naming
-    // the modifier as well would print one key twice (`creds:[C|shift+C]` for
-    // the single key `C`) and would make `edit:[shift+E]` out of a key the
-    // operator pressed as `E`. Non-alphabetic shifted keys (`ctrl+shift+left`)
-    // still need the prefix, because the glyph does not carry it.
-    if k.modifiers.contains(KeyModifiers::SHIFT)
+    // A shifted letter can be shown either as the capital itself (`E`) or
+    // explicitly (`shift+e` / `shift+E`), depending on the operator's
+    // `concise_hotkeys` preference. Non-alphabetic shifted keys
+    // (`ctrl+shift+left`) always need the prefix, because the glyph does not
+    // carry the shift.
+    let shifted_letter = matches!(
+        k.code,
+        KeyCode::Char(c) if c.is_alphabetic()
+            && (k.modifiers.contains(KeyModifiers::SHIFT) || c.is_uppercase())
+    );
+    let carries_shift = k.modifiers.contains(KeyModifiers::SHIFT) || shifted_letter;
+    if carries_shift
         && k.code != KeyCode::BackTab
-        && !matches!(k.code, KeyCode::Char(c) if c.is_uppercase())
+        && (!concise || !shifted_letter)
     {
         prefix.push_str("shift+");
     }
     let code = match k.code {
         KeyCode::Char(' ') => "space".to_string(),
+        KeyCode::Char(c) if concise && shifted_letter => c.to_uppercase().to_string(),
         KeyCode::Char(c) => c.to_string(),
         KeyCode::Tab => "tab".to_string(),
         KeyCode::BackTab => "shift+tab".to_string(),
@@ -451,7 +472,7 @@ fn key_to_str(k: &KeyEvent) -> String {
 
 /// Format a binding map as `<command>:[<key1|key2>], ...` in the given order
 /// (any bindings not listed are appended at the end).
-fn format_bindings(map: &HashMap<KeyEvent, Action>, order: &[&'static str]) -> String {
+fn format_bindings(map: &HashMap<KeyEvent, Action>, order: &[&'static str], concise: bool) -> String {
     let mut labels: Vec<&'static str> = order.to_vec();
     for action in map.values() {
         let label = action_label(action);
@@ -459,15 +480,15 @@ fn format_bindings(map: &HashMap<KeyEvent, Action>, order: &[&'static str]) -> S
             labels.push(label);
         }
     }
-    render_labels(map, &labels)
+    render_labels(map, &labels, concise)
 }
 
 /// As [`format_bindings`], but ONLY for the labels asked for. A window's bar
 /// advertises one global action (`pause`) from a map that also holds `quit` and
 /// the focus keys; appending the unlisted ones would print that window's bar as
 /// a duplicate of the status bar.
-fn format_selected_bindings(map: &HashMap<KeyEvent, Action>, order: &[&'static str]) -> String {
-    render_labels(map, order)
+fn format_selected_bindings(map: &HashMap<KeyEvent, Action>, order: &[&'static str], concise: bool) -> String {
+    render_labels(map, order, concise)
 }
 
 /// `(label, key)` pairs whose label is printed as ONE key in the bar, taken from
@@ -489,25 +510,27 @@ fn format_selected_bindings_primary(
     map: &HashMap<KeyEvent, Action>,
     order: &[&'static str],
     primary: PrimaryKeys<'_>,
+    concise: bool,
 ) -> String {
-    render_labels_primary(map, order, primary)
+    render_labels_primary(map, order, primary, concise)
 }
 
-fn render_labels(map: &HashMap<KeyEvent, Action>, labels: &[&'static str]) -> String {
-    render_labels_primary(map, labels, &[])
+fn render_labels(map: &HashMap<KeyEvent, Action>, labels: &[&'static str], concise: bool) -> String {
+    render_labels_primary(map, labels, &[], concise)
 }
 
 fn render_labels_primary(
     map: &HashMap<KeyEvent, Action>,
     labels: &[&'static str],
     primary: PrimaryKeys<'_>,
+    concise: bool,
 ) -> String {
     let mut parts: Vec<String> = Vec::new();
     for label in labels {
         let mut keys: Vec<String> = map
             .iter()
             .filter(|(_, a)| action_label(a) == *label)
-            .map(|(k, _)| key_to_str(k))
+            .map(|(k, _)| key_to_str(k, concise))
             .collect();
         if keys.is_empty() {
             continue;
@@ -527,7 +550,7 @@ fn render_labels_primary(
 impl HotkeyConfig {
     /// Global (nav) bindings as `<command>:[<keys>], ...`.
     pub fn format_global(&self) -> String {
-        format_bindings(&self.global, &["quit", "window-next", "split-v", "split-h", "join"])
+        format_bindings(&self.global, &["quit", "window-next", "split-v", "split-h", "join"], self.concise_hotkeys)
     }
 
     /// A subset of the global (nav) bindings, by label, as `<command>:[<keys>]`.
@@ -536,13 +559,13 @@ impl HotkeyConfig {
     /// hint goes through the same wrapped bar as every other one instead of
     /// being hardcoded into the window. Only the labels asked for are printed.
     pub fn format_global_actions(&self, order: &[&'static str]) -> String {
-        format_selected_bindings(&self.global, order)
+        format_selected_bindings(&self.global, order, self.concise_hotkeys)
     }
 
     /// A window's bindings as `<command>:[<keys>], ...`.
     pub fn format_window(&self, name: &str, order: &[&'static str]) -> String {
         let map = self.window_actions.get(name).cloned().unwrap_or_default();
-        format_bindings(&map, order)
+        format_bindings(&map, order, self.concise_hotkeys)
     }
 
     /// A window's bindings, ONLY for the labels asked for, with the labels
@@ -561,7 +584,7 @@ impl HotkeyConfig {
         primary: PrimaryKeys<'_>,
     ) -> String {
         let map = self.window_actions.get(name).cloned().unwrap_or_default();
-        format_selected_bindings_primary(&map, order, primary)
+        format_selected_bindings_primary(&map, order, primary, self.concise_hotkeys)
     }
 }
 
@@ -577,19 +600,35 @@ fn parse_editor_action(s: &str) -> EditorAction {
     }
 }
 
-/// Default config-editor bindings: j/k + arrows navigate, ←/→ move the cursor,
-/// Enter commits, Esc saves + exits.
+/// Default config-editor bindings: j/k + w/s + arrows navigate, ←/→ move the
+/// cursor, Enter commits, Esc saves + exits.
 fn default_editor_actions() -> HashMap<KeyEvent, EditorAction> {
     let mut m = HashMap::new();
     m.insert(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::empty()), EditorAction::MoveDown);
+    m.insert(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::empty()), EditorAction::MoveDown);
     m.insert(KeyEvent::new(KeyCode::Down, KeyModifiers::empty()), EditorAction::MoveDown);
     m.insert(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::empty()), EditorAction::MoveUp);
+    m.insert(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::empty()), EditorAction::MoveUp);
     m.insert(KeyEvent::new(KeyCode::Up, KeyModifiers::empty()), EditorAction::MoveUp);
     m.insert(KeyEvent::new(KeyCode::Left, KeyModifiers::empty()), EditorAction::CursorLeft);
     m.insert(KeyEvent::new(KeyCode::Right, KeyModifiers::empty()), EditorAction::CursorRight);
     m.insert(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()), EditorAction::Commit);
     m.insert(KeyEvent::new(KeyCode::Esc, KeyModifiers::empty()), EditorAction::SaveExit);
     m
+}
+
+/// Bind a shifted letter BOTH as a bare uppercase character and with the SHIFT
+/// modifier, because terminals differ in how they report a capital.
+fn insert_shifted(
+    map: &mut HashMap<KeyEvent, Action>,
+    ch: char,
+    action: Action,
+) {
+    map.insert(
+        KeyEvent::new(KeyCode::Char(ch), KeyModifiers::empty()),
+        action.clone(),
+    );
+    map.insert(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::SHIFT), action);
 }
 
 pub fn default_hotkeys() -> HotkeyConfig {
@@ -620,6 +659,9 @@ pub fn default_hotkeys() -> HotkeyConfig {
     // internal key handling (which uses hjkl, arrows, w and 1-5) — so it
     // collides with no existing binding.
     global.insert(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::empty()), Action::TogglePipelinePause);
+    // Shift+W pops out the FOCUSED pane from anywhere, so every view (not just
+    // log/chart/modules/logo) gets the same keyboard path the header [W] uses.
+    insert_shifted(&mut global, 'W', Action::PopOut(String::new()));
     // `U` opens the user database's own config editor (its rank decay / score
     // divisor). Global, like the pause toggle, so it works from any window; `U`
     // is free (not bound elsewhere) and reads as "User DB".
@@ -630,37 +672,40 @@ pub fn default_hotkeys() -> HotkeyConfig {
     // keep the "T = TUI config" mnemonic without clashing. Global like `U`, so
     // it works from any window.
     global.insert(KeyEvent::new(KeyCode::Char('T'), KeyModifiers::CONTROL | KeyModifiers::SHIFT), Action::EditTuiConfig);
-    // `a` toggles per-module autostart (the `A` marker in the modules window);
-    // autostart modules launch automatically on engine connect, so there is no
-    // session-level toggle to bind.
+    // Module Manager actions. Shifted letters are bound BOTH as a bare
+    // uppercase character and with the SHIFT modifier, because terminals differ
+    // in how they report a capital. Lowercase `a`/`c`/`d`/`r`/`s`/`w` are now
+    // free for navigation, so they must never trigger a module action.
     let mut module_actions = HashMap::new();
-    module_actions.insert(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::empty()), Action::StartModule(String::new()));
+    // Start/stop stay on the familiar pair, but start moves to the shifted `S`
+    // so lowercase `s` can scroll down.
+    insert_shifted(&mut module_actions, 'S', Action::StartModule(String::new()));
     module_actions.insert(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::empty()), Action::StopModule(String::new()));
-    module_actions.insert(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::empty()), Action::DeleteModule(String::new()));
-    module_actions.insert(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::empty()), Action::ToggleAutostart(String::new()));
-    // `c` opens the cost (points) editor and `r` the minimum-rank (0-1) editor.
-    // Duplicate moved off `c` (it now owns the cost editor) to `y`.
-    module_actions.insert(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::empty()), Action::EditModulePrice(String::new()));
-    module_actions.insert(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::empty()), Action::EditModuleRank(String::new()));
-    module_actions.insert(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::empty()), Action::DuplicateModule(String::new()));
-    module_actions.insert(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::empty()), Action::ClearModuleConfig(String::new()));
-    module_actions.insert(KeyEvent::new(KeyCode::Char('C'), KeyModifiers::SHIFT), Action::EditCredentials(String::new()));
-    module_actions.insert(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::empty()), Action::EditConfig(String::new()));
-    // `E` opens the SAME editor as `e`. The operator asked for it: a capital
-    // key is one row up from the `c`/`b`/`a`/`x` cluster it sits beside, so it
-    // needs no reaching over, and it reads as "engine" — which is exactly the
-    // row it acts on when the engine row is selected. Both keys stay bound, so
-    // nothing that worked before changes. The hint bar prints only `E` (see
-    // `format_window_selected_primary`): one action, one advertised key.
-    module_actions.insert(KeyEvent::new(KeyCode::Char('E'), KeyModifiers::SHIFT), Action::EditConfig(String::new()));
-    // `R` restarts the engine, `X` removes it from the TUI. Both are capitals
-    // because both are engine-only and the window's whole module-action row is
-    // lowercase — capital = a different KIND of action, the convention `C`
-    // (credentials) already set. `X` sits directly above `x` (stop): a mis-hit
-    // lands on `x`, which is refused on the engine row with a log line, so the
-    // worst case of reaching for the wrong one is a message, not a kill.
-    module_actions.insert(KeyEvent::new(KeyCode::Char('R'), KeyModifiers::SHIFT), Action::RestartEngine);
-    module_actions.insert(KeyEvent::new(KeyCode::Char('X'), KeyModifiers::SHIFT), Action::RemoveEngine);
+    insert_shifted(&mut module_actions, 'D', Action::DeleteModule(String::new()));
+    insert_shifted(&mut module_actions, 'A', Action::ToggleAutostart(String::new()));
+    // `C` opens the cost (points) editor and `R` the minimum-rank (0-1) editor.
+    // Duplicate stays on `y`, clear on `b`.
+    insert_shifted(&mut module_actions, 'C', Action::EditModulePrice(String::new()));
+    insert_shifted(&mut module_actions, 'R', Action::EditModuleRank(String::new()));
+    // `G` opens the permissions popup (the authority gate).
+    insert_shifted(&mut module_actions, 'G', Action::EditModuleAuthority(String::new()));
+    insert_shifted(&mut module_actions, 'Y', Action::DuplicateModule(String::new()));
+    insert_shifted(&mut module_actions, 'B', Action::ClearModuleConfig(String::new()));
+    // Credentials moved off `C` (now cost) to `K`.
+    insert_shifted(&mut module_actions, 'K', Action::EditCredentials(String::new()));
+    // `E` opens the config editor; lowercase `e` is deliberately no longer
+    // bound (it is not a navigation key either, it is simply free).
+    insert_shifted(&mut module_actions, 'E', Action::EditConfig(String::new()));
+    // `W` pops the window out. Moved off lowercase `w`, which now scrolls up.
+    insert_shifted(&mut module_actions, 'W', Action::PopOut(String::new()));
+    // Ctrl+R restarts the engine, `X` removes it from the TUI. `X` sits
+    // directly above `x` (stop): a mis-hit lands on `x`, which is refused on the
+    // engine row with a log line, so the worst case is a message, not a kill.
+    module_actions.insert(
+        KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL),
+        Action::RestartEngine,
+    );
+    insert_shifted(&mut module_actions, 'X', Action::RemoveEngine);
     module_actions.insert(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::empty()), Action::RunTests);
     module_actions.insert(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::empty()), Action::OpenUsers);
     // `n` opens the add-module folder browser ("new module"). Lowercase, in the
@@ -676,6 +721,9 @@ pub fn default_hotkeys() -> HotkeyConfig {
     chart_actions.insert(KeyEvent::new(KeyCode::Char('-'), KeyModifiers::empty()), Action::ZoomOut);
     chart_actions.insert(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()), Action::TogglePlatform);
     chart_actions.insert(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::empty()), Action::TogglePlatform);
+    // `W` pops the chart out. Both modifier forms, as with the modules window.
+    chart_actions.insert(KeyEvent::new(KeyCode::Char('W'), KeyModifiers::empty()), Action::PopOut("chart".to_string()));
+    chart_actions.insert(KeyEvent::new(KeyCode::Char('W'), KeyModifiers::SHIFT), Action::PopOut("chart".to_string()));
 
     let mut window_actions = HashMap::new();
     window_actions.insert("modules".to_string(), module_actions);
@@ -694,6 +742,7 @@ pub fn default_hotkeys() -> HotkeyConfig {
         global,
         window_actions,
         editor_actions: default_editor_actions(),
+        concise_hotkeys: true,
     }
 }
 
@@ -776,8 +825,9 @@ mod tests {
             &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("hotkey_config.json"),
         );
         let modules = cfg.window_actions.get("modules").expect("modules map");
-        // `e` → EditConfig (present in the file and/or defaults).
-        assert!(modules.contains_key(&KeyEvent::new(KeyCode::Char('e'), KeyModifiers::empty())));
+        // `E` → EditConfig (lowercase `e` was deliberately removed).
+        assert!(modules.contains_key(&KeyEvent::new(KeyCode::Char('E'), KeyModifiers::empty())));
+        assert!(!modules.contains_key(&KeyEvent::new(KeyCode::Char('e'), KeyModifiers::empty())));
         assert!(modules
             .values()
             .any(|a| matches!(a, Action::EditConfig(_))));
@@ -787,7 +837,7 @@ mod tests {
         assert!(modules
             .values()
             .any(|a| matches!(a, Action::OpenUsers)));
-        // `c` duplicates the selected module; `b` clears its config.
+        // `y` duplicates the selected module; `b` clears its config.
         assert!(modules
             .values()
             .any(|a| matches!(a, Action::DuplicateModule(_))));
@@ -875,32 +925,39 @@ mod tests {
         load_hotkeys(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("hotkey_config.json"))
     }
 
-    /// The operator asked for `E`, and it is an ADDITIONAL binding for the same
-    /// action as `e` — not a move. Both have to work, or a muscle-memory `e`
-    /// would stop opening the config.
-    ///
-    /// Both modifier forms are checked because the terminal is what decides
-    /// which one arrives: crossterm reports Shift-E with the SHIFT modifier, and
-    /// the keymap file's `"E"` entry (no modifier, as every file entry is
-    /// written) covers a terminal that reports the capital without it. The same
-    /// reason `C` is present twice.
+    /// All the shifted module actions are bound BOTH ways (a bare capital and
+    /// capital+SHIFT), because terminals differ in how they report a capital.
     #[test]
-    fn capital_e_opens_the_editor_and_lowercase_e_still_does() {
+    fn shifted_module_actions_are_bound_both_ways() {
         let cfg = keymap();
         let modules = cfg.window_actions.get("modules").expect("modules map");
-        let is_edit = |mods| {
-            matches!(
-                modules.get(&KeyEvent::new(KeyCode::Char('E'), mods)),
-                Some(Action::EditConfig(_))
-            )
+        let check = |ch: char, want: fn(&Action) -> bool| {
+            for mods in [KeyModifiers::SHIFT, KeyModifiers::empty()] {
+                let got = modules.get(&KeyEvent::new(KeyCode::Char(ch), mods));
+                assert!(
+                    got.map(want).unwrap_or(false),
+                    "'{}' with {:?} has the wrong binding: {:?}",
+                    ch,
+                    mods,
+                    got
+                );
+            }
         };
-        assert!(is_edit(KeyModifiers::SHIFT), "shift+e must open the config editor");
-        assert!(is_edit(KeyModifiers::empty()), "a bare E must open it too");
-        // `e` is untouched.
-        assert!(matches!(
-            modules.get(&KeyEvent::new(KeyCode::Char('e'), KeyModifiers::empty())),
-            Some(Action::EditConfig(_))
-        ));
+        check('S', |a| matches!(a, Action::StartModule(_)));
+        check('D', |a| matches!(a, Action::DeleteModule(_)));
+        check('A', |a| matches!(a, Action::ToggleAutostart(_)));
+        check('C', |a| matches!(a, Action::EditModulePrice(_)));
+        check('R', |a| matches!(a, Action::EditModuleRank(_)));
+        check('G', |a| matches!(a, Action::EditModuleAuthority(_)));
+        check('K', |a| matches!(a, Action::EditCredentials(_)));
+        check('E', |a| matches!(a, Action::EditConfig(_)));
+        check('W', |a| matches!(a, Action::PopOut(_)));
+        check('X', |a| matches!(a, Action::RemoveEngine));
+        // Ctrl+R restarts the engine (moved off plain R, now EditModuleRank).
+        assert_eq!(
+            modules.get(&KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL)),
+            Some(&Action::RestartEngine)
+        );
         // The DEFAULTS alone are enough, so a deleted or replaced keymap file
         // cannot lose the binding the operator asked for.
         let defaults = default_hotkeys();
@@ -910,9 +967,13 @@ mod tests {
             Some(Action::EditConfig(_))
         ));
         assert!(matches!(
-            d.get(&KeyEvent::new(KeyCode::Char('R'), KeyModifiers::SHIFT)),
-            Some(&Action::RestartEngine)
+            d.get(&KeyEvent::new(KeyCode::Char('G'), KeyModifiers::SHIFT)),
+            Some(Action::EditModuleAuthority(_))
         ));
+        assert_eq!(
+            d.get(&KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL)),
+            Some(&Action::RestartEngine)
+        );
         assert!(matches!(
             d.get(&KeyEvent::new(KeyCode::Char('X'), KeyModifiers::SHIFT)),
             Some(&Action::RemoveEngine)
@@ -920,31 +981,38 @@ mod tests {
         // The names round-trip, so the file entries are real bindings and not
         // silent `Noop`s.
         assert_eq!(parse_action("EditConfig"), Action::EditConfig(String::new()));
+        assert_eq!(parse_action("EditModuleAuthority"), Action::EditModuleAuthority(String::new()));
         assert_eq!(parse_action("EditUserDbConfig"), Action::EditUserDbConfig);
         assert_eq!(parse_action("EditTuiConfig"), Action::EditTuiConfig);
         assert_eq!(parse_action("RestartEngine"), Action::RestartEngine);
         assert_eq!(parse_action("RemoveEngine"), Action::RemoveEngine);
+        assert_eq!(parse_action("PopOut"), Action::PopOut(String::new()));
         // The labels the hint bar prints.
         assert_eq!(action_label(&Action::RestartEngine), "restart");
         assert_eq!(action_label(&Action::RemoveEngine), "detach");
+        assert_eq!(action_label(&Action::EditModuleAuthority(String::new())), "auth");
+        assert_eq!(action_label(&Action::SetModuleAuthority(String::new(), 2)), "set-auth");
     }
 
-    /// All three capitals are new, so each has to be shown to land on nothing
-    /// else. The global map is the dangerous one: global bindings are matched
-    /// BEFORE the focused window's own handling, so a global `E` would shadow
-    /// the editor key in every window. The editor map matters too — a key
-    /// bound there is consumed by the config editor and never reaches the
-    /// window.
+    /// The shifted module keys must not land on a global or editor binding
+    /// (global keys are matched before the focused window), and lowercase WASD
+    /// must never trigger a module action now that it is navigation.
     #[test]
-    fn the_capital_keys_collide_with_nothing() {
+    fn the_shifted_keys_collide_with_nothing() {
         let cfg = keymap();
-        for ch in ['E', 'R', 'X'] {
+        for ch in ['E', 'R', 'X', 'S', 'D', 'A', 'C', 'G', 'K', 'W'] {
             for mods in [KeyModifiers::SHIFT, KeyModifiers::empty()] {
                 let k = KeyEvent::new(KeyCode::Char(ch), mods);
-                assert_eq!(cfg.global.get(&k), None, "'{}' is bound globally", ch);
+                // `W` is the one intentional global shifted key: it pops out the
+                // focused pane from every view.
+                if ch != 'W' {
+                    assert_eq!(cfg.global.get(&k), None, "'{}' is bound globally", ch);
+                }
                 assert_eq!(cfg.editor_actions.get(&k), None, "'{}' is bound in the editor", ch);
                 for (window, map) in &cfg.window_actions {
-                    if window != "modules" {
+                    // `W` is intentionally the chart's pop-out as well.
+                    let intentional = ch == 'W' && window == "chart";
+                    if window != "modules" && !intentional {
                         assert!(
                             !map.contains_key(&k),
                             "'{}' is also bound in the {} section: {:?}",
@@ -956,37 +1024,75 @@ mod tests {
                 }
             }
         }
-        // And the keys that WERE taken are still taken by what they were bound
-        // to — a new capital must not have displaced a lowercase action.
+        // Lowercase WASD is navigation, not a module action.
         let modules = cfg.window_actions.get("modules").expect("modules map");
-        assert!(matches!(modules.get(&KeyEvent::new(KeyCode::Char('e'), KeyModifiers::empty())), Some(Action::EditConfig(_))), "e");
+        for ch in ['w', 'a', 's', 'd'] {
+            let k = KeyEvent::new(KeyCode::Char(ch), KeyModifiers::empty());
+            assert_eq!(modules.get(&k), None, "lowercase '{}' must not be a module action", ch);
+        }
+        // The keys that stay lowercase are still what they were.
         assert!(matches!(modules.get(&KeyEvent::new(KeyCode::Char('x'), KeyModifiers::empty())), Some(Action::StopModule(_))), "x");
-        assert!(matches!(modules.get(&KeyEvent::new(KeyCode::Char('d'), KeyModifiers::empty())), Some(Action::DeleteModule(_))), "d");
-        assert!(matches!(modules.get(&KeyEvent::new(KeyCode::Char('C'), KeyModifiers::SHIFT)), Some(Action::EditCredentials(_))), "C");
-        // `p` stays global and `q` still quits — the two bindings the brief of
-        // record protects.
+        assert!(matches!(modules.get(&KeyEvent::new(KeyCode::Char('B'), KeyModifiers::SHIFT)), Some(Action::ClearModuleConfig(_))), "B");
+        assert!(matches!(modules.get(&KeyEvent::new(KeyCode::Char('t'), KeyModifiers::empty())), Some(Action::RunTests)), "t");
+        assert!(matches!(modules.get(&KeyEvent::new(KeyCode::Char('Y'), KeyModifiers::SHIFT)), Some(Action::DuplicateModule(_))), "Y");
+        // `p` stays global and `q` still quits.
         assert_eq!(cfg.global.get(&KeyEvent::new(KeyCode::Char('p'), KeyModifiers::empty())), Some(&Action::TogglePipelinePause));
         assert_eq!(cfg.global.get(&KeyEvent::new(KeyCode::Char('q'), KeyModifiers::empty())), Some(&Action::Quit));
     }
 
-    /// `edit` has two bindings, so the bar has to choose. It prints `E` — the
-    /// key the operator asked for and the one they will reach for — and the
-    /// choice is only a display decision: both keys keep working.
+    /// `edit` has two modifier forms, but both print as the same `E`, so the
+    /// bar is not doubled. The primary narrowing still works.
     #[test]
-    fn the_hint_bar_prints_one_key_for_an_action_with_two_bindings() {
+    fn the_hint_bar_prints_one_key_for_shifted_bindings() {
         let cfg = keymap();
         let labels = ["start", "stop", "edit"];
-        // Without a primary, every binding is listed (the old behaviour).
         let all = cfg.format_window_selected("modules", &labels, &[]);
-        assert!(all.contains("edit:[E|e]"), "bar: {}", all);
-        // With one, exactly that key — and NOT a half-narrowed `edit:[E|`.
+        assert!(all.contains("edit:[E]"), "bar: {}", all);
+        assert!(all.contains("start:[S]"), "bar: {}", all);
         let one = cfg.format_window_selected("modules", &labels, &[("edit", "E")]);
         assert!(one.contains("edit:[E]"), "bar: {}", one);
-        assert!(!one.contains("edit:[E|"), "the alias must not also print: {}", one);
-        assert!(one.contains("start:[s]"), "the other labels are unaffected: {}", one);
-        // A primary that is NOT bound to the label falls back to every key
-        // rather than printing nothing for an action that still works.
+        // A primary NOT bound to the label still prints the real key.
         let stale = cfg.format_window_selected("modules", &labels, &[("edit", "ctrl+alt+q")]);
-        assert!(stale.contains("edit:[E|e]"), "bar: {}", stale);
+        assert!(stale.contains("edit:[E]"), "bar: {}", stale);
+    }
+
+    #[test]
+    fn global_shift_w_pops_out_the_focused_view() {
+        let cfg = default_hotkeys();
+        for mods in [KeyModifiers::empty(), KeyModifiers::SHIFT] {
+            assert_eq!(
+                cfg.global.get(&KeyEvent::new(KeyCode::Char('W'), mods)),
+                Some(&Action::PopOut(String::new())),
+                "W with {mods:?} must pop out the focused pane"
+            );
+        }
+    }
+
+    #[test]
+    fn concise_hotkeys_controls_shifted_letter_rendering() {
+        let mut cfg = keymap();
+        cfg.concise_hotkeys = true;
+        let concise = cfg.format_window("modules", &["edit", "start"]);
+        assert!(concise.contains("edit:[E]"), "concise: {}", concise);
+        assert!(concise.contains("start:[S]"), "concise: {}", concise);
+        assert!(!concise.contains("shift+"), "concise: {}", concise);
+
+        cfg.concise_hotkeys = false;
+        let explicit = cfg.format_window("modules", &["edit", "start"]);
+        assert!(explicit.contains("edit:[shift+E]"), "explicit: {}", explicit);
+        assert!(explicit.contains("start:[shift+S]"), "explicit: {}", explicit);
+
+        // A lower-case character carrying SHIFT also spells out the modifier.
+        let mut map = HashMap::new();
+        map.insert(
+            KeyEvent::new(KeyCode::Char('a'), KeyModifiers::SHIFT),
+            Action::EditModuleAuthority(String::new()),
+        );
+        cfg.concise_hotkeys = false;
+        let lower = render_labels(&map, &["auth"], false);
+        assert_eq!(lower, "auth:[shift+a]");
+        cfg.concise_hotkeys = true;
+        let lower = render_labels(&map, &["auth"], true);
+        assert_eq!(lower, "auth:[A]");
     }
 }

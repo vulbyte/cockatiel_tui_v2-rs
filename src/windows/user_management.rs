@@ -850,12 +850,12 @@ impl UserManagementWindow {
                 });
                 Some(Action::Noop)
             }
-            KeyCode::Down | KeyCode::Char('j') => {
+            KeyCode::Down | KeyCode::Char('j') | KeyCode::Char('s') => {
                 pick.selected = (pick.selected + 1).min(len.saturating_sub(1));
                 self.dialog = Some(UserDialog::ChannelPick(pick));
                 Some(Action::Noop)
             }
-            KeyCode::Up | KeyCode::Char('k') => {
+            KeyCode::Up | KeyCode::Char('k') | KeyCode::Char('w') => {
                 pick.selected = pick.selected.saturating_sub(1);
                 self.dialog = Some(UserDialog::ChannelPick(pick));
                 Some(Action::Noop)
@@ -897,12 +897,12 @@ impl UserManagementWindow {
                 }));
                 Some(Action::Noop)
             }
-            KeyCode::Down | KeyCode::Char('j') => {
+            KeyCode::Down | KeyCode::Char('j') | KeyCode::Char('s') => {
                 state.selected = (state.selected + 1).min(1);
                 self.dialog = Some(UserDialog::ChannelAction(state));
                 Some(Action::Noop)
             }
-            KeyCode::Up | KeyCode::Char('k') => {
+            KeyCode::Up | KeyCode::Char('k') | KeyCode::Char('w') => {
                 state.selected = state.selected.saturating_sub(1);
                 self.dialog = Some(UserDialog::ChannelAction(state));
                 Some(Action::Noop)
@@ -945,12 +945,12 @@ impl UserManagementWindow {
                 });
                 Some(Action::Noop)
             }
-            KeyCode::Down | KeyCode::Char('j') => {
+            KeyCode::Down | KeyCode::Char('j') | KeyCode::Char('s') => {
                 state.selected = (state.selected + 1).min(2);
                 self.dialog = Some(UserDialog::Permissions(state));
                 Some(Action::Noop)
             }
-            KeyCode::Up | KeyCode::Char('k') => {
+            KeyCode::Up | KeyCode::Char('k') | KeyCode::Char('w') => {
                 state.selected = state.selected.saturating_sub(1);
                 self.dialog = Some(UserDialog::Permissions(state));
                 Some(Action::Noop)
@@ -1042,6 +1042,13 @@ impl UserManagementWindow {
             } else {
                 Self::rank_color(&tier)
             };
+            let tier_color = if is_selected {
+                Color::Black
+            } else {
+                crate::rank_chart::chart()
+                    .color_for_rank(user.rank)
+                    .unwrap_or(Color::DarkGray)
+            };
             // The score ALWAYS comes from the user-db poll. The TUI never
             // infers or optimistically applies an adjustment; a mutation is
             // reflected only once the authoritative response/poll supplies it.
@@ -1074,11 +1081,7 @@ impl UserManagementWindow {
                 ),
                 Span::styled(
                     format!("  {:<10}", truncate(&tier, 10)),
-                    row_style(is_selected).fg(if is_selected {
-                        Color::Black
-                    } else {
-                        Color::DarkGray
-                    }),
+                    row_style(is_selected).fg(tier_color),
                 ),
             ]);
             line.render(
@@ -2034,13 +2037,13 @@ impl Window for UserManagementWindow {
 
         match key.code {
             KeyCode::Esc => Some(Action::Quit),
-            KeyCode::Char('j') | KeyCode::Down => {
+            KeyCode::Char('j') | KeyCode::Char('s') | KeyCode::Down => {
                 if !list.is_empty() {
                     self.selected = (self.selected + 1).min(list.len() - 1);
                 }
                 Some(Action::Noop)
             }
-            KeyCode::Char('k') | KeyCode::Up => {
+            KeyCode::Char('k') | KeyCode::Char('w') | KeyCode::Up => {
                 self.selected = self.selected.saturating_sub(1);
                 Some(Action::Noop)
             }

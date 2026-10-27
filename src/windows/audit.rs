@@ -217,13 +217,13 @@ impl Window for AuditWindow {
 
         match key.code {
             KeyCode::Esc => Some(Action::Quit),
-            KeyCode::Char('j') | KeyCode::Down => {
+            KeyCode::Char('j') | KeyCode::Char('s') | KeyCode::Down => {
                 if len > 0 {
                     self.selected = (self.selected + 1).min(len - 1);
                 }
                 Some(Action::Noop)
             }
-            KeyCode::Char('k') | KeyCode::Up => {
+            KeyCode::Char('k') | KeyCode::Char('w') | KeyCode::Up => {
                 self.selected = self.selected.saturating_sub(1);
                 Some(Action::Noop)
             }

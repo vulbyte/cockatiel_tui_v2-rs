@@ -9,7 +9,7 @@ pub const MANIFEST_FILENAME: &str = "cockatiel_module_info.json";
 /// Accepted shapes:
 ///   nested:  `"binary": { "macos": { "aarch64": "target/release/foo", "x86_64": "..." } }`
 ///   legacy:  `"binary": { "macos": "target/release/foo" }`  (treated as any-arch, key "*")
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct BinaryRoutes(pub HashMap<String, HashMap<String, String>>);
 
 impl<'de> Deserialize<'de> for BinaryRoutes {
@@ -44,7 +44,7 @@ impl<'de> Deserialize<'de> for BinaryRoutes {
 /// Manifest schema for a module. Most fields are consumed by the supervisor
 /// (launch/build/terminal/binary); the rest are retained for completeness with
 /// the manifest file but not yet read by the TUI (the engine owns credentials).
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, PartialEq)]
 #[allow(dead_code)]
 pub struct CredentialField {
     pub key: String,
@@ -57,7 +57,7 @@ pub struct CredentialField {
     pub optional: bool,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, PartialEq)]
 #[allow(dead_code)]
 pub struct ModuleManifest {
     pub name: String,
@@ -128,24 +128,93 @@ pub struct ModuleManifest {
     pub min_rank: f32,
 
     /// The minimum authority (role) a user needs for the module to run on their
-    /// message. Cascades UP: 0=user, 1=mod (mod|admin|owner), 2=admin
-    /// (admin|owner), 3=owner. Missing defaults to mod. Mirrors the engine's
-    /// manifest field; kept here so the config editor round-trips it.
+    /// message. Cascades UP: 0=user, 1=sponsor, 2=mod, 3=admin, 4=owner.
+    /// Missing defaults to mod. Mirrors the engine's manifest field; kept here
+    /// so the config editor round-trips it.
     #[serde(default = "default_authority")]
     pub authority: u32,
 }
 
 /// The default authority for a module with no explicit `authority` field: MOD
-/// (1). New modules are mod-gated by default; existing modules set `authority:
+/// (2). New modules are mod-gated by default; existing modules set `authority:
 /// 0` (user) to stay open.
 pub fn default_authority() -> u32 {
-    1
+    2
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Plugin {
     pub manifest: ModuleManifest,
     pub directory: PathBuf,
+}
+
+/// What a rescan changed in the in-memory plugin list.
+///
+/// "Removed" means dropped from the LIST, not deleted from disk or the engine:
+/// a running module whose folder vanished stays in `plugins` so it remains
+/// launchable/restartable until its process exits.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct PluginMerge {
+    pub added: Vec<String>,
+    pub updated: Vec<String>,
+    pub removed: Vec<String>,
+}
+
+impl PluginMerge {
+    pub fn is_empty(&self) -> bool {
+        self.added.is_empty() && self.updated.is_empty() && self.removed.is_empty()
+    }
+}
+
+/// Merge a fresh discovery pass into `current`, keyed by manifest name.
+///
+/// New names are appended (the caller registers + orders them), existing names
+/// have their manifest/directory refreshed in place (metadata only — the caller
+/// must NOT relaunch them), and names no longer found are dropped ONLY when
+/// `is_running` says no process owns them. The returned report contains only
+/// real changes, so a quiet rescan logs nothing.
+pub fn merge_plugins<F>(
+    current: &mut Vec<Plugin>,
+    discovered: Vec<Plugin>,
+    is_running: F,
+) -> PluginMerge
+where
+    F: Fn(&str) -> bool,
+{
+    let mut report = PluginMerge::default();
+    let mut seen: Vec<String> = Vec::with_capacity(discovered.len());
+
+    for plugin in discovered {
+        let name = plugin.manifest.name.clone();
+        if seen.iter().any(|n| n == &name) {
+            continue;
+        }
+        seen.push(name.clone());
+        match current.iter_mut().find(|p| p.manifest.name == name) {
+            Some(existing) => {
+                if *existing != plugin {
+                    *existing = plugin;
+                    report.updated.push(name);
+                }
+            }
+            None => {
+                current.push(plugin);
+                report.added.push(name);
+            }
+        }
+    }
+
+    current.retain(|p| {
+        let name = &p.manifest.name;
+        if seen.iter().any(|n| n == name) || is_running(name) {
+            true
+        } else {
+            report.removed.push(name.clone());
+            false
+        }
+    });
+
+    report
 }
 
 #[cfg(test)]
@@ -244,6 +313,65 @@ mod tests {
         assert_eq!(found[0].manifest.name, "ok_mod");
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    fn plugin(name: &str, version: &str, dir: &str) -> Plugin {
+        let manifest: ModuleManifest = serde_json::from_str(&format!(
+            r#"{{"name":"{}","version":"{}","launch_command":"echo"}}"#,
+            name, version
+        ))
+        .unwrap();
+        Plugin {
+            manifest,
+            directory: PathBuf::from(dir),
+        }
+    }
+
+    #[test]
+    fn merge_adds_updates_and_removes_by_name() {
+        let mut current = vec![
+            plugin("alpha", "1.0", "/mods/alpha"),
+            plugin("beta", "1.0", "/mods/beta"),
+        ];
+        let discovered = vec![
+            plugin("alpha", "2.0", "/mods/alpha"),
+            plugin("gamma", "1.0", "/mods/gamma"),
+        ];
+
+        let report = merge_plugins(&mut current, discovered, |_| false);
+
+        assert_eq!(report.added, vec!["gamma".to_string()]);
+        assert_eq!(report.updated, vec!["alpha".to_string()]);
+        assert_eq!(report.removed, vec!["beta".to_string()]);
+        let names: Vec<&str> = current.iter().map(|p| p.manifest.name.as_str()).collect();
+        assert_eq!(names, vec!["alpha", "gamma"]);
+        assert_eq!(current[0].manifest.version, "2.0", "manifest refresh must land in memory");
+    }
+
+    #[test]
+    fn merge_is_quiet_when_nothing_changed() {
+        let mut current = vec![plugin("alpha", "1.0", "/mods/alpha")];
+        let discovered = vec![plugin("alpha", "1.0", "/mods/alpha")];
+
+        let report = merge_plugins(&mut current, discovered, |_| false);
+
+        assert!(report.is_empty());
+        assert_eq!(current.len(), 1);
+    }
+
+    #[test]
+    fn merge_retains_a_running_module_when_its_folder_disappears() {
+        let mut current = vec![
+            plugin("alpha", "1.0", "/mods/alpha"),
+            plugin("running", "1.0", "/mods/running"),
+        ];
+        let discovered = vec![plugin("alpha", "1.0", "/mods/alpha")];
+
+        let report = merge_plugins(&mut current, discovered, |name| name == "running");
+
+        assert!(report.removed.is_empty(), "a running module must not be dropped");
+        let names: Vec<&str> = current.iter().map(|p| p.manifest.name.as_str()).collect();
+        assert_eq!(names, vec!["alpha", "running"]);
     }
 }
 

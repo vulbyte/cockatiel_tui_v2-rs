@@ -221,7 +221,7 @@ impl WsClient {
         // Single handshake: send ConnectionRequest with PIN (or auth_token for reconnection)
         let module_name = if self.parent_mode { "cockatiel-tui-child" } else { "cockatiel-tui" };
         let request = ContainerForEngine {
-            version: 2,
+            version: 3,
             auth_token: if self.auth_token.is_empty() { String::new() } else { self.auth_token.clone() },
             module_name: module_name.into(),
             module_instance_uuid7: if self.instance_uuid7.is_empty() { String::new() } else { self.instance_uuid7.clone() },
@@ -292,7 +292,7 @@ impl WsClient {
                 Some(ModulePayload::AuthVerify(_)) => {
                     // Answer the liveness probe like any module.
                     let reply = ContainerForEngine {
-                        version: 2,
+                        version: 3,
                         auth_token: if self.auth_token.is_empty() { String::new() } else { self.auth_token.clone() },
                         module_name: if self.parent_mode { "cockatiel-tui-child" } else { "cockatiel-tui" }.into(),
                         module_instance_uuid7: if self.instance_uuid7.is_empty() { String::new() } else { self.instance_uuid7.clone() },
@@ -345,7 +345,7 @@ impl WsClient {
             // one-shot queries back to the parent.
             self.auth_token = self.instance_uuid7.clone();
             let auth_cont = ContainerForEngine {
-                version: 2,
+                version: 3,
                 auth_token: self.instance_uuid7.clone(),
                 module_name: "cockatiel-tui-child".into(),
                 module_instance_uuid7: self.instance_uuid7.clone(),
@@ -430,7 +430,7 @@ impl WsClient {
                         match cmd {
                             WsCommand::SendQuery { query_id, sql } => {
                                 let container = ContainerForEngine {
-                                    version: 2,
+                                    version: 3,
                                     auth_token: auth_token.clone(),
                                     module_name: "cockatiel-tui-child".into(),
                                     module_instance_uuid7: instance_uuid7.clone(),
@@ -546,7 +546,7 @@ impl WsClient {
                                         // module, so a quiet TUI is never
                                         // flagged unresponsive and killed.
                                         let reply = ContainerForEngine {
-                                            version: 2,
+                                            version: 3,
                                             auth_token: auth_token.clone(),
                                             module_name: "cockatiel-tui".into(),
                                             module_instance_uuid7: instance_uuid7.clone(),
@@ -583,7 +583,7 @@ impl WsClient {
                         match cmd {
                             WsCommand::SendQuery { query_id, sql } => {
                                 let container = ContainerForEngine {
-                                    version: 2,
+                                    version: 3,
                                     auth_token: auth_token.clone(),
                                     module_name: "cockatiel-tui".into(),
                                     module_instance_uuid7: instance_uuid7.clone(),
@@ -606,7 +606,7 @@ impl WsClient {
                             }
                             WsCommand::SendPromptResponse { prompt_id, accepted, reason } => {
                                 let container = ContainerForEngine {
-                                    version: 2,
+                                    version: 3,
                                     auth_token: auth_token.clone(),
                                     module_name: "cockatiel-tui".into(),
                                     module_instance_uuid7: instance_uuid7.clone(),
@@ -623,7 +623,7 @@ impl WsClient {
                             }
                             WsCommand::SendLog { source, message } => {
                                 let container = ContainerForEngine {
-                                    version: 2,
+                                    version: 3,
                                     auth_token: auth_token.clone(),
                                     module_name: "cockatiel-tui".into(),
                                     module_instance_uuid7: instance_uuid7.clone(),
@@ -651,7 +651,7 @@ impl WsClient {
                         }
                         for (query_id, sql) in self.poll_set.clone() {
                             let container = ContainerForEngine {
-                                version: 2,
+                                version: 3,
                                 auth_token: auth_token.clone(),
                                 module_name: "cockatiel-tui".into(),
                                 module_instance_uuid7: instance_uuid7.clone(),

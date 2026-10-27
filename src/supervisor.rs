@@ -35,8 +35,35 @@ pub fn write_atomic_0600(path: &Path, content: &str) -> std::io::Result<()> {
 /// stay, leaf values are emptied (`.env`: `KEY=`; `config.json`: scalars → "",
 /// arrays → `[]`). Used by the "clear config" action in the modules window.
 pub fn clear_module_config(dir: &Path) -> std::io::Result<()> {
-    let env_path = dir.join(".env");
-    if let Ok(content) = std::fs::read_to_string(&env_path) {
+    clear_config_files(
+        &dir.join(".env"),
+        &dir.join(".env"),
+        &dir.join("config.json"),
+        &dir.join("config.json"),
+    )
+}
+
+/// Clear a module's runtime config in the DATA dir. Reads fall back to the
+/// install copy when a data-dir file does not exist, but the cleared result is
+/// always written to the data dir — the install copy is never modified.
+pub fn clear_module_config_for(name: &str, install_dir: &Path) -> std::io::Result<()> {
+    let data_dir = crate::paths::module_data_dir(name);
+    std::fs::create_dir_all(&data_dir)?;
+    clear_config_files(
+        &crate::paths::module_file(name, install_dir, ".env"),
+        &data_dir.join(".env"),
+        &crate::paths::module_file(name, install_dir, "config.json"),
+        &data_dir.join("config.json"),
+    )
+}
+
+fn clear_config_files(
+    env_read: &Path,
+    env_write: &Path,
+    json_read: &Path,
+    json_write: &Path,
+) -> std::io::Result<()> {
+    if let Ok(content) = std::fs::read_to_string(env_read) {
         let mut out = String::new();
         for line in content.lines() {
             let trimmed = line.trim();
@@ -49,15 +76,14 @@ pub fn clear_module_config(dir: &Path) -> std::io::Result<()> {
                 out.push_str(&format!("{}={}\n", trimmed, ""));
             }
         }
-        write_atomic_0600(&env_path, &out)?;
+        write_atomic_0600(env_write, &out)?;
     }
 
-    let json_path = dir.join("config.json");
-    if let Ok(content) = std::fs::read_to_string(&json_path) {
+    if let Ok(content) = std::fs::read_to_string(json_read) {
         if let Ok(mut root) = serde_json::from_str::<serde_json::Value>(&content) {
             clear_json_values(&mut root);
             if let Ok(pretty) = serde_json::to_string_pretty(&root) {
-                let _ = write_atomic_0600(&json_path, &pretty);
+                let _ = write_atomic_0600(json_write, &pretty);
             }
         }
     }
@@ -137,6 +163,19 @@ pub const DEFAULT_CHART_WINDOW: &str = "16h";
 /// autostart support pop-up. Empty (the default) means no URL is advertised;
 /// the pop-up still explains how to support the project.
 pub const SUPPORT_URL_KEY: &str = "support_url";
+
+/// The TUI's `config.json` key: how often the launcher rescans the module
+/// discovery roots for new/updated manifests, in seconds. `0` disables the
+/// periodic rescan (modules can still be added through the browser).
+pub const MODULE_RESCAN_SECS_KEY: &str = "module_rescan_secs";
+
+/// Default [`MODULE_RESCAN_SECS_KEY`]: 5 seconds.
+pub const DEFAULT_MODULE_RESCAN_SECS: u32 = 5;
+
+/// The TUI's `config.json` key: render shifted letters as `A` (true) instead of
+/// spelling out `shift+a` / `shift+A` (false). Display-only; both spellings of
+/// every key always work. Defaults to true.
+pub const CONCISE_HOTKEYS_KEY: &str = "concise_hotkeys";
 
 /// The TUI's `config.json` key holding the whole colour scheme. Its scalar
 /// members are backfilled blank so the file advertises them; a blank value
@@ -508,6 +547,28 @@ pub fn read_support_url(path: &Path) -> Option<String> {
         .map(|s| s.trim().to_string())
 }
 
+/// The TUI's `module_rescan_secs` setting. `0` is meaningful (rescan disabled),
+/// so it is returned as `Some(0)`; missing/negative/non-numeric values are
+/// "nothing said" (`None`) and the caller applies the built-in default.
+pub fn read_module_rescan_secs(path: &Path) -> Option<u32> {
+    let content = std::fs::read_to_string(path).ok()?;
+    let config: serde_json::Value = serde_json::from_str(&content).ok()?;
+    config
+        .get(MODULE_RESCAN_SECS_KEY)
+        .and_then(|v| v.as_i64())
+        .filter(|n| *n >= 0)
+        .map(|n| n.min(i32::MAX as i64) as u32)
+}
+
+/// The TUI's `concise_hotkeys` setting. Missing/non-boolean falls back to true.
+pub fn read_concise_hotkeys(path: &Path) -> bool {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|content| serde_json::from_str::<serde_json::Value>(&content).ok())
+        .and_then(|config| config.get(CONCISE_HOTKEYS_KEY).and_then(|v| v.as_bool()))
+        .unwrap_or(true)
+}
+
 /// Make sure the TUI's `config.json` exists and carries every default key.
 ///
 /// This is THE writer for that file, so a fresh install (an empty directory, or
@@ -568,6 +629,17 @@ pub fn ensure_tui_config(path: &Path) {
     }
     if !map.contains_key(SUPPORT_URL_KEY) {
         map.insert(SUPPORT_URL_KEY.to_string(), serde_json::Value::String(String::new()));
+        changed = true;
+    }
+    if !map.contains_key(CONCISE_HOTKEYS_KEY) {
+        map.insert(CONCISE_HOTKEYS_KEY.to_string(), serde_json::Value::Bool(true));
+        changed = true;
+    }
+    if !map.contains_key(MODULE_RESCAN_SECS_KEY) {
+        map.insert(
+            MODULE_RESCAN_SECS_KEY.to_string(),
+            serde_json::Value::Number(DEFAULT_MODULE_RESCAN_SECS.into()),
+        );
         changed = true;
     }
     // The `colorscheme` object: advertise every scalar key (blank = built-in
@@ -825,6 +897,63 @@ pub fn user_db_backup_path() -> PathBuf {
         .unwrap_or_else(|| default_backup_dir().join("user_data_backup.db"))
 }
 
+/// Export the runtime data root (and, for a module, its per-module data dir)
+/// onto a child process. The engine and every module must resolve the same
+/// `~/.cockatiel` tree, even when their install directories are read-only.
+fn apply_data_env(cmd: &mut Command, module: Option<&str>) {
+    apply_data_env_in(cmd, module, &crate::paths::user_data_dir());
+}
+
+fn apply_data_env_in(cmd: &mut Command, module: Option<&str>, data_root: &Path) {
+    cmd.env("COCKATIEL_DATA_DIR", data_root);
+    if let Some(name) = module {
+        cmd.env(
+            "COCKATIEL_MODULE_DATA_DIR",
+            data_root.join("modules").join(name),
+        );
+    }
+}
+
+/// Shell `export` statements for a module launched through a terminal wrapper
+/// (the wrapper is a shell script, so the env must be set in-shell).
+fn data_env_exports(name: &str, data_root: &Path) -> String {
+    format!(
+        "export COCKATIEL_DATA_DIR='{}'; export COCKATIEL_MODULE_DATA_DIR='{}'; ",
+        shell_quote(&data_root.to_string_lossy()),
+        shell_quote(&data_root.join("modules").join(name).to_string_lossy()),
+    )
+}
+
+/// True when the module has a resolved prebuilt binary (as opposed to an
+/// interpreted / `cargo run` launch). Mirrors the resolution in
+/// [`module_run_parts`]: a configured route whose file exists wins over the
+/// launch command.
+fn module_is_compiled(p: &Plugin) -> bool {
+    module_binary(p).map(|bin| bin.exists()).unwrap_or(false)
+}
+
+/// Working directory for a module launch. Compiled modules own the per-module
+/// data dir (install dirs are read-only); interpreted modules keep the install
+/// dir for now because they need their source tree — they migrate once the
+/// manifest/SDK path contract lands. Pure over an explicit data root so tests
+/// can pin the decision without touching the process environment.
+fn module_launch_cwd_in(p: &Plugin, data_root: &Path) -> PathBuf {
+    let data_dir = data_root.join("modules").join(&p.manifest.name);
+    if module_is_compiled(p) {
+        return data_dir;
+    }
+    #[cfg(unix)]
+    {
+        let _ = std::fs::create_dir_all(&data_dir);
+        if crate::paths::link_module_runtime_files(&data_dir, &p.directory).is_ok() {
+            return data_dir;
+        }
+    }
+    // Windows/symlink failure: interpreted modules keep their source dir until
+    // the manifest path contract removes the need for a cwd-relative source.
+    p.directory.clone()
+}
+
 /// Launch the engine as a child process (owned by the TUI).
 /// The engine is always pointed at the user database the supervisor launches.
 pub fn launch_engine() -> Result<Child, String> {
@@ -850,8 +979,9 @@ pub fn launch_engine() -> Result<Child, String> {
         .open(&log_path)
         .map_err(|e| e.to_string())?;
     let mut cmd = Command::new(&binary);
-    cmd.current_dir(&dir)
-        .env("USER_DB_HOST", "127.0.0.1")
+    cmd.current_dir(&dir);
+    apply_data_env(&mut cmd, None);
+    cmd.env("USER_DB_HOST", "127.0.0.1")
         .env("USER_DB_PORT", USER_DB_DEFAULT_PORT.to_string())
         .env("USER_DB_TOKEN", user_db_token())
         .env("USER_DB_BACKUP_PATH", user_db_backup_path().to_string_lossy().to_string())
@@ -891,13 +1021,45 @@ pub fn modules_dir() -> PathBuf {
 /// `current_dir()` a launch from the repo root would make the engine mistake
 /// the TUI's config for its own and crash on parse.
 pub fn tui_dir() -> PathBuf {
-    crate::paths::current().tui_dir.clone()
+    crate::paths::user_data_dir()
 }
 
 /// The shared rank chart. Injected as `COCKATIEL_RANK_CHART` into engine +
 /// module processes so every consumer reads the same tier names.
 pub fn rank_chart_path() -> PathBuf {
-    crate::paths::current().rank_chart.clone()
+    crate::paths::user_data_dir().join("rank_chart.json")
+}
+
+/// Copy legacy config into `~/.cockatiel` before anything reads it. Existing
+/// files always win, so this is a one-time, non-destructive migration.
+pub fn migrate_user_config() {
+    let dest = tui_dir();
+    if let Err(e) = std::fs::create_dir_all(&dest) {
+        eprintln!("[supervisor] could not create {}: {}", dest.display(), e);
+        return;
+    }
+    let legacy = crate::paths::current().tui_dir.clone();
+    for name in ["config.json", "hotkey_config.json", "color_config.json", "layout.json"] {
+        copy_if_missing(&legacy.join(name), &dest.join(name));
+    }
+    copy_if_missing(
+        &crate::paths::current().rank_chart,
+        &dest.join("rank_chart.json"),
+    );
+}
+
+fn copy_if_missing(src: &Path, dst: &Path) {
+    if dst.exists() || !src.exists() || src == dst {
+        return;
+    }
+    if let Err(e) = std::fs::copy(src, dst) {
+        eprintln!(
+            "[supervisor] could not migrate {} -> {}: {}",
+            src.display(),
+            dst.display(),
+            e
+        );
+    }
 }
 
 pub const USER_DB_DEFAULT_PORT: u16 = 9736;
@@ -1791,10 +1953,16 @@ fn strip_pin_from_args(args: &[String]) -> (Option<String>, Vec<String>) {
 /// The PIN is stripped from argv and injected as `COCKATIEL_PIN` instead.
 pub fn spawn_from_parts(p: &Plugin, cmd: &str, args: &[String]) -> Result<Child, String> {
     let (pin, clean_args) = strip_pin_from_args(args);
+    crate::paths::prepare_module_data_dir(&p.manifest.name, &p.directory)
+        .map_err(|e| format!("Failed to prepare data dir for '{}': {}", p.manifest.name, e))?;
+    // Compiled modules run from their writable data dir; interpreted/`cargo
+    // run` modules still need their source tree, so they keep the install cwd
+    // until the manifest/SDK path contract lands.
+    let cwd = module_launch_cwd_in(p, &crate::paths::user_data_dir());
     let mut command = Command::new(cmd);
     command
         .args(&clean_args)
-        .current_dir(&p.directory)
+        .current_dir(&cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -1804,6 +1972,7 @@ pub fn spawn_from_parts(p: &Plugin, cmd: &str, args: &[String]) -> Result<Child,
     if let Some(cert) = engine_tls_cert_path() {
         command.env("COCKATIEL_TLS_CERT", cert);
     }
+    apply_data_env(&mut command, Some(&p.manifest.name));
     command.env("COCKATIEL_RANK_CHART", rank_chart_path().to_string_lossy().to_string());
     // Own process group (PGID = child PID) so a group TERM/KILL later reaches
     // the module AND anything it spawns — no orphaned grandchildren.
@@ -1919,6 +2088,9 @@ pub async fn spawn_terminal_from_parts(
         Some(pin) => format!("export COCKATIEL_PIN='{}'; ", shell_quote(&pin)),
         None => String::new(),
     };
+    crate::paths::prepare_module_data_dir(&p.manifest.name, &p.directory)
+        .map_err(|e| format!("Failed to prepare data dir for '{}': {}", p.manifest.name, e))?;
+    let data_export = data_env_exports(&p.manifest.name, &crate::paths::user_data_dir());
     // Point the module at the engine's TLS cert so it connects over WSS.
     let tls_export = match engine_tls_cert_path() {
         Some(cert) => format!("export COCKATIEL_TLS_CERT='{}'; ", shell_quote(&cert.to_string_lossy())),
@@ -1934,7 +2106,11 @@ pub async fn spawn_terminal_from_parts(
         .chain(clean_args.iter().map(|a| nested_shell_quote(a)))
         .collect::<Vec<_>>()
         .join(" ");
-    let dir = p.directory.to_string_lossy().to_string();
+    // Compiled modules get the writable data dir as cwd; interpreted modules
+    // keep their install dir (they still need their source) until the
+    // manifest/SDK path contract lands.
+    let cwd = module_launch_cwd_in(p, &crate::paths::user_data_dir());
+    let dir = cwd.to_string_lossy().to_string();
     // Stable marker: the module's window is found and REUSED by this name on
     // every launch, and closed by it on kill. A per-launch UUID would leave
     // relaunched modules unable to find (or close) their own window.
@@ -1958,7 +2134,8 @@ pub async fn spawn_terminal_from_parts(
     // for the window to close later: Terminal.app refuses to close a window
     // whose shell has exited).
     let run = format!(
-        "{}{}printf '\\033]0;{}\\007'; cd \"{}\" && sh -c 'echo $$ > \"{}\"; exec {}'",
+        "{}{}{}printf '\\033]0;{}\\007'; cd \"{}\" && sh -c 'echo $$ > \"{}\"; exec {}'",
+        data_export,
         tls_export,
         pin_export,
         shell_quote(&marker),
@@ -3008,6 +3185,22 @@ impl ManagedProcess {
         self.child.id()
     }
 
+    /// The process that actually represents this managed module.
+    ///
+    /// A terminal module is launched through a terminal emulator, so the stored
+    /// child is the (usually short-lived) launcher; the pidfile written by the
+    /// shell holds the module's real pid. Everything else is the child itself.
+    pub fn real_pid(&self) -> u32 {
+        if let Some(pidfile) = &self.terminal_pidfile {
+            if let Ok(contents) = std::fs::read_to_string(pidfile) {
+                if let Ok(pid) = contents.trim().parse::<u32>() {
+                    return pid;
+                }
+            }
+        }
+        self.child.id()
+    }
+
     pub fn kill(&mut self) {
         // For terminal modules the child is the (already-exited) osascript
         // launcher — kill the real process via its pid file, then close the
@@ -3052,6 +3245,93 @@ impl ManagedProcess {
 
 pub type ProcessTable = HashMap<String, Arc<Mutex<ManagedProcess>>>;
 
+/// The pid/pgid/RSS tables parsed from one `ps -axo pid=,pgid=,rss=` snapshot.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct PsRssTables {
+    /// Resident bytes by pid.
+    pid_rss: HashMap<u32, u64>,
+    /// Resident bytes summed over every process in a process group.
+    pgid_rss: HashMap<u32, u64>,
+    /// The process group each pid belongs to.
+    pid_pgid: HashMap<u32, u32>,
+}
+
+/// Parse `ps -axo pid=,pgid=,rss=` output into pid→bytes and pgid→summed-bytes
+/// maps. RSS is reported in KiB, so values are scaled to bytes here. Blank,
+/// malformed lines are skipped (a zero-RSS line is kept as zero).
+fn parse_ps_rss(output: &str) -> PsRssTables {
+    let mut tables = PsRssTables::default();
+    for line in output.lines() {
+        let mut fields = line.split_whitespace();
+        let (Some(pid), Some(pgid), Some(rss_kb)) =
+            (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        let (Ok(pid), Ok(pgid), Ok(rss_kb)) = (
+            pid.parse::<u32>(),
+            pgid.parse::<u32>(),
+            rss_kb.parse::<u64>(),
+        ) else {
+            continue;
+        };
+        let rss = rss_kb.saturating_mul(1024);
+        tables.pid_rss.insert(pid, rss);
+        tables.pid_pgid.insert(pid, pgid);
+        *tables.pgid_rss.entry(pgid).or_insert(0) += rss;
+    }
+    tables
+}
+
+/// The resident bytes for `pid`: the whole process group's total when `pid` is
+/// that group's leader, otherwise just its own RSS. Falls back to the pid's own
+/// RSS when the group table has no entry.
+fn rss_for_pid(tables: &PsRssTables, pid: u32) -> Option<u64> {
+    if tables.pid_pgid.get(&pid) == Some(&pid) {
+        if let Some(group) = tables.pgid_rss.get(&pid) {
+            return Some(*group);
+        }
+    }
+    tables.pid_rss.get(&pid).copied()
+}
+
+/// Approximate resident memory per managed process group: one `ps` invocation
+/// for the whole supervisor. A managed process that leads its process group
+/// reports the summed RSS of that group (so descendants such as ffmpeg or a
+/// worker are included); otherwise it reports its own PID's RSS. Returns an
+/// empty map on non-unix platforms or when `ps` cannot be run/parsed.
+#[cfg(unix)]
+pub fn sample_process_rss(processes: &ProcessTable) -> HashMap<String, u64> {
+    let output = match Command::new("ps")
+        .args(["-axo", "pid=,pgid=,rss="])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+    {
+        Ok(output) if output.status.success() => output,
+        _ => return HashMap::new(),
+    };
+    let tables = parse_ps_rss(&String::from_utf8_lossy(&output.stdout));
+
+    let mut result = HashMap::new();
+    for (name, process) in processes {
+        let pid = match process.lock() {
+            Ok(process) => process.real_pid(),
+            Err(_) => continue,
+        };
+        if let Some(bytes) = rss_for_pid(&tables, pid) {
+            result.insert(name.clone(), bytes);
+        }
+    }
+    result
+}
+
+/// Non-unix stub: there is no `ps` RSS table to sample.
+#[cfg(not(unix))]
+pub fn sample_process_rss(_processes: &ProcessTable) -> HashMap<String, u64> {
+    HashMap::new()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3064,6 +3344,46 @@ mod tests {
             "got {:?}",
             default_backup_dir()
         );
+    }
+
+    #[test]
+    fn ps_rss_parser_handles_whitespace_zero_and_missing_lines() {
+        let output = "\n  100   100  1024 \n101 100 0\nmalformed\n\n200 200 2048\n";
+        let tables = parse_ps_rss(output);
+        assert_eq!(tables.pid_rss.get(&100), Some(&(1024 * 1024)));
+        assert_eq!(tables.pid_rss.get(&101), Some(&0));
+        assert_eq!(tables.pid_rss.get(&200), Some(&(2048 * 1024)));
+        assert_eq!(tables.pid_rss.len(), 3);
+        assert_eq!(tables.pgid_rss.get(&100), Some(&(1024 * 1024)));
+        assert_eq!(tables.pgid_rss.get(&200), Some(&(2048 * 1024)));
+    }
+
+    #[test]
+    fn ps_rss_sums_a_process_group_and_falls_back_to_own_rss() {
+        let output = "100 100 1024\n101 100 2048\n200 200 4096\n300 200 512\n";
+        let tables = parse_ps_rss(output);
+
+        // 100 leads group 100: 1024 + 2048 KiB from its descendant 101.
+        assert_eq!(
+            rss_for_pid(&tables, 100),
+            Some((1024 + 2048) * 1024),
+            "a leader must report its whole group"
+        );
+        // 101 is not a leader, so only its own RSS counts.
+        assert_eq!(rss_for_pid(&tables, 101), Some(2048 * 1024));
+        assert_eq!(rss_for_pid(&tables, 200), Some((4096 + 512) * 1024));
+        assert_eq!(rss_for_pid(&tables, 300), Some(512 * 1024));
+        assert_eq!(rss_for_pid(&tables, 999), None);
+    }
+
+    #[test]
+    fn ps_rss_parser_orders_missing_leader_groups_by_sum() {
+        // A group whose leader has exited still sums its surviving members; the
+        // managed process (if it is one of them) only uses its own pid RSS
+        // because it is not the leader.
+        let tables = parse_ps_rss("400 300 1000\n401 300 2000\n");
+        assert_eq!(tables.pgid_rss.get(&300), Some(&(3000 * 1024)));
+        assert_eq!(rss_for_pid(&tables, 400), Some(1000 * 1024));
     }
 
     fn plugin_with_binary(dir: &Path, bin: &str, exists: bool) -> (Plugin, PathBuf) {
@@ -3097,6 +3417,70 @@ mod tests {
             authority: crate::plugins::default_authority(),
         };
         (Plugin { manifest, directory: dir }, bin_path)
+    }
+
+    #[test]
+    fn compiled_module_launch_cwd_is_the_data_dir_and_interpreted_stays_installed() {
+        let root = std::env::temp_dir().join(format!("ck-launch-cwd-{}", uuid::Uuid::now_v7()));
+        let data_root = root.join("data");
+
+        let compiled_install = root.join("compiled");
+        std::fs::create_dir_all(&compiled_install).unwrap();
+        let (compiled, _) = plugin_with_binary(&compiled_install, "target/release/mod", true);
+        assert!(module_is_compiled(&compiled));
+        assert_eq!(
+            module_launch_cwd_in(&compiled, &data_root),
+            data_root.join("modules").join("test-mod")
+        );
+
+        let interpreted_install = root.join("interpreted");
+        std::fs::create_dir_all(&interpreted_install).unwrap();
+        let (interpreted, _) = plugin_with_binary(&interpreted_install, "target/release/mod", false);
+        assert!(!module_is_compiled(&interpreted));
+        assert_eq!(
+            module_launch_cwd_in(&interpreted, &data_root),
+            data_root.join("modules").join("test-mod"),
+            "interpreted modules run from the data dir with linked sources"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn launch_env_sets_data_root_for_engine_and_per_module_dir_for_modules() {
+        let data_root = std::env::temp_dir().join(format!("ck-launch-env-{}", uuid::Uuid::now_v7()));
+
+        let mut engine = Command::new("true");
+        apply_data_env_in(&mut engine, None, &data_root);
+        let engine_env: HashMap<_, _> = engine
+            .get_envs()
+            .map(|(k, v)| (k.to_os_string(), v.map(|v| v.to_os_string())))
+            .collect();
+        assert_eq!(
+            engine_env.get(&std::ffi::OsString::from("COCKATIEL_DATA_DIR")),
+            Some(&Some(data_root.clone().into_os_string()))
+        );
+        assert!(!engine_env.contains_key(&std::ffi::OsString::from("COCKATIEL_MODULE_DATA_DIR")));
+
+        let mut module = Command::new("true");
+        apply_data_env_in(&mut module, Some("demo"), &data_root);
+        let module_env: HashMap<_, _> = module
+            .get_envs()
+            .map(|(k, v)| (k.to_os_string(), v.map(|v| v.to_os_string())))
+            .collect();
+        assert_eq!(
+            module_env.get(&std::ffi::OsString::from("COCKATIEL_DATA_DIR")),
+            Some(&Some(data_root.clone().into_os_string()))
+        );
+        assert_eq!(
+            module_env.get(&std::ffi::OsString::from("COCKATIEL_MODULE_DATA_DIR")),
+            Some(&Some(data_root.join("modules").join("demo").into_os_string()))
+        );
+
+        let exports = data_env_exports("demo", &data_root);
+        assert!(exports.contains("export COCKATIEL_DATA_DIR="));
+        assert!(exports.contains("COCKATIEL_MODULE_DATA_DIR="));
+        assert!(exports.contains("modules/demo"));
     }
 
     #[tokio::test]
@@ -3865,6 +4249,39 @@ mod tests {
     }
 
     #[test]
+    fn module_rescan_secs_defaults_backfills_and_accepts_zero() {
+        let tmp = std::env::temp_dir().join(format!("cockatiel-rescan-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let path = tmp.join("config.json");
+
+        // Missing file / missing key -> nothing said (caller uses the default).
+        assert_eq!(read_module_rescan_secs(&path), None);
+        std::fs::write(&path, r#"{"operator_setting": 7}"#).unwrap();
+        assert_eq!(read_module_rescan_secs(&path), None);
+
+        // A fresh/old config gains the default without losing other keys.
+        ensure_tui_config(&path);
+        let written: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(written[MODULE_RESCAN_SECS_KEY], serde_json::json!(DEFAULT_MODULE_RESCAN_SECS));
+        assert_eq!(read_module_rescan_secs(&path), Some(DEFAULT_MODULE_RESCAN_SECS));
+        assert_eq!(written["operator_setting"], serde_json::json!(7));
+
+        // 0 is a real setting (rescan disabled), not a reason to fall back.
+        std::fs::write(&path, r#"{"module_rescan_secs": 0}"#).unwrap();
+        ensure_tui_config(&path);
+        assert_eq!(read_module_rescan_secs(&path), Some(0));
+
+        // Negative and non-numeric values are rejected.
+        std::fs::write(&path, r#"{"module_rescan_secs": -1}"#).unwrap();
+        assert_eq!(read_module_rescan_secs(&path), None);
+        std::fs::write(&path, r#"{"module_rescan_secs": "soon"}"#).unwrap();
+        assert_eq!(read_module_rescan_secs(&path), None);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
     fn audit_limit_is_read_from_the_tui_config_and_rejects_bad_values() {
         let tmp = std::env::temp_dir().join(format!("cockatiel-auditlimit-{}", uuid::Uuid::now_v7()));
         std::fs::create_dir_all(&tmp).unwrap();
@@ -3961,6 +4378,28 @@ mod tests {
         // A non-string is "nothing said".
         std::fs::write(&path, r#"{"support_url": 42}"#).unwrap();
         assert_eq!(read_support_url(&path), None);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn concise_hotkeys_backfills_true_and_reads_an_explicit_false() {
+        let tmp = std::env::temp_dir().join(format!("cockatiel-concise-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let path = tmp.join("config.json");
+
+        ensure_tui_config(&path);
+        let written: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(written[CONCISE_HOTKEYS_KEY], serde_json::json!(true));
+        assert!(read_concise_hotkeys(&path));
+
+        std::fs::write(&path, r#"{"concise_hotkeys": false}"#).unwrap();
+        assert!(!read_concise_hotkeys(&path));
+        // A missing or non-boolean value keeps the shipped default.
+        std::fs::write(&path, r#"{"concise_hotkeys": "no"}"#).unwrap();
+        assert!(read_concise_hotkeys(&path));
+        assert!(read_concise_hotkeys(&tmp.join("missing.json")));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
@@ -4647,6 +5086,7 @@ mod tests {
             config_complete: false,
             alive: false,
             avg_ms: None,
+            ram_bytes: None,
             autostart: false,
             version: String::new(),
             git_commit: String::new(),

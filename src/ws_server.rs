@@ -100,7 +100,7 @@ async fn handle_child(
 
                 let my_uuid = Uuid::now_v7().to_string();
                 let return_msg = ContainerForModule {
-                    version: 2,
+                    version: 3,
                     auth_token: String::new(),
                     module_instance_uuid7: String::new(),
                     payload: Some(ModulePayload::ConnectionRequestReturn(ConnectionRequestReturn {
@@ -150,7 +150,7 @@ async fn handle_child(
         let snap = crate::app::shared_snapshot().lock().unwrap().clone();
         if let Ok(payload) = serde_json::to_vec(&snap) {
             let msg = ContainerForModule {
-                version: 2,
+                version: 3,
                 auth_token: my_uuid.clone(),
                 module_instance_uuid7: my_uuid.clone(),
                 payload: Some(ModulePayload::TuiSync(TuiSync {
@@ -179,7 +179,7 @@ async fn handle_child(
                     };
                     let Ok(payload) = serde_json::to_vec(&entry) else { continue };
                     let msg = ContainerForModule {
-                        version: 2,
+                        version: 3,
                         auth_token: my_uuid.clone(),
                         module_instance_uuid7: my_uuid.clone(),
                         payload: Some(ModulePayload::TuiSync(TuiSync {
@@ -201,7 +201,7 @@ async fn handle_child(
                 // statuses / connection with the parent's.
                 Ok(WsEvent::Snapshot(json)) => {
                     let msg = ContainerForModule {
-                        version: 2,
+                        version: 3,
                         auth_token: my_uuid.clone(),
                         module_instance_uuid7: my_uuid.clone(),
                         payload: Some(ModulePayload::TuiSync(TuiSync {
@@ -223,7 +223,7 @@ async fn handle_child(
                 // prompts window can answer it.
                 Ok(WsEvent::Prompt(prompt)) => {
                     let msg = ContainerForModule {
-                        version: 2,
+                        version: 3,
                         auth_token: my_uuid.clone(),
                         module_instance_uuid7: my_uuid.clone(),
                         payload: Some(ModulePayload::Prompt(prompt)),
@@ -243,7 +243,7 @@ async fn handle_child(
                 // `update_stats_from_query` merge into its GlobalStats.
                 Ok(WsEvent::QueryResult { result, .. }) => {
                     let msg = ContainerForModule {
-                        version: 2,
+                        version: 3,
                         auth_token: my_uuid.clone(),
                         module_instance_uuid7: my_uuid.clone(),
                         payload: Some(ModulePayload::DatabaseQueryResult(result)),
@@ -260,7 +260,7 @@ async fn handle_child(
                 }
                 Ok(WsEvent::Connected) => {
                     let msg = ContainerForModule {
-                        version: 2,
+                        version: 3,
                         auth_token: my_uuid.clone(),
                         module_instance_uuid7: my_uuid.clone(),
                         payload: Some(ModulePayload::Log(Log {

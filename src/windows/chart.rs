@@ -272,7 +272,7 @@ impl Window for ChartWindow {
         // clipped off the right edge on a narrow terminal. `inner` is shadowed
         // with the bar's content rect so the toolbar and chart stop short of any
         // rows the wrapped bar claims.
-        let mut hotkey_text = "nav:[h|l|arrows] win:[[ ]]".to_string();
+        let mut hotkey_text = "nav:[h|l|a|d|arrows] win:[[ ]]".to_string();
         hotkey_text.push(' ');
         hotkey_text.push_str(&hotkeys.format_window(
             "chart",
@@ -357,7 +357,9 @@ impl Window for ChartWindow {
                 stats.chart_time = ChartTime::Secs(24 * 3600);
                 Some(Action::Noop)
             }
-            crossterm::event::KeyCode::Char('h') | crossterm::event::KeyCode::Left => {
+            crossterm::event::KeyCode::Char('h')
+            | crossterm::event::KeyCode::Char('a')
+            | crossterm::event::KeyCode::Left => {
                 if let Some(idx) = self.hovered_platform {
                     self.hovered_platform = Some(idx.saturating_sub(1));
                 } else if !stats.platform_counts.is_empty() {
@@ -365,7 +367,9 @@ impl Window for ChartWindow {
                 }
                 Some(Action::Noop)
             }
-            crossterm::event::KeyCode::Char('l') | crossterm::event::KeyCode::Right => {
+            crossterm::event::KeyCode::Char('l')
+            | crossterm::event::KeyCode::Char('d')
+            | crossterm::event::KeyCode::Right => {
                 let count = Self::platform_names(stats).len();
                 if count == 0 {
                     return Some(Action::Noop);
@@ -386,7 +390,7 @@ impl Window for ChartWindow {
                 }
                 Some(Action::Noop)
             }
-            crossterm::event::KeyCode::Char('w') => Some(Action::PopOut("chart".to_string())),
+            crossterm::event::KeyCode::Char('W') => Some(Action::PopOut("chart".to_string())),
             _ => None,
         }
     }
@@ -556,6 +560,27 @@ mod tests {
     }
 
     #[test]
+    fn a_and_d_move_the_platform_selection_like_arrows() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut w = ChartWindow::new();
+        let mut stats = stats_with(
+            (0, 2_000, 1_000),
+            vec![(0, &[("alpha", 1), ("beta", 1)])],
+        );
+        let key = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::empty());
+        w.handle_key(key('d'), &mut stats);
+        assert_eq!(w.hovered_platform, Some(0), "d starts at the first platform");
+        w.handle_key(key('d'), &mut stats);
+        assert_eq!(w.hovered_platform, Some(1), "d moves right");
+        w.handle_key(key('a'), &mut stats);
+        assert_eq!(w.hovered_platform, Some(0), "a moves left");
+        w.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::empty()), &mut stats);
+        assert_eq!(w.hovered_platform, Some(1), "Right still moves right");
+        w.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::empty()), &mut stats);
+        assert_eq!(w.hovered_platform, Some(0), "Left still moves left");
+    }
+
+    #[test]
     fn colour_precedence_reaches_the_chart() {
         let mut stats = stats_with((0, 1_000, 1_000), vec![(0, &[("twitch", 1)])]);
         let mut colors = crate::colors::default_colors();
@@ -571,6 +596,7 @@ mod tests {
             config_complete: true,
             alive: true,
             avg_ms: None,
+            ram_bytes: None,
             autostart: false,
             version: String::new(),
             git_commit: String::new(),

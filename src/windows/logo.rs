@@ -136,7 +136,7 @@ impl Window for LogoWindow {
 
     fn handle_key(&mut self, key: crossterm::event::KeyEvent, _stats: &mut GlobalStats) -> Option<Action> {
         match key.code {
-            crossterm::event::KeyCode::Char('w') => Some(Action::PopOut("logo".to_string())),
+            crossterm::event::KeyCode::Char('W') => Some(Action::PopOut("logo".to_string())),
             _ => None,
         }
     }

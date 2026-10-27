@@ -25,6 +25,10 @@ pub struct ModuleStatus {
     /// Rolling average processing time (ms) for the module's last 8 messages,
     /// reported by the engine. `None` until it has completed a message.
     pub avg_ms: Option<f32>,
+    /// Approximate resident memory of this TUI-managed module's process group,
+    /// sampled from `ps`. `None` for external/untracked modules and before the
+    /// first sample lands.
+    pub ram_bytes: Option<u64>,
     /// Whether the module is set to start automatically (from its manifest).
     pub autostart: bool,
     /// The module's own semver, reported by the engine (`module_list`'s
@@ -33,8 +37,8 @@ pub struct ModuleStatus {
     /// The module's git commit, reported by the engine (`module_list`'s
     /// `git_commit`). Empty when missing or null.
     pub git_commit: String,
-    /// The module's authority gate level (0=user, 1=mod, 2=admin, 3=owner),
-    /// from its manifest.
+    /// The module's authority gate level (0=user, 1=sponsor, 2=mod, 3=admin,
+    /// 4=owner), from its manifest.
     pub authority: u32,
     /// How much score a user must spend for the module to run on their
     /// message, from its manifest. 0 = free.
@@ -47,6 +51,28 @@ pub struct ModuleStatus {
     /// the module does not advertise one; an invalid value falls back to the
     /// built-in platform colour.
     pub color: String,
+}
+
+/// One authority gate tier reported by the engine's `engine_info` query. The
+/// engine owns the names and numeric values (user=0 … owner=4); an older engine
+/// that does not report them falls back to [`default_authority_tiers`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthorityTier {
+    pub name: String,
+    pub value: u32,
+}
+
+/// The built-in authority tiers, used until a new engine reports its own list
+/// and whenever an older engine omits it.
+pub fn default_authority_tiers() -> Vec<AuthorityTier> {
+    ["user", "sponsor", "mod", "admin", "owner"]
+        .iter()
+        .enumerate()
+        .map(|(value, name)| AuthorityTier {
+            name: (*name).to_string(),
+            value: value as u32,
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, Default)]
@@ -363,6 +389,13 @@ pub struct GlobalStats {
     /// the engine is forgotten).
     pub engine_version: String,
     pub engine_git_commit: String,
+    /// Authority gate tiers from `engine_info.authority_tiers` (name + numeric
+    /// value). Defaults to the built-in user/sponsor/mod/admin/owner list.
+    pub authority_tiers: Vec<AuthorityTier>,
+    /// Approximate resident memory of the TUI-managed engine process group,
+    /// sampled from `ps`. `None` when the engine is not managed by this TUI or
+    /// before the first sample lands.
+    pub engine_ram_bytes: Option<u64>,
     /// The operator removed the engine from this TUI (`Action::RemoveEngine`).
     ///
     /// NOT the same as `connected: false`, and it has to be a separate fact: a
@@ -473,6 +506,8 @@ impl Default for GlobalStats {
             engine_status: "disconnected".to_string(),
             engine_version: String::new(),
             engine_git_commit: String::new(),
+            authority_tiers: default_authority_tiers(),
+            engine_ram_bytes: None,
             engine_removed: false,
             module_entries: Vec::new(),
             modules_configured: 0,
@@ -612,6 +647,24 @@ pub fn update_stats_from_query(stats: &mut GlobalStats, query_id: &str, result: 
                     .and_then(|x| x.as_str())
                     .unwrap_or("")
                     .to_string();
+                // A new engine reports the authority ladder it compares
+                // against. An old engine omits it, so fall back to the built-in
+                // list rather than leaving the permissions popup empty.
+                let tiers: Vec<AuthorityTier> = v
+                    .get("authority_tiers")
+                    .and_then(|x| x.as_array())
+                    .map(|rows| {
+                        rows.iter()
+                            .filter_map(|row| {
+                                let name = row.get("name")?.as_str()?.to_string();
+                                let value = row.get("value")?.as_u64()? as u32;
+                                Some(AuthorityTier { name, value })
+                            })
+                            .collect()
+                    })
+                    .filter(|tiers: &Vec<AuthorityTier>| !tiers.is_empty())
+                    .unwrap_or_else(default_authority_tiers);
+                stats.authority_tiers = tiers;
             }
         }
         return;
@@ -900,10 +953,11 @@ pub fn update_stats_from_query(stats: &mut GlobalStats, query_id: &str, result: 
                         let config_complete = row.get("config_complete").and_then(|v| v.as_bool()).unwrap_or(false);
                         let alive = row.get("alive").and_then(|v| v.as_bool()).unwrap_or(true);
                         let avg_ms = row.get("avg_ms").and_then(|v| v.as_f64()).map(|f| f as f32);
+                        let ram_bytes = row.get("ram_bytes").and_then(|v| v.as_u64());
                         let autostart = row.get("autostart").and_then(|v| v.as_bool()).unwrap_or(false);
                         let version = row.get("version").and_then(|v| v.as_str()).unwrap_or("").to_string();
                         let git_commit = row.get("git_commit").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                        let authority = row.get("authority").and_then(|v| v.as_u64()).map(|x| x as u32).unwrap_or(1);
+                        let authority = row.get("authority").and_then(|v| v.as_u64()).map(|x| x as u32).unwrap_or(2);
                         let price = row.get("price").and_then(|v| v.as_u64()).map(|x| x as u32).unwrap_or(0);
                         let min_rank = row.get("min_rank").and_then(|v| v.as_f64()).map(|x| x as f32).unwrap_or(0.0);
                         let color = row.get("color").and_then(|v| v.as_str()).unwrap_or("").to_string();
@@ -918,6 +972,7 @@ pub fn update_stats_from_query(stats: &mut GlobalStats, query_id: &str, result: 
                             config_complete,
                             alive,
                             avg_ms,
+                            ram_bytes,
                             autostart,
                             version,
                             git_commit,
@@ -1549,6 +1604,38 @@ mod tests {
         assert_eq!(stats.engine_git_commit, "abc1234");
     }
 
+    #[test]
+    fn engine_info_parses_authority_tiers_and_falls_back_for_old_engines() {
+        let result = |blob: &str| DatabaseQueryResult {
+            query_id: "engine_info".to_string(),
+            success: true,
+            error: String::new(),
+            result_blob: blob.as_bytes().to_vec(),
+        };
+        let mut stats = GlobalStats::default();
+        update_stats_from_query(
+            &mut stats,
+            "engine_info",
+            &result(r#"{"authority_tiers":[{"name":"guest","value":0},{"name":"boss","value":9}]}"#),
+        );
+        assert_eq!(
+            stats.authority_tiers,
+            vec![
+                AuthorityTier { name: "guest".into(), value: 0 },
+                AuthorityTier { name: "boss".into(), value: 9 },
+            ]
+        );
+
+        // An old engine omits the key: restore the built-in list rather than
+        // leaving the custom one from a previous connection.
+        update_stats_from_query(&mut stats, "engine_info", &result(r#"{"version":"0.0.1"}"#));
+        assert_eq!(stats.authority_tiers, default_authority_tiers());
+        assert_eq!(
+            stats.authority_tiers.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
+            vec!["user", "sponsor", "mod", "admin", "owner"]
+        );
+    }
+
     fn db_status_result(blob: &str) -> DatabaseQueryResult {
         DatabaseQueryResult {
             query_id: "db_status".to_string(),
@@ -1829,6 +1916,7 @@ mod tests {
                 config_complete: true,
                 alive: true,
                 avg_ms: None,
+                ram_bytes: None,
                 autostart: false,
                 version: String::new(),
                 git_commit: String::new(),
@@ -2017,6 +2105,24 @@ mod tests {
         let payload: serde_json::Value = serde_json::from_str(&all[0].1).unwrap();
         assert_eq!(payload["window_secs"], serde_json::json!(0));
         assert_eq!(payload["columns"], serde_json::json!(240));
+    }
+
+    #[test]
+    fn module_list_reads_the_self_reported_ram() {
+        let mut stats = GlobalStats::default();
+        let envelope = serde_json::json!([
+            {"name": "twitch-adapter", "ram_bytes": 536870912u64},
+            {"name": "remote-adapter", "ram_bytes": null},
+            {"name": "legacy-adapter"}
+        ]);
+        update_stats_from_query(
+            &mut stats,
+            "module_list",
+            &userdb_result("module_list", true, "", &envelope),
+        );
+        assert_eq!(stats.module_entries[0].ram_bytes, Some(536_870_912));
+        assert_eq!(stats.module_entries[1].ram_bytes, None);
+        assert_eq!(stats.module_entries[2].ram_bytes, None);
     }
 
     #[test]

@@ -142,6 +142,121 @@ pub fn current() -> &'static Paths {
     })
 }
 
+/// The user-owned data root (`~/.cockatiel`, or `COCKATIEL_DATA_DIR`). Config,
+/// rank charts and per-module runtime state live here so install directories
+/// can be replaced without losing operator data.
+pub fn user_data_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("COCKATIEL_DATA_DIR") {
+        return PathBuf::from(dir);
+    }
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    home.join(".cockatiel")
+}
+
+/// Per-module runtime data root. A module update may replace the install
+/// directory; this directory is never part of the release artifact.
+pub fn module_data_dir(name: &str) -> PathBuf {
+    user_data_dir().join("modules").join(name)
+}
+
+/// Resolve a module-owned file for READING: prefer the runtime data dir, and
+/// only when that file does not exist fall back to the install directory. The
+/// install copy is never written through this resolver, so an install can be
+/// replaced without losing operator data. When neither exists the data-dir
+/// path is returned (the place a new file belongs).
+pub fn module_file(name: &str, install_dir: &Path, file: &str) -> PathBuf {
+    resolve_module_file_for(&module_data_dir(name), install_dir, file)
+}
+
+/// The explicit-data-dir form of [`module_file`], used by the config editor and
+/// by tests that must not touch the process-global data root.
+pub fn resolve_module_file_for(data_dir: &Path, install_dir: &Path, file: &str) -> PathBuf {
+    let data = data_dir.join(file);
+    if data.exists() {
+        return data;
+    }
+    let installed = install_dir.join(file);
+    if installed.exists() {
+        return installed;
+    }
+    data
+}
+
+/// Prepare a module's runtime data dir before launch: create it, then copy the
+/// install directory's `.env` and top-level `*.json` files that are not already
+/// present. The manifest (`cockatiel_module_info.json`) is install metadata, not
+/// runtime state, so it is skipped; source trees and build output are never
+/// copied. Existing data-dir files always win (never overwritten).
+pub fn prepare_module_data_dir(name: &str, install_dir: &Path) -> std::io::Result<PathBuf> {
+    let data_dir = module_data_dir(name);
+    prepare_module_data_dir_in(&data_dir, install_dir)?;
+    Ok(data_dir)
+}
+
+/// Make an interpreted module's source/assets reachable from its data-dir CWD
+/// without copying them. Config-like files are already copied by
+/// `prepare_module_data_dir`; everything else is linked back to the install
+/// directory so `cargo run` / `python3 <root_file>` keeps working while writes
+/// (clips, caches, bans, etc.) stay in the data dir. On platforms without
+/// symlink support the caller keeps the install cwd.
+pub fn link_module_runtime_files(data_dir: &Path, install_dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let Ok(entries) = std::fs::read_dir(install_dir) else {
+            return Ok(());
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if matches!(name_str.as_ref(), "cockatiel_module_info.json" | "target" | ".git")
+                || name_str == ".env"
+                || name_str.ends_with(".json")
+            {
+                continue;
+            }
+            let dst = data_dir.join(&name);
+            if dst.exists() {
+                continue;
+            }
+            let _ = symlink(entry.path(), &dst);
+        }
+    }
+    let _ = install_dir;
+    Ok(())
+}
+
+fn prepare_module_data_dir_in(data_dir: &Path, install_dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(data_dir)?;
+    let Ok(entries) = std::fs::read_dir(install_dir) else {
+        return Ok(());
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let file_name = entry.file_name();
+        let is_env = file_name == OsStr::new(".env");
+        let is_top_level_json = path
+            .extension()
+            .map(|ext| ext == OsStr::new("json"))
+            .unwrap_or(false);
+        let is_manifest = file_name == OsStr::new(crate::plugins::MANIFEST_FILENAME);
+        if !(is_env || (is_top_level_json && !is_manifest)) {
+            continue;
+        }
+        let dest = data_dir.join(&file_name);
+        if !dest.exists() {
+            std::fs::copy(&path, &dest)?;
+        }
+    }
+    Ok(())
+}
+
 /// The modules directory: the `--modules-dir` override when set, else the
 /// layout's default.
 pub fn modules_dir() -> PathBuf {
@@ -278,6 +393,81 @@ mod tests {
         // The installed flat layout beats both.
         std::fs::write(&flat, b"x").unwrap();
         assert_eq!(binary_in(&engine, "cockatiel-engine-rs"), Some(flat));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prepare_module_data_dir_copies_runtime_files_and_skips_the_manifest() {
+        let root = temp_root("ck-paths-prepare");
+        let install = root.join("install");
+        let data = root.join("data");
+        std::fs::create_dir_all(&install).unwrap();
+        std::fs::write(install.join(".env"), "TOKEN=secret\n").unwrap();
+        std::fs::write(install.join("config.json"), r#"{"port":1}"#).unwrap();
+        std::fs::write(install.join("layout.json"), "{}").unwrap();
+        std::fs::write(install.join(crate::plugins::MANIFEST_FILENAME), r#"{"name":"x"}"#).unwrap();
+        std::fs::write(install.join("notes.txt"), "not runtime state").unwrap();
+        std::fs::create_dir_all(install.join("src")).unwrap();
+        std::fs::write(install.join("src/main.rs"), "source").unwrap();
+
+        prepare_module_data_dir_in(&data, &install).unwrap();
+
+        assert_eq!(std::fs::read_to_string(data.join(".env")).unwrap(), "TOKEN=secret\n");
+        assert_eq!(std::fs::read_to_string(data.join("config.json")).unwrap(), r#"{"port":1}"#);
+        assert_eq!(std::fs::read_to_string(data.join("layout.json")).unwrap(), "{}");
+        assert!(!data.join(crate::plugins::MANIFEST_FILENAME).exists(), "manifest must not be copied");
+        assert!(!data.join("notes.txt").exists(), "non-json files are not runtime state");
+        assert!(!data.join("src").exists(), "source trees are never copied");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prepare_module_data_dir_never_overwrites_existing_values() {
+        let root = temp_root("ck-paths-prepare-keep");
+        let install = root.join("install");
+        let data = root.join("data");
+        std::fs::create_dir_all(&install).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(install.join(".env"), "TOKEN=new\n").unwrap();
+        std::fs::write(install.join("config.json"), r#"{"port":2}"#).unwrap();
+        std::fs::write(data.join(".env"), "TOKEN=operator\n").unwrap();
+        std::fs::write(data.join("config.json"), r#"{"port":9}"#).unwrap();
+
+        prepare_module_data_dir_in(&data, &install).unwrap();
+
+        assert_eq!(std::fs::read_to_string(data.join(".env")).unwrap(), "TOKEN=operator\n");
+        assert_eq!(std::fs::read_to_string(data.join("config.json")).unwrap(), r#"{"port":9}"#);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn module_file_prefers_data_dir_and_falls_back_to_install_read_only() {
+        let root = temp_root("ck-paths-resolve");
+        let install = root.join("install");
+        let data = root.join("data");
+        std::fs::create_dir_all(&install).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(install.join("config.json"), "{}").unwrap();
+
+        // Absent from the data dir -> read the install copy.
+        assert_eq!(
+            resolve_module_file_for(&data, &install, "config.json"),
+            install.join("config.json")
+        );
+        // Present in the data dir -> it always wins.
+        std::fs::write(data.join("config.json"), "{}").unwrap();
+        assert_eq!(
+            resolve_module_file_for(&data, &install, "config.json"),
+            data.join("config.json")
+        );
+        // Absent from both -> the data dir is the write target.
+        assert_eq!(
+            resolve_module_file_for(&data, &install, ".env"),
+            data.join(".env")
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }
