@@ -54,6 +54,10 @@ pub struct WsClient {
     pub event_tx: mpsc::UnboundedSender<WsEvent>,
     pub command_rx: mpsc::UnboundedReceiver<WsCommand>,
     pub stats: db::GlobalStats,
+    /// The last `GlobalStats` pushed to the UI. A poll that produces an
+    /// identical struct is not re-sent, so an idle stream stops deep-cloning
+    /// the whole user list every 2s.
+    pub last_sent_stats: Option<db::GlobalStats>,
     /// Queries fired each poll tick. Replaced by [`WsCommand::SetPollSet`] when
     /// the set of OPEN windows changes; starts as the always-on core set so the
     /// header/dashboard populate before the UI sends its first poll set.
@@ -102,6 +106,7 @@ impl WsClient {
             event_tx,
             command_rx,
             stats: db::GlobalStats::default(),
+            last_sent_stats: None,
             poll_set: db::core_queries(db::ChartTime::default(), 240).into_iter().map(|(k, v)| (k.to_string(), v)).collect(),
             parent_mode: false,
             stopped: Arc::new(AtomicBool::new(false)),
@@ -122,6 +127,7 @@ impl WsClient {
             event_tx,
             command_rx,
             stats: db::GlobalStats::default(),
+            last_sent_stats: None,
             poll_set: db::core_queries(db::ChartTime::default(), 240).into_iter().map(|(k, v)| (k.to_string(), v)).collect(),
             parent_mode: true,
             stopped: Arc::new(AtomicBool::new(false)),
@@ -131,6 +137,18 @@ impl WsClient {
     /// True once the TUI has told this client to stop for good.
     pub fn is_stopped(&self) -> bool {
         self.stopped.load(Ordering::SeqCst)
+    }
+
+    /// Send a `StatsUpdate` only when the stats actually changed since the last
+    /// one, so an idle poll does not deep-clone the whole `GlobalStats` (users,
+    /// leaderboard, chart, module list) every 2s. The equality check is a cheap
+    /// in-place walk; the clone happens only on a real change.
+    fn push_stats(&mut self) {
+        if self.last_sent_stats.as_ref() == Some(&self.stats) {
+            return;
+        }
+        self.last_sent_stats = Some(self.stats.clone());
+        let _ = self.event_tx.send(WsEvent::StatsUpdate(self.stats.clone()));
     }
 
     pub async fn run(&mut self) {
@@ -416,7 +434,7 @@ impl WsClient {
                                             query_id,
                                             result,
                                         });
-                                        let _ = self.event_tx.send(WsEvent::StatsUpdate(self.stats.clone()));
+                                        self.push_stats();
                                     }
                                     _ => {}
                                 }
@@ -522,7 +540,7 @@ impl WsClient {
                                             query_id,
                                             result,
                                         });
-                                        let _ = self.event_tx.send(WsEvent::StatsUpdate(self.stats.clone()));
+                                        self.push_stats();
                                     }
                                     Some(ModulePayload::Err(err)) => {
                                         let _ = self.event_tx.send(WsEvent::Log {

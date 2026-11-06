@@ -49,6 +49,7 @@ pub enum ViewType {
     StreamManager,
     UserManagement,
     Audit,
+    Timeline,
 }
 
 impl ViewType {
@@ -63,6 +64,7 @@ impl ViewType {
             ViewType::StreamManager,
             ViewType::UserManagement,
             ViewType::Audit,
+            ViewType::Timeline,
         ]
     }
 
@@ -86,6 +88,7 @@ impl ViewType {
             ViewType::StreamManager => "stream_manager",
             ViewType::UserManagement => "user_management",
             ViewType::Audit => "audit",
+            ViewType::Timeline => "timeline",
         }
     }
 
@@ -105,6 +108,7 @@ impl ViewType {
             ViewType::StreamManager => WindowId::StreamManager,
             ViewType::UserManagement => WindowId::UserManagement,
             ViewType::Audit => WindowId::Audit,
+            ViewType::Timeline => WindowId::Timeline,
         }
     }
 }
@@ -364,7 +368,7 @@ pub fn make_window(view: ViewType) -> Box<dyn Window> {
     }
     use crate::windows::{
         AuditWindow, ChartWindow, LogWindow, LogoWindow, ModulesWindow, PromptsWindow,
-        StreamManagerWindow, UserManagementWindow, UsersWindow,
+        StreamManagerWindow, TimelineWindow, UserManagementWindow, UsersWindow,
     };
     match view {
         ViewType::CockatielInfo => Box::new(LogoWindow),
@@ -376,6 +380,7 @@ pub fn make_window(view: ViewType) -> Box<dyn Window> {
         ViewType::StreamManager => Box::new(StreamManagerWindow::new()),
         ViewType::UserManagement => Box::new(UserManagementWindow::new()),
         ViewType::Audit => Box::new(AuditWindow::new()),
+        ViewType::Timeline => Box::new(TimelineWindow::new()),
     }
 }
 
@@ -524,6 +529,32 @@ impl LayoutTree {
             }
         }
         false
+    }
+
+    /// The link under a screen cell, if any. Checks every wrapped row of every
+    /// leaf's link (not just the first) so each row is clickable.
+    pub fn link_at(&self, x: u16, y: u16) -> Option<String> {
+        let mut stack: Vec<&Node> = vec![&self.root];
+        while let Some(node) = stack.pop() {
+            match node {
+                Node::Split(s) => {
+                    stack.push(&s.child_b);
+                    stack.push(&s.child_a);
+                }
+                Node::Leaf(l) => {
+                    for (rect, url) in l.content.window.pending_links() {
+                        if x >= rect.x
+                            && x < rect.x.saturating_add(rect.width)
+                            && y >= rect.y
+                            && y < rect.y.saturating_add(rect.height)
+                        {
+                            return Some(url);
+                        }
+                    }
+                }
+            }
+        }
+        None
     }
 
     /// The first clickable link any leaf's window exposes.

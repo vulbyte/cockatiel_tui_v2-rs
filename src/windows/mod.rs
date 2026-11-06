@@ -7,6 +7,7 @@ pub mod users;
 pub mod user_management;
 pub mod stream_manager;
 pub mod audit;
+pub mod timeline;
 pub mod hotkey_wrap;
 pub mod module_columns;
 
@@ -19,3 +20,4 @@ pub use users::UsersWindow;
 pub use user_management::UserManagementWindow;
 pub use stream_manager::StreamManagerWindow;
 pub use audit::AuditWindow;
+pub use timeline::TimelineWindow;

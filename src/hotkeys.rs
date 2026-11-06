@@ -53,6 +53,10 @@ pub enum Action {
     TimeWindow1h,
     TimeWindow6h,
     TimeWindow24h,
+    /// The `5` key: enter the chart's custom time-window input mode. Not
+    /// dispatchable — it only carries a hint-bar label, and the chart window's
+    /// own `handle_key` does the actual work (it needs the live `GlobalStats`).
+    TimeWindowCustom,
     ZoomIn,
     ZoomOut,
     TogglePlatform,
@@ -264,6 +268,7 @@ fn parse_action(s: &str) -> Action {
         "TimeWindow1h" => Action::TimeWindow1h,
         "TimeWindow6h" => Action::TimeWindow6h,
         "TimeWindow24h" => Action::TimeWindow24h,
+        "TimeWindowCustom" => Action::TimeWindowCustom,
         "ZoomIn" => Action::ZoomIn,
         "ZoomOut" => Action::ZoomOut,
         "TogglePlatform" => Action::TogglePlatform,
@@ -411,6 +416,7 @@ pub fn action_label(action: &Action) -> &'static str {
         Action::TimeWindow1h => "1h",
         Action::TimeWindow6h => "6h",
         Action::TimeWindow24h => "24h",
+        Action::TimeWindowCustom => "custom",
         Action::ZoomIn => "zoom-in",
         Action::ZoomOut => "zoom-out",
         Action::TogglePlatform => "toggle",
@@ -717,6 +723,7 @@ pub fn default_hotkeys() -> HotkeyConfig {
     chart_actions.insert(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::empty()), Action::TimeWindow1h);
     chart_actions.insert(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::empty()), Action::TimeWindow6h);
     chart_actions.insert(KeyEvent::new(KeyCode::Char('4'), KeyModifiers::empty()), Action::TimeWindow24h);
+    chart_actions.insert(KeyEvent::new(KeyCode::Char('5'), KeyModifiers::empty()), Action::TimeWindowCustom);
     chart_actions.insert(KeyEvent::new(KeyCode::Char('+'), KeyModifiers::empty()), Action::ZoomIn);
     chart_actions.insert(KeyEvent::new(KeyCode::Char('-'), KeyModifiers::empty()), Action::ZoomOut);
     chart_actions.insert(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()), Action::TogglePlatform);

@@ -7,7 +7,7 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph, Widget};
 
 use crate::app::Window;
 use crate::colors::ColorConfig;
-use crate::db::{GlobalStats, UserSummary};
+use crate::db::{ActivityBucket, ActivitySeries, ChartTime, GlobalStats, UserSummary};
 use crate::hotkeys::{Action, HotkeyConfig};
 
 /// The detached "user management" window: a fuzzy search bar at the top, a
@@ -45,7 +45,26 @@ pub struct UserManagementWindow {
     /// in [`UserManagementWindow::open_menu`]. The permissions sub-menu keeps
     /// sponsor/owner and rewrites moderator/admin.
     menu_roles: (bool, bool, bool, bool),
+    /// The open activity drill-down panel (opened by Enter on a user).
+    drilldown: Option<DrilldownState>,
 }
+
+/// The activity drill-down panel: which user it is for and the selected time
+/// window (cycled with `[` / `]`).
+#[derive(Debug, Clone)]
+struct DrilldownState {
+    uuid7: String,
+    username: String,
+    window: ChartTime,
+}
+
+/// The time windows the activity drill-down cycles among.
+const ACTIVITY_WINDOWS: &[ChartTime] = &[
+    ChartTime::Secs(30 * 24 * 3600),
+    ChartTime::Secs(90 * 24 * 3600),
+    ChartTime::Secs(365 * 24 * 3600),
+    ChartTime::All,
+];
 
 /// The user-management modal. The `Menu` lists the per-user actions; the
 /// `AdjustScore` arm is the small signed-integer editor opened by `s`; the two
@@ -330,6 +349,7 @@ impl UserManagementWindow {
             link_source_merged: false,
             menu_channels: Vec::new(),
             menu_roles: (false, false, false, false),
+            drilldown: None,
         }
     }
 
@@ -1274,6 +1294,34 @@ pub(crate) fn delete_query(uuid7: &str) -> Action {
     Action::UserQuery("userdb_delete_user".to_string(), payload.to_string())
 }
 
+/// The engine virtual query that returns a user's time-bucketed activity
+/// drill-down (series + ban/timeout events). Fetched on demand when the
+/// operator opens the drill-down or cycles its window.
+pub(crate) const ACTIVITY_QUERY_ID: &str = "user_activity";
+
+/// Build the one-shot activity query. `columns` is the chart's column count
+/// (fixed default 240; the engine clamps to 1..=2000).
+pub(crate) fn activity_query(uuid7: &str, window: ChartTime) -> Action {
+    let payload = serde_json::json!({
+        "uuid7": uuid7,
+        "window_secs": window.window_secs(),
+        "columns": 240,
+    });
+    Action::UserQuery(ACTIVITY_QUERY_ID.to_string(), payload.to_string())
+}
+
+/// Cycle the activity window backward (`[`).
+fn activity_prev(window: ChartTime) -> ChartTime {
+    let i = ACTIVITY_WINDOWS.iter().position(|w| *w == window).unwrap_or(0);
+    ACTIVITY_WINDOWS[(i + ACTIVITY_WINDOWS.len() - 1) % ACTIVITY_WINDOWS.len()]
+}
+
+/// Cycle the activity window forward (`]`).
+fn activity_next(window: ChartTime) -> ChartTime {
+    let i = ACTIVITY_WINDOWS.iter().position(|w| *w == window).unwrap_or(0);
+    ACTIVITY_WINDOWS[(i + 1) % ACTIVITY_WINDOWS.len()]
+}
+
 /// The fuzzy match score for a user: the best score across the cockatiel
 /// username, the display identity and every channel identity.
 pub(crate) fn fuzzy_match_user(query: &str, user: &UserSummary) -> usize {
@@ -1363,6 +1411,226 @@ fn truncate(s: &str, n: usize) -> String {
         out.push('…');
         out
     }
+}
+
+/// The metric order of the activity chart's stacked bars, bottom → top.
+const ACTIVITY_METRICS: [&str; 6] = [
+    "messages",
+    "commands",
+    "score",
+    "commendations",
+    "reprimands",
+    "donations",
+];
+
+fn metric_color(metric: usize) -> Color {
+    match metric {
+        0 => Color::Cyan,
+        1 => Color::Magenta,
+        2 => Color::Yellow,
+        3 => Color::Green,
+        4 => Color::Red,
+        _ => Color::Blue,
+    }
+}
+
+fn metric_value(bucket: &ActivityBucket, metric: usize) -> i64 {
+    match metric {
+        0 => bucket.messages,
+        1 => bucket.commands,
+        2 => bucket.score,
+        3 => bucket.commendations,
+        4 => bucket.reprimands,
+        _ => bucket.donations,
+    }
+}
+
+/// The metric owning the vertical position `position` (units above the
+/// baseline), accumulating bottom → top through the fixed metric order.
+fn metric_at_position(col: &[i64; 6], position: f32) -> Option<usize> {
+    let mut cumulative = 0f32;
+    for (i, v) in col.iter().enumerate() {
+        if *v <= 0 {
+            continue;
+        }
+        cumulative += *v as f32;
+        if position <= cumulative {
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// Map every activity bucket into a display column, exactly like the message
+/// chart: `(bucket - window_start_ms) / bucket_ms`, binned proportionally when
+/// the engine returns more buckets than columns.
+fn activity_columns(series: &ActivitySeries, width: usize) -> Vec<[i64; 6]> {
+    let mut cols = vec![[0i64; 6]; width];
+    if width == 0 {
+        return cols;
+    }
+    let add = |cols: &mut [[i64; 6]], col: usize, bucket: &ActivityBucket| {
+        if col >= cols.len() {
+            return;
+        }
+        for (m, slot) in cols[col].iter_mut().enumerate() {
+            *slot = slot.saturating_add(metric_value(bucket, m));
+        }
+    };
+
+    let domain_valid =
+        series.bucket_ms > 0 && series.window_end_ms > series.window_start_ms;
+    if domain_valid {
+        let bucket_ms = series.bucket_ms as u64;
+        let start = series.window_start_ms;
+        let span = (series.window_end_ms - series.window_start_ms) as u64;
+        let total_buckets = span.div_ceil(bucket_ms);
+        for bucket in &series.series {
+            if bucket.bucket < start {
+                continue;
+            }
+            let index = (bucket.bucket - start) as u64 / bucket_ms;
+            if index >= total_buckets {
+                continue;
+            }
+            let col = if total_buckets > width as u64 {
+                (index.saturating_mul(width as u64) / total_buckets) as usize
+            } else {
+                index as usize
+            };
+            add(&mut cols, col, bucket);
+        }
+    } else {
+        let n = series.series.len();
+        for (i, bucket) in series.series.iter().enumerate() {
+            let col = if n > width { i.saturating_mul(width) / n } else { i };
+            add(&mut cols, col, bucket);
+        }
+    }
+    cols
+}
+
+/// Epoch milliseconds as a date (`2024-01-02`), or empty when missing/zero.
+fn fmt_date(ms: i64) -> String {
+    if ms <= 0 {
+        return String::new();
+    }
+    match chrono::DateTime::from_timestamp_millis(ms) {
+        Some(dt) => dt.with_timezone(&chrono::Local).format("%Y-%m-%d").to_string(),
+        None => String::new(),
+    }
+}
+
+/// The stacked-bar chart body for `series`, `height` rows tall.
+fn activity_bars(series: &ActivitySeries, width: usize, height: usize) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    if width == 0 || height == 0 {
+        return lines;
+    }
+    let cols = activity_columns(series, width);
+    let max_total = cols
+        .iter()
+        .map(|c| c.iter().sum::<i64>())
+        .max()
+        .unwrap_or(0)
+        .max(1) as f32;
+
+    for row in 0..height {
+        let position = (height - row) as f32 - 0.5;
+        let position = position / height as f32 * max_total;
+        let mut spans = vec![Span::styled("  ", Style::default())];
+        for col in &cols {
+            let total: i64 = col.iter().sum();
+            if total <= 0 || (total as f32) < position {
+                spans.push(Span::styled(" ", Style::default()));
+                continue;
+            }
+            match metric_at_position(col, position) {
+                Some(m) => spans.push(Span::styled("█", Style::default().fg(metric_color(m)))),
+                None => spans.push(Span::styled(" ", Style::default())),
+            }
+        }
+        lines.push(Line::from(spans));
+    }
+    lines
+}
+
+/// Build the whole drill-down body: a legend, the chart, the x-axis and the
+/// ban/timeout point events.
+fn activity_lines(
+    area: Rect,
+    d: &DrilldownState,
+    stats: &GlobalStats,
+) -> Vec<Line<'static>> {
+    let mut lines: Vec<Line<'static>> = Vec::new();
+
+    let loaded = stats.activity_for.as_deref() == Some(d.uuid7.as_str())
+        && stats.activity.is_some();
+    let Some(series) = stats.activity.as_ref().filter(|_| loaded) else {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "  loading activity…",
+            Style::default().fg(Color::DarkGray),
+        )));
+        return lines;
+    };
+
+    // Legend.
+    let mut legend = vec![Span::styled("  ", Style::default())];
+    for (i, name) in ACTIVITY_METRICS.iter().enumerate() {
+        legend.push(Span::styled("█", Style::default().fg(metric_color(i))));
+        legend.push(Span::styled(format!("{} ", name), Style::default().fg(Color::DarkGray)));
+    }
+    lines.push(Line::from(legend));
+
+    if series.series.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "  no activity in this window",
+            Style::default().fg(Color::DarkGray),
+        )));
+        return lines;
+    }
+
+    let chart_width = area.width.saturating_sub(4) as usize;
+    // Leave a row for the axis and one per point event (capped so a long ban
+    // list cannot push the chart off screen).
+    let event_rows = (series.bans.len() + series.timeouts.len()).min(8) as u16;
+    let chart_height = area
+        .height
+        .saturating_sub(1)
+        .saturating_sub(event_rows)
+        .saturating_sub(1) as usize;
+    if chart_height > 0 && chart_width > 0 {
+        lines.extend(activity_bars(series, chart_width, chart_height));
+        let mut axis = vec![Span::styled("  └", Style::default().fg(Color::DarkGray))];
+        axis.push(Span::styled(
+            "─".repeat(chart_width.saturating_sub(1)),
+            Style::default().fg(Color::DarkGray),
+        ));
+        lines.push(Line::from(axis));
+    }
+
+    for ban in &series.bans {
+        let mut text = format!(
+            "  ban {} → {}",
+            fmt_date(ban.banned_at),
+            if ban.reason.is_empty() { "(no reason)" } else { ban.reason.as_str() }
+        );
+        if ban.unbanned_at > 0 {
+            text.push_str(&format!("  (unbanned {})", fmt_date(ban.unbanned_at)));
+        }
+        lines.push(Line::from(Span::styled(text, Style::default().fg(Color::LightRed))));
+    }
+    for timeout in &series.timeouts {
+        let text = format!(
+            "  timeout {}s → {}",
+            timeout.duration_secs,
+            if timeout.reason.is_empty() { "(no reason)" } else { timeout.reason.as_str() }
+        );
+        lines.push(Line::from(Span::styled(text, Style::default().fg(Color::Yellow))));
+    }
+
+    lines
 }
 
 /// Draw the modal over `area`. A no-op when no dialog is open.
@@ -1827,6 +2095,73 @@ fn render_permissions(perm: &PermissionsState, area: Rect, buf: &mut Buffer, col
     draw_modal(" permissions ", &lines, area, buf, colors, 60);
 }
 
+impl UserManagementWindow {
+    /// Draw the activity drill-down panel (the chart body, axis and the
+    /// ban/timeout point events). Reached only while `self.drilldown` is `Some`.
+    fn render_drilldown(
+        &mut self,
+        area: Rect,
+        buf: &mut Buffer,
+        is_active: bool,
+        stats: &GlobalStats,
+        colors: &ColorConfig,
+    ) {
+        let border_color = if is_active {
+            colors.active_border_color("user management")
+        } else {
+            colors.border_color("inactive")
+        };
+        let d = self.drilldown.as_ref().unwrap();
+        let block = Block::default()
+            .title(format!(" {} activity [{}] ", d.username, d.window.short_label()))
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(border_color));
+        let inner = area.inner(Margin {
+            horizontal: 1,
+            vertical: 1,
+        });
+
+        let hotkey_text = "nav:[[ ] [ ]] back:[esc]".to_string();
+        let bar = crate::windows::hotkey_wrap::layout(
+            &[(hotkey_text, Style::default().fg(Color::DarkGray))],
+            area,
+            inner,
+        );
+        let content = bar.content;
+
+        let lines = activity_lines(content, d, stats);
+        Paragraph::new(lines).render(content, buf);
+
+        block.render(area, buf);
+        Paragraph::new(bar.lines).render(bar.area, buf);
+    }
+
+    /// Handle keys while the drill-down is open. Re-sets `self.drilldown` on
+    /// every key except Esc (which leaves it). `[` / `]` cycle the window and
+    /// re-fetch.
+    fn drilldown_key(&mut self, mut d: DrilldownState, key: KeyEvent) -> Option<Action> {
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => Some(Action::Noop),
+            KeyCode::Char('[') => {
+                d.window = activity_prev(d.window);
+                let action = activity_query(&d.uuid7, d.window);
+                self.drilldown = Some(d);
+                Some(action)
+            }
+            KeyCode::Char(']') => {
+                d.window = activity_next(d.window);
+                let action = activity_query(&d.uuid7, d.window);
+                self.drilldown = Some(d);
+                Some(action)
+            }
+            _ => {
+                self.drilldown = Some(d);
+                Some(Action::Noop)
+            }
+        }
+    }
+}
+
 impl Window for UserManagementWindow {
     fn render(
         &mut self,
@@ -1838,6 +2173,10 @@ impl Window for UserManagementWindow {
         _hotkeys: &HotkeyConfig,
         _prompts: &[crate::app::PendingPrompt],
     ) {
+        if self.drilldown.is_some() {
+            self.render_drilldown(area, buf, is_active, stats, colors);
+            return;
+        }
         let list = self.filtered_users(&stats.users);
         self.clamp_selection(list.len());
 
@@ -1881,7 +2220,7 @@ impl Window for UserManagementWindow {
             Some(UserDialog::Permissions(_)) => {
                 "pick:[up|down|1|2|3]  apply:[enter]  back:[esc]".to_string()
             }
-            None => "nav:[j|k|g|G]  search:[/]  select:[enter]  quit:[q|esc]".to_string(),
+            None => "nav:[j|k|g|G]  search:[/]  activity:[enter]  menu:[a]  quit:[q|esc]".to_string(),
         };
         let bar = crate::windows::hotkey_wrap::layout(
             &[(hints, Style::default().fg(Color::DarkGray))],
@@ -2032,6 +2371,10 @@ impl Window for UserManagementWindow {
             return self.filter_key(key);
         }
 
+        if let Some(d) = self.drilldown.take() {
+            return self.drilldown_key(d, key);
+        }
+
         let list = self.filtered_users(&stats.users);
         self.clamp_selection(list.len());
 
@@ -2069,8 +2412,22 @@ impl Window for UserManagementWindow {
                 self.selected = 0;
                 Some(Action::Noop)
             }
-            KeyCode::Enter => {
+            KeyCode::Char('a') => {
                 self.open_menu(stats);
+                Some(Action::Noop)
+            }
+            KeyCode::Enter => {
+                // Open the activity drill-down for the selected user (and fetch
+                // it on demand).
+                if let Some(user) = list.get(self.selected) {
+                    let window = ACTIVITY_WINDOWS[0];
+                    self.drilldown = Some(DrilldownState {
+                        uuid7: user.uuid7.clone(),
+                        username: user.username.clone(),
+                        window,
+                    });
+                    return Some(activity_query(&user.uuid7, window));
+                }
                 Some(Action::Noop)
             }
             _ => None,
@@ -2167,18 +2524,12 @@ mod tests {
     }
 
     #[test]
-    fn enter_opens_the_action_menu_for_the_selected_user() {
+    fn a_opens_the_action_menu_for_the_selected_user() {
         let mut w = UserManagementWindow::new();
         let mut stats = stats_with_users();
 
         w.handle_key(key('j'), &mut stats);
-        assert_eq!(
-            w.handle_key(
-                KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()),
-                &mut stats
-            ),
-            Some(Action::Noop)
-        );
+        assert_eq!(w.handle_key(key('a'), &mut stats), Some(Action::Noop));
         assert!(w.in_dialog());
         assert_eq!(
             w.dialog,
@@ -2187,6 +2538,51 @@ mod tests {
                 username: "bob".to_string()
             })
         );
+    }
+
+    #[test]
+    fn enter_opens_the_activity_drilldown_and_fetches_it() {
+        let mut w = UserManagementWindow::new();
+        let mut stats = stats_with_users();
+
+        let action = w
+            .handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()), &mut stats)
+            .unwrap();
+        match action {
+            Action::UserQuery(id, payload) => {
+                assert_eq!(id, "user_activity");
+                let v: serde_json::Value = serde_json::from_str(&payload).unwrap();
+                assert_eq!(v["uuid7"], "u1");
+                assert_eq!(v["window_secs"], serde_json::json!(30 * 24 * 3600));
+                assert_eq!(v["columns"], 240);
+            }
+            other => panic!("expected activity UserQuery, got {:?}", other),
+        }
+        assert!(w.drilldown.is_some());
+        assert!(!w.in_dialog(), "the drill-down is not a dialog");
+    }
+
+    #[test]
+    fn drilldown_brackets_cycle_the_window_and_esc_leaves() {
+        let mut w = UserManagementWindow::new();
+        let mut stats = stats_with_users();
+        // Open the drill-down (Enter) and drop the first fetch.
+        w.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()), &mut stats);
+
+        let action = w.handle_key(key(']'), &mut stats).unwrap();
+        match action {
+            Action::UserQuery(_, payload) => {
+                let v: serde_json::Value = serde_json::from_str(&payload).unwrap();
+                assert_eq!(v["window_secs"], serde_json::json!(90 * 24 * 3600));
+            }
+            other => panic!("expected activity UserQuery, got {:?}", other),
+        }
+        // Esc leaves the drill-down.
+        assert_eq!(
+            w.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::empty()), &mut stats),
+            Some(Action::Noop)
+        );
+        assert!(w.drilldown.is_none());
     }
 
     #[test]
@@ -2339,10 +2735,7 @@ mod tests {
         let mut stats = stats_with_users();
 
         // Open the menu on alice (u1, score 60), then request -5.
-        w.handle_key(
-            KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()),
-            &mut stats,
-        );
+        w.handle_key(key('a'), &mut stats);
         assert_eq!(w.dialog_key(key('s')), Some(Action::Noop));
         assert_eq!(w.dialog_key(key('-')), Some(Action::Noop));
         assert_eq!(w.dialog_key(key('5')), Some(Action::Noop));
@@ -2384,14 +2777,8 @@ mod tests {
         let mut w = UserManagementWindow::new();
         let mut stats = stats_with_users();
 
-        // Enter opens the action menu on the first user (alice).
-        assert_eq!(
-            w.handle_key(
-                KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()),
-                &mut stats
-            ),
-            Some(Action::Noop)
-        );
+        // `a` opens the action menu on the first user (alice).
+        assert_eq!(w.handle_key(key('a'), &mut stats), Some(Action::Noop));
         assert_eq!(
             w.link_candidates
                 .iter()
@@ -2876,7 +3263,7 @@ mod tests {
         let enter = || KeyEvent::new(KeyCode::Enter, KeyModifiers::empty());
 
         // open_menu captures the roles.
-        w.handle_key(enter(), &mut stats);
+        w.handle_key(key('a'), &mut stats);
         assert_eq!(w.menu_roles, (true, false, false, true));
 
         // `p` opens the permissions sub-menu; default choice is mod.
@@ -2900,7 +3287,7 @@ mod tests {
         assert!(!w.in_dialog());
 
         // `2` promotes to admin (mod cleared, admin set).
-        w.handle_key(enter(), &mut stats);
+        w.handle_key(key('a'), &mut stats);
         assert_eq!(w.dialog_key(key('p')), Some(Action::Noop));
         match w.dialog_key(key('2')).unwrap() {
             Action::UserQuery(_, payload) => {
@@ -2913,7 +3300,7 @@ mod tests {
         }
 
         // `3` demotes (both mod + admin cleared).
-        w.handle_key(enter(), &mut stats);
+        w.handle_key(key('a'), &mut stats);
         assert_eq!(w.dialog_key(key('p')), Some(Action::Noop));
         match w.dialog_key(key('3')).unwrap() {
             Action::UserQuery(_, payload) => {

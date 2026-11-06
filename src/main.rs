@@ -228,6 +228,7 @@ fn detached_view(name: &str) -> crate::bsp::ViewType {
         "stream_manager" => ViewType::StreamManager,
         "user_management" => ViewType::UserManagement,
         "audit" => ViewType::Audit,
+        "timeline" => ViewType::Timeline,
         "logo" => ViewType::CockatielInfo,
         _ => ViewType::CockatielInfo,
     }
@@ -364,6 +365,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let position = plugin.manifest.capabilities.clone();
             supervisor::register_module(&plugin.manifest.name, &position, 100);
             supervisor::add_to_ordering(&plugin.manifest.name, &position, 100);
+            // Prepare every module's data dir now, not just when it is first
+            // launched. The engine may have created a connection-only
+            // config.json already; this merges in the module's real
+            // `module_specific` defaults for all modules.
+            let _ = crate::paths::prepare_module_data_dir(
+                &plugin.manifest.name,
+                &plugin.directory,
+            );
         }
     }
 
@@ -878,25 +887,19 @@ async fn run_app(
     let (signal_quit_tx, mut signal_quit_rx) = mpsc::unbounded_channel::<()>();
     spawn_signal_quit_task(signal_quit_tx);
 
-    // Periodic redraw so time-driven UI (prompt countdown, module-error
-    // expiry, streaming logs, the PAUSED indicator's flash) updates even
-    // without input.
-    let mut redraw = tokio::time::interval(Duration::from_millis(100));
-    redraw.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Wall-clock epoch for the blink phase. The phase is derived from elapsed
+    // time in 100ms units instead of a counter advanced on a fixed 100ms
+    // ticker, so the draw loop can sleep until the NEXT time something
+    // time-driven is actually due (a blink phase flip, the watchdog, an RSS
+    // refresh, an expiring prompt) rather than waking every 100ms to build a
+    // frame that hasn't changed. `pause_flash_on` / `prompt_flash_on` stay
+    // pure functions of the tick value, so the phase is always correct at
+    // whatever wall-clock time we happen to draw.
+    let tick_epoch = Instant::now();
 
-    // Blink phase counter for the PAUSED indicator. Advanced here — on the
-    // DRAW ticker, not the 2s engine poll — because a phase that only moved
-    // when db_status arrived would be a 2s stutter, not a flash. It rides the
-    // repaint tick: every tick ends in a `terminal.draw`, and ratatui's diff
-    // emits exactly the cells whose glyphs changed, so the phase flip needs
-    // neither a full repaint nor a ScreenShape change (see `AppState::
-    // pause_flash_on`). Held locally so an inbound StatsUpdate (which replaces
-    // the whole stats struct) cannot rewind the phase mid-blink.
-    let mut pause_flash_tick: u32 = 0;
-
-    // RSS sampling cadence. One `ps` scan every 2s, on the draw ticker, so the
-    // UI never runs a scan per frame; `None` makes the first tick sample
-    // immediately rather than waiting two seconds for the column to populate.
+    // RSS sampling cadence. One `ps` scan every 2s; `None` makes the first
+    // wake sample immediately rather than waiting two seconds for the column
+    // to populate.
     let mut last_rss_sample: Option<Instant> = None;
 
     // Autostart: fires ONCE on the first engine connect, launching autostart-tagged
@@ -916,6 +919,22 @@ async fn run_app(
     let mut last_poll_set: Vec<(String, String)> = Vec::new();
 
     loop {
+        // How long to sleep until the next time-driven work is due. Input/WS/
+        // log-wake events still interrupt the sleep; this is only the floor for
+        // the periodic housekeeping (blink phase flip, watchdog, RSS, prompt
+        // expiry). When nothing is due soon the loop blocks on events alone.
+        let wake_in = {
+            let now = Instant::now();
+            let tick = elapsed_tick(tick_epoch, now);
+            next_redraw_delay_ms(
+                state,
+                now,
+                tick,
+                last_rss_sample,
+                watchdog_last,
+                last_snapshot_push,
+            )
+        };
         tokio::select! {
             _ = signal_quit_rx.recv() => {
                 // SIGTERM/SIGINT received — return so main() runs the normal
@@ -938,34 +957,23 @@ async fn run_app(
                     ).await? {
                         return Ok(());
                     }
-                    // Credential entry just finished via the prompt subwindow.
-                    // Launch only once the engine's `set_credentials`
-                    // QueryResult confirms the save (pending_launch_confirmed)
-                    // — a failed save never launches the module.
-                    if state.pending_launch_confirmed {
-                        if let Some(name) = state.pending_launch.take() {
-                            state.pending_launch_confirmed = false;
-                            if !supervisor.contains_key(&name) {
-                                request_launch(
-                                    state,
-                                    &name,
-                                    supervisor,
-                                    &plugins,
-                                    port,
-                                    pin,
-                                    supervisor::LaunchMode::Prebuilt,
-                                );
-                            }
-                        }
-                    }
                 }
             }
             maybe_ws = ws_event_rx.recv() => {
                 if let Some(ev) = maybe_ws {
-                    // Autostart modules (the `A` marker) always launch on the
-                    // first engine connect — no toggle. The guard is `done`,
-                    // not a setting: fire once per TUI session.
-                    if matches!(ev, WsEvent::Connected) && !auto_start_done {
+                    // Autostart candidates (the `A` marker) are handled once
+                    // per TUI session; the guard is `done`, not a setting.
+                    handle_ws_event(ev, state, &ws_command_tx, &ws_broadcast_tx);
+                    while let Ok(ev) = ws_event_rx.try_recv() {
+                        handle_ws_event(ev, state, &ws_command_tx, &ws_broadcast_tx);
+                    }
+                    // Autostart waits for the first complete `module_list`
+                    // snapshot so it can respect `config_complete`: launching
+                    // before the engine has answered would start a module
+                    // whose required credentials are still missing. The
+                    // snapshot is also valid when empty (nothing configured),
+                    // where it still resumes the pipeline.
+                    if !auto_start_done && state.connected && state.stats.module_list_seen {
                         auto_start_done = true;
                         // Once per session, in the embedded TUI only: the
                         // support note rides the first connect alongside
@@ -979,10 +987,6 @@ async fn run_app(
                             pin,
                             &ws_command_tx,
                         ).await;
-                    }
-                    handle_ws_event(ev, state, &ws_command_tx, &ws_broadcast_tx);
-                    while let Ok(ev) = ws_event_rx.try_recv() {
-                        handle_ws_event(ev, state, &ws_command_tx, &ws_broadcast_tx);
                     }
                 }
             }
@@ -1069,12 +1073,19 @@ async fn run_app(
                     }
                 }
             }
-            _ = redraw.tick() => {
-                // Blink phase: advance before anything below can `continue`
-                // past the draw, so the flash keeps its cadence even while the
-                // watchdog is skipping disconnected frames.
-                state.stats.pause_flash_tick = pause_flash_tick;
-                pause_flash_tick = pause_flash_tick.wrapping_add(1);
+            _ = crate::app::log_wake().notified() => {
+                // New log lines arrived; fall through to drain + draw below.
+            }
+            _ = tokio::time::sleep(Duration::from_millis(wake_in)) => {
+                // A confirmed credential save is acted on here, on the periodic
+                // wake, not only when an input event happens to arrive.
+                apply_confirmed_launch(
+                    state,
+                    supervisor,
+                    &plugins,
+                    port,
+                    pin,
+                );
                 // Refresh the RAM column at most once every two seconds. The
                 // sample is one `ps` call for the whole supervisor; the map is
                 // copied onto the stats just before drawing (see below).
@@ -1088,7 +1099,7 @@ async fn run_app(
                 }
                 // Keep the engine poll set in step with the open views: the
                 // heavy per-window queries only run while their window is on
-                // screen. Sent only on change (cheap; the tick is 100ms).
+                // screen. Sent only on change (cheap).
                 let desired_poll_set = poll_set_for(state);
                 if desired_poll_set != last_poll_set {
                     last_poll_set = desired_poll_set.clone();
@@ -1325,8 +1336,10 @@ async fn run_app(
         // A window that moved or resized can leave stale cells behind, because
         // ratatui only repaints what differs from the previous frame. When the
         // screen's SHAPE changes -- a layout drag, entering/leaving the config
-        // editor, a focus change, a resize -- clear the terminal first so the
-        // frame is a full repaint. `force_full_redraw` is the manual Ctrl+L
+        // editor, a resize -- clear the terminal first so the frame is a full
+        // repaint. A focus change is NOT a shape change (it flips one border
+        // color and ratatui's diff repaints exactly those cells), so tabbing
+        // between panes never flashes. `force_full_redraw` is the manual Ctrl+L
         // escape hatch for any glitch this does not anticipate.
         // The renderers read RAM from `stats`, not from the sampled map, so
         // copy it across on every repaint (cheap: one small map clone).
@@ -1339,6 +1352,10 @@ async fn run_app(
             state.force_full_redraw = false;
         }
         last_shape = Some(shape);
+
+        // Publish the blink phase derived from wall-clock so the PAUSED /
+        // waiting-row / prompt markers render the correct phase for this frame.
+        state.stats.pause_flash_tick = elapsed_tick(tick_epoch, Instant::now());
 
         terminal.draw(|frame| {
             let size = frame.area();
@@ -1492,6 +1509,35 @@ fn handle_ws_event(
             }
             state.connected = false;
             state.stats.engine_status = "disconnected".to_string();
+            // Engine prompts are only answerable while the engine link is up.
+            // Drop the credential session (its prompts are tied to the same
+            // save round-trip) and every non-local prompt, while leaving the
+            // TUI-local confirmations (e.g. "disable autostart?") intact —
+            // those are resolved by the TUI and never sent to the engine.
+            let before = state.pending_prompt.len();
+            if state.credential_session.is_some() {
+                cancel_credential_session(state);
+            }
+            state
+                .pending_prompt
+                .retain(|p| prompt_is_local(&p.prompt.prompt_id_uuid7));
+            let removed = before.saturating_sub(state.pending_prompt.len());
+            if state.pending_prompt.is_empty() {
+                state.selected_prompt = 0;
+            } else {
+                state.selected_prompt = state
+                    .selected_prompt
+                    .min(state.pending_prompt.len() - 1);
+            }
+            if removed > 0 {
+                supervisor_log(
+                    state,
+                    format!(
+                        "[supervisor] engine disconnected — cleared {} stale prompt(s)",
+                        removed
+                    ),
+                );
+            }
         }
         WsEvent::Log { source, message, event_type } => {
             crate::app::push_log_global(crate::windows::log::LogEntry {
@@ -1540,11 +1586,26 @@ fn handle_ws_event(
             } else {
                 30
             };
+            let title = prompt_title(&prompt);
+            // Selecting the newest prompt makes an arriving question
+            // discoverable, but only when it cannot interrupt typing in the
+            // currently selected free-text prompt. Focus itself is never
+            // stolen here: a pane the operator is not in stays where it is.
+            let keep_typing = state.active_window == WindowId::Prompts
+                && state
+                    .pending_prompt
+                    .get(state.selected_prompt)
+                    .map(|p| !p.text_input.is_empty())
+                    .unwrap_or(false);
             state.pending_prompt.push_back(crate::app::PendingPrompt {
                 deadline: Instant::now() + Duration::from_secs(timeout),
                 prompt,
                 text_input: String::new(),
             });
+            if !keep_typing {
+                state.selected_prompt = state.pending_prompt.len() - 1;
+            }
+            supervisor_log(state, format!("[supervisor] Action needed: {}", title));
         }
         WsEvent::QueryResult { query_id, result } => {
             // Surface query failures (notably set_credentials) into the log
@@ -1798,6 +1859,17 @@ async fn handle_input_event(
                 let view = state.tree.focused_view();
                 state.dropdown.open(&leaf_id, view);
                 state.force_full_redraw = true;
+                return Ok(false);
+            }
+
+            // Prompt link shortcuts work from any focused pane: the selected
+            // prompt is the one the prompts window highlights.
+            if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('o') {
+                open_selected_prompt_link(state);
+                return Ok(false);
+            }
+            if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('y') {
+                copy_selected_prompt_link(state);
                 return Ok(false);
             }
 
@@ -2057,14 +2129,21 @@ async fn handle_input_event(
                         return Ok(false);
                     }
 
-                    // Clicking a prompt's link opens it in the browser.
-                    if !state.pending_prompt.is_empty() {
-                        if let Some((rect, url)) = state.tree.any_window_link() {
-                            let click = Rect { x: mouse.column, y: mouse.row, width: 1, height: 1 };
-                            if rect.intersects(click) {
-                                let _ = open::that(url);
-                            }
+                    // Clicking any wrapped row of a prompt's link opens it.
+                    // Consume the click after opening so it cannot also move
+                    // focus, start a drag or open a pane dropdown.
+                    if let Some(url) = state.tree.link_at(mouse.column, mouse.row) {
+                        match open::that(&url) {
+                            Ok(()) => supervisor_log(
+                                state,
+                                format!("[prompt] opening setup link: {}", url),
+                            ),
+                            Err(e) => supervisor_log(
+                                state,
+                                format!("[prompt] could not open setup link {}: {}", url, e),
+                            ),
                         }
+                        return Ok(false);
                     }
 
                     // Resolve the divider FIRST: the header row of the lower
@@ -2285,10 +2364,13 @@ fn handle_prompt_key(
             }
             remove_prompt_at(state, state.selected_prompt);
         } else {
+            // Send the literal answer too: some adapters inspect `reason`
+            // (e.g. to distinguish an explicit "n" from a timeout), while
+            // `accepted` stays the authoritative boolean.
             let _ = ws_command_tx.send(WsCommand::SendPromptResponse {
                 prompt_id,
                 accepted,
-                reason: String::new(),
+                reason: if accepted { "y" } else { "n" }.to_string(),
             });
             remove_prompt_at(state, state.selected_prompt);
         }
@@ -2427,25 +2509,34 @@ fn start_credential_session(state: &mut AppState, module: crate::db::ModuleStatu
             .cloned()
             .unwrap_or_default();
         let mut details = format!(
-            "Enter the value for '{}' to configure {}.{}",
+            "Please enter: {}.{}",
             field.label,
-            module.name,
-            if field.optional { " (optional — leave empty to skip)" } else { "" }
+            if field.optional { " You can leave this blank." } else { "" }
         );
-        if !module.description.is_empty() {
-            details.push_str(&format!("\n\nAbout this module: {}", module.description));
+        if field.list {
+            details.push_str(
+                "\n\nYou can paste several values, one per line. If typing them by hand, separate values with commas.",
+            );
         }
+        if !module.description.is_empty() {
+            details.push_str(&format!("\n\n{}", module.description));
+        }
+        let instructions = if module.setup_url.is_empty() {
+            "Paste the value for this field here, then press Enter.".to_string()
+        } else {
+            "Open the setup link, follow the steps, then paste the value here.".to_string()
+        };
         let prompt = Prompt {
             prompt_id_uuid7: prompt_id.clone(),
-            prompt: format!("credentials: {}", module.name),
+            prompt: "Connect Cockatiel".to_string(),
             details,
             yes_dialog: "Submit".to_string(),
             no_dialog: "Cancel".to_string(),
             timeout: 300,
             origin: module.name.clone(),
             origin_uuid7: String::new(),
-            instructions: String::new(),
-            link: String::new(),
+            instructions,
+            link: module.setup_url.clone(),
             input_label: field.label.clone(),
             prompt_type: prompt_type as i32,
         };
@@ -2879,6 +2970,69 @@ fn request_launch(
     true
 }
 
+/// Act on a credential save the engine has confirmed. Runs on the periodic
+/// draw tick so a result arriving without further input still launches (the
+/// old input-only check could sit on a confirmed save forever).
+///
+/// A module that is already running is stopped first: its old process cannot
+/// know about credentials written after it started, so restarting is the only
+/// way the save can take effect. The relaunch is the same `Prebuilt` path an
+/// ordinary start uses, so it never blocks the UI on a cold build.
+fn apply_confirmed_launch(
+    state: &mut AppState,
+    supervisor: &mut supervisor::ProcessTable,
+    plugins: &[crate::plugins::Plugin],
+    port: u16,
+    pin: u32,
+) {
+    if !state.pending_launch_confirmed {
+        return;
+    }
+    let Some(name) = state.pending_launch.take() else {
+        state.pending_launch_confirmed = false;
+        return;
+    };
+    state.pending_launch_confirmed = false;
+
+    if supervisor.contains_key(&name) {
+        state
+            .module_runs
+            .lock()
+            .unwrap()
+            .insert(name.clone(), "stopped".to_string());
+        if let Some(proc) = supervisor.remove(&name) {
+            let mut proc = proc.lock().unwrap();
+            supervisor_log(
+                state,
+                format!(
+                    "[supervisor] {} credentials saved — restarting (pid {})",
+                    name,
+                    proc.pid()
+                ),
+            );
+            proc.kill();
+        }
+    }
+
+    if !request_launch(
+        state,
+        &name,
+        supervisor,
+        plugins,
+        port,
+        pin,
+        supervisor::LaunchMode::Prebuilt,
+    ) {
+        supervisor_log(
+            state,
+            format!(
+                "[supervisor] {} credentials saved, but it could not be launched — use the start key to retry",
+                name
+            ),
+        );
+    }
+}
+
 /// The modules whose manifest has `autostart: true`. `autostart` is not a
 /// parsed `ModuleManifest` field — it is read from the raw manifest JSON (the
 /// same way `ToggleAutostart` flips it), so a module missing the flag or whose
@@ -2898,14 +3052,40 @@ fn autostart_module_names(plugins: &[crate::plugins::Plugin]) -> Vec<String> {
         .collect()
 }
 
-/// One-click start: on the first engine connect, launch every module whose
-/// manifest has `autostart: true`, then resume the pipeline (the engine boots
-/// paused, so without this nothing would dispatch until the operator pressed
-/// `p`). Fires exactly once per TUI session.
+/// What autostart should do with one tagged module once the engine has reported
+/// its config state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AutostartDecision {
+    Launch,
+    /// Required credentials are missing: open the TUI credential form.
+    Credentials,
+    /// Missing required credentials, but the manifest declares no fields to
+    /// ask for — launching would only hang, so skip and say why.
+    SkipNoCredentialFields,
+}
+
+fn autostart_decision(entry: Option<&crate::db::ModuleStatus>) -> AutostartDecision {
+    match entry {
+        Some(m) if !m.config_complete => {
+            if m.credentials.is_empty() {
+                AutostartDecision::SkipNoCredentialFields
+            } else {
+                AutostartDecision::Credentials
+            }
+        }
+        _ => AutostartDecision::Launch,
+    }
+}
+
+/// One-click start: on the first complete module-list snapshot, launch every
+/// module whose manifest has `autostart: true`, then resume the pipeline (the
+/// engine boots paused, so without this nothing would dispatch until the
+/// operator pressed `p`). Fires exactly once per TUI session.
 ///
-/// The manifest's `autostart` flag is the ONLY gate: a module marked autostart
-/// launches on a fresh start, whether or not it has ever run before. There is
-/// no separate "has the operator started it once" state to keep in sync.
+/// The manifest's `autostart` flag picks the candidates, but `config_complete`
+/// is the safety gate: a module missing required credentials opens its TUI
+/// credential session instead of launching into a hang. A module with no
+/// credential fields to ask for is skipped with a clear log line.
 async fn auto_start_once(
     state: &mut AppState,
     supervisor: &mut supervisor::ProcessTable,
@@ -2918,12 +3098,44 @@ async fn auto_start_once(
     if !autostart.is_empty() {
         supervisor_log(
             state,
-            format!("[supervisor] autostart: launching {} module(s)", autostart.len()),
+            format!("[supervisor] autostart: checking {} module(s)", autostart.len()),
         );
         for name in &autostart {
-            // Skip already-running and already-starting modules; each launch is
-            // async (build can take a while) and reports back via launch_rx.
-            request_launch(state, name, supervisor, plugins, port, pin, supervisor::LaunchMode::Prebuilt);
+            let entry = state
+                .stats
+                .module_entries
+                .iter()
+                .find(|m| &m.name == name)
+                .cloned();
+            match autostart_decision(entry.as_ref()) {
+                AutostartDecision::Launch => {
+                    // Skip already-running and already-starting modules; each
+                    // launch is async (build can take a while) and reports back
+                    // via launch_rx.
+                    request_launch(state, name, supervisor, plugins, port, pin, supervisor::LaunchMode::Prebuilt);
+                }
+                AutostartDecision::Credentials => {
+                    if let Some(module) = entry {
+                        supervisor_log(
+                            state,
+                            format!(
+                                "[supervisor] autostart: {} needs credentials — opening setup form",
+                                name
+                            ),
+                        );
+                        start_credential_session(state, module);
+                    }
+                }
+                AutostartDecision::SkipNoCredentialFields => {
+                    supervisor_log(
+                        state,
+                        format!(
+                            "[supervisor] autostart: skipping {} — config is incomplete but its manifest declares no credential fields",
+                            name
+                        ),
+                    );
+                }
+            }
         }
     }
     // Resume the engine pipeline so the freshly-started stack actually
@@ -3295,6 +3507,93 @@ fn push_crash_prompt(state: &mut AppState, name: &str) {
     });
 }
 
+/// The selected prompt's link, sanitized for use by a terminal/browser.
+fn selected_prompt_link(state: &AppState) -> Option<String> {
+    let prompt = state.pending_prompt.get(state.selected_prompt)?;
+    let url = crate::windows::prompts::sanitize_link_url(&prompt.prompt.link);
+    if url.is_empty() {
+        None
+    } else {
+        Some(url)
+    }
+}
+
+/// Open the selected prompt's `setup_url` in the operator's browser.
+fn open_selected_prompt_link(state: &mut AppState) {
+    match selected_prompt_link(state) {
+        Some(url) => match open::that(&url) {
+            Ok(()) => supervisor_log(state, format!("[prompt] opening setup link: {}", url)),
+            Err(e) => supervisor_log(
+                state,
+                format!("[prompt] could not open setup link {}: {}", url, e),
+            ),
+        },
+        None => supervisor_log(state, "[prompt] this prompt has no setup link"),
+    }
+}
+
+/// Copy the selected prompt's link through OSC-52, the clipboard escape every
+/// modern terminal (and tmux/screen with passthrough enabled) understands
+/// without a native clipboard dependency.
+fn copy_selected_prompt_link(state: &mut AppState) {
+    let Some(url) = selected_prompt_link(state) else {
+        supervisor_log(state, "[prompt] this prompt has no setup link to copy");
+        return;
+    };
+    let sequence = format!("\x1b]52;c;{}\x07", base64_encode(url.as_bytes()));
+    let mut out = io::stdout().lock();
+    match out
+        .write_all(sequence.as_bytes())
+        .and_then(|_| out.flush())
+    {
+        Ok(()) => supervisor_log(
+            state,
+            format!(
+                "[prompt] copied setup link via OSC-52 (terminal clipboard support required): {}",
+                url
+            ),
+        ),
+        Err(e) => supervisor_log(state, format!("[prompt] could not copy setup link: {}", e)),
+    }
+}
+
+/// Minimal base64 for the OSC-52 payload (no dependency needed for one call).
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+/// The human-facing title for a prompt, matching what the prompts pane shows.
+fn prompt_title(prompt: &Prompt) -> String {
+    if !prompt.prompt.is_empty() {
+        prompt.prompt.clone()
+    } else if !prompt.input_label.is_empty() {
+        prompt.input_label.clone()
+    } else {
+        "Question".to_string()
+    }
+}
+
 /// True when a prompt is a TUI-local prompt (resolved here, not the engine).
 fn prompt_is_local(prompt_id: &str) -> bool {
     prompt_id.starts_with("tui-local:")
@@ -3385,6 +3684,9 @@ fn spawn_log_reader(
                     logs.pop_front();
                 }
             }
+            // Wake the draw loop so the line paints immediately rather than
+            // waiting for the next periodic deadline.
+            crate::app::log_wake().notify_one();
             // Error-level lines (tracing "ERROR", error: / failed / panic ...)
             // mark the module as currently erroring AND remember the line so a
             // "startup failed" status can show WHY.
@@ -4502,7 +4804,167 @@ pub fn removal_deadline_passed(deadline: Option<Instant>, now: Instant) -> bool 
     deadline.is_some_and(|d| now >= d)
 }
 
-/// Step one of removing the engine: ask, then WAIT for the answer.
+/// The blink phase "tick" at `now`, in 100ms units since the draw loop started.
+/// `pause_flash_on` / `prompt_flash_on` are pure functions of this value, so
+/// deriving it from wall-clock lets the loop redraw at any cadence and still
+/// render the correct phase.
+fn elapsed_tick(epoch: Instant, now: Instant) -> u32 {
+    (now.saturating_duration_since(epoch).as_millis() / 100) as u32
+}
+
+/// Milliseconds until `due` from `now`; zero once already passed.
+fn ms_until(now: Instant, due: Instant) -> u64 {
+    due.saturating_duration_since(now)
+        .as_millis()
+        .min(u64::MAX as u128) as u64
+}
+
+/// Number of 100ms ticks until the next blink phase boundary at `tick`. The
+/// PAUSED indicator flips every [`AppState::PAUSE_FLASH_TICKS`] and a
+/// waiting/prompt marker every [`AppState::PROMPT_FLASH_TICKS`]; the wake must
+/// land on whichever comes first so both stay crisp.
+fn blink_wake_ticks(tick: u32) -> u32 {
+    let pause = crate::app::AppState::PAUSE_FLASH_TICKS;
+    let prompt = crate::app::AppState::PROMPT_FLASH_TICKS;
+    (pause - tick % pause).min(prompt - tick % prompt)
+}
+
+/// Milliseconds the draw loop should sleep before its next periodic wake, given
+/// the current time-driven UI state. Events (input / WS / log wake) always
+/// interrupt this sleep; it is only the floor for time-driven housekeeping.
+///
+/// The value is the earliest of: the next blink phase boundary (only while a
+/// blink is visible), the watchdog cadence, the RSS sample cadence, the pop-out
+/// snapshot broadcast throttle, and the nearest expiring prompt / engine-removal
+/// deadline. It is clamped to a small floor (never busy-loop) and a cap (never
+/// starve slow housekeeping for too long).
+fn next_redraw_delay_ms(
+    state: &crate::app::AppState,
+    now: Instant,
+    tick: u32,
+    last_rss_sample: Option<Instant>,
+    watchdog_last: Instant,
+    last_snapshot_push: Instant,
+) -> u64 {
+    const TICK_MS: u64 = 100;
+    const CAP_MS: u64 = 2_000;
+    const FLOOR_MS: u64 = 16;
+
+    let mut next = CAP_MS;
+
+    // A visible blink needs a wake at its next phase boundary so the flash stays
+    // crisp (100ms granularity, but only while something is actually blinking).
+    if state.blink_active() {
+        next = next.min(blink_wake_ticks(tick) as u64 * TICK_MS);
+    }
+
+    // Watchdog liveness check (only meaningful while connected).
+    if state.connected {
+        next = next.min(ms_until(now, watchdog_last + Duration::from_secs(1)));
+    }
+
+    // RSS sampling. `None` = sample immediately on the first wake.
+    next = next.min(match last_rss_sample {
+        None => 0,
+        Some(r) => ms_until(now, r + Duration::from_secs(2)),
+    });
+
+    // Detached pop-out snapshot broadcast throttle.
+    if !state.popped_out.is_empty() {
+        next = next.min(ms_until(now, last_snapshot_push + Duration::from_millis(400)));
+    }
+
+    // Nearest expiring prompt and engine-removal deadline.
+    for p in &state.pending_prompt {
+        next = next.min(ms_until(now, p.deadline));
+    }
+    if let Some(deadline) = state.pending_engine_removal {
+        next = next.min(ms_until(now, deadline));
+    }
+
+    next.clamp(FLOOR_MS, CAP_MS)
+}
+
+#[cfg(test)]
+mod redraw_deadline_tests {
+    use super::*;
+
+    #[test]
+    fn elapsed_tick_maps_wall_clock_to_hundred_ms_units() {
+        let epoch = Instant::now();
+        assert_eq!(elapsed_tick(epoch, epoch), 0);
+        assert_eq!(
+            elapsed_tick(epoch, epoch + Duration::from_millis(149)),
+            1,
+            "149ms is one full 100ms unit"
+        );
+        assert_eq!(
+            elapsed_tick(epoch, epoch + Duration::from_millis(1000)),
+            10
+        );
+    }
+
+    #[test]
+    fn ms_until_is_saturating() {
+        let now = Instant::now();
+        assert_eq!(ms_until(now, now + Duration::from_secs(2)), 2000);
+        assert_eq!(ms_until(now, now), 0);
+        assert_eq!(ms_until(now, now - Duration::from_secs(5)), 0);
+    }
+
+    #[test]
+    fn blink_wake_ticks_lands_on_the_next_phase_boundary() {
+        // The two periods are 6 (PAUSED) and 5 (prompt); the wake must be the
+        // smaller of the two remaining distances, and always >= 1.
+        let p = crate::app::AppState::PAUSE_FLASH_TICKS;
+        let q = crate::app::AppState::PROMPT_FLASH_TICKS;
+        for tick in 0..60u32 {
+            let want = (p - tick % p).min(q - tick % q);
+            assert_eq!(blink_wake_ticks(tick), want, "tick {tick}");
+            assert!(blink_wake_ticks(tick) >= 1);
+        }
+        // At a shared boundary (0) both phase functions are about to flip at
+        // their own cadence; the wake must be the shorter period.
+        assert_eq!(blink_wake_ticks(0), q.min(p));
+    }
+
+    /// An `AppState` with nothing blinking, disconnected, and no prompts, so a
+    /// deadline test starts from a clean idle.
+    fn idle_state() -> crate::app::AppState {
+        let mut s = crate::app::AppState::new(
+            crate::colors::default_colors(),
+            crate::hotkeys::default_hotkeys(),
+        );
+        s.stats.pipeline_paused = false;
+        s.connected = false;
+        s.pending_prompt.clear();
+        s
+    }
+
+    #[test]
+    fn idle_deadline_settles_on_the_cap_not_a_busy_loop() {
+        let now = Instant::now();
+        let state = idle_state();
+        let delay = next_redraw_delay_ms(&state, now, 0, Some(now), now, now);
+        assert_eq!(delay, 2000, "a fully idle TUI should sleep the full cap");
+    }
+
+    #[test]
+    fn a_visible_blink_drives_a_short_deadline() {
+        let now = Instant::now();
+        let mut state = idle_state();
+        state.stats.pipeline_paused = true; // PAUSED indicator blinks
+        // Even at a tick far from any boundary the wake lands within one phase.
+        for tick in [0u32, 1, 4, 59] {
+            let delay = next_redraw_delay_ms(&state, now, tick, Some(now), now, now);
+            assert!(
+                delay <= 500,
+                "blinking must wake within one blink phase, got {delay}ms at tick {tick}"
+            );
+            assert!(delay >= 16);
+        }
+    }
+}
 ///
 /// The wait is the whole point. Firing the query and immediately dropping the
 /// connection would be indistinguishable from an engine that ignored it, and
@@ -5010,6 +5472,7 @@ mod tests {
                     autostart: false,
                     version: String::new(),
                     git_commit: String::new(),
+                setup_url: String::new(),
 
                     authority: 0,
                     price: 0,
@@ -5160,6 +5623,7 @@ mod tests {
                 autostart: false,
                 version: String::new(),
                 git_commit: String::new(),
+                setup_url: String::new(),
 
                 authority: 0,
                 price: 0,
@@ -5229,6 +5693,253 @@ mod tests {
         }
         assert!(is_dispatchable(&Action::TogglePipelinePause));
     }
+
+    fn status_module(
+        name: &str,
+        config_complete: bool,
+        credentials: Vec<crate::db::CredentialField>,
+    ) -> crate::db::ModuleStatus {
+        crate::db::ModuleStatus {
+            name: name.to_string(),
+            description: String::new(),
+            status: "offline".to_string(),
+            position: "input".to_string(),
+            credentials,
+            credential_values: Default::default(),
+            config_complete,
+            alive: true,
+            avg_ms: None,
+            ram_bytes: None,
+            autostart: true,
+            version: String::new(),
+            git_commit: String::new(),
+            setup_url: String::new(),
+            authority: 2,
+            price: 0,
+            min_rank: 0.0,
+            color: String::new(),
+        }
+    }
+
+    fn boolean_pending(id: &str, title: &str) -> PendingPrompt {
+        PendingPrompt {
+            deadline: Instant::now() + Duration::from_secs(30),
+            prompt: Prompt {
+                prompt_id_uuid7: id.to_string(),
+                prompt: title.to_string(),
+                origin: "engine".to_string(),
+                prompt_type: PromptType::Boolean as i32,
+                ..Default::default()
+            },
+            text_input: String::new(),
+        }
+    }
+
+    #[test]
+    fn boolean_prompt_sends_y_or_n_in_reason_and_keeps_accepted() {
+        for (key, accepted, reason) in [
+            ('y', true, "y"),
+            ('n', false, "n"),
+            ('Y', true, "y"),
+            ('N', false, "n"),
+        ] {
+            let mut s = AppState::new(
+                crate::colors::load_colors(&std::path::PathBuf::from("")),
+                crate::hotkeys::default_hotkeys(),
+            );
+            s.active_window = WindowId::Prompts;
+            s.pending_prompt.push_back(boolean_pending("p1", "Proceed?"));
+            let mut table: supervisor::ProcessTable = Default::default();
+            let plugins: Vec<crate::plugins::Plugin> = Vec::new();
+            let (tx, mut rx) = mpsc::unbounded_channel::<WsCommand>();
+            assert!(handle_prompt_key(
+                &mut s,
+                KeyEvent::new(KeyCode::Char(key), KeyModifiers::empty()),
+                &plugins,
+                &mut table,
+                &tx,
+            ));
+            match rx.try_recv() {
+                Ok(WsCommand::SendPromptResponse {
+                    prompt_id,
+                    accepted: got,
+                    reason: got_reason,
+                }) => {
+                    assert_eq!(prompt_id, "p1");
+                    assert_eq!(got, accepted, "key {key}");
+                    assert_eq!(got_reason, reason, "key {key}");
+                }
+                other => panic!("key {key}: unexpected {:?}", other),
+            }
+            assert!(s.pending_prompt.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_new_prompt_is_selected_and_logged_as_action_needed() {
+        let mut s = AppState::new(
+            crate::colors::load_colors(&std::path::PathBuf::from("")),
+            crate::hotkeys::default_hotkeys(),
+        );
+        let (tx, _rx) = mpsc::unbounded_channel::<WsCommand>();
+        let (btx, _brx) = broadcast::channel::<WsEvent>(4);
+        let title = "Action-needed-title-7f3a";
+        handle_ws_event(
+            WsEvent::Prompt(Prompt {
+                prompt_id_uuid7: "new-1".to_string(),
+                prompt: title.to_string(),
+                origin: "engine".to_string(),
+                ..Default::default()
+            }),
+            &mut s,
+            &tx,
+            &btx,
+        );
+        assert_eq!(s.selected_prompt, 0);
+        assert_eq!(s.pending_prompt.len(), 1);
+        let q = crate::app::SUPERVISOR_LOGS
+            .get()
+            .expect("supervisor queue initialised");
+        let q = q.lock().unwrap();
+        assert!(
+            q.iter().any(|e| e.message.contains("Action needed:") && e.message.contains(title)),
+            "the arrival must be a visible log line: {:?}",
+            q.iter().map(|e| e.message.clone()).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn a_new_prompt_does_not_steal_typed_input_but_is_selected_otherwise() {
+        let mut s = AppState::new(
+            crate::colors::load_colors(&std::path::PathBuf::from("")),
+            crate::hotkeys::default_hotkeys(),
+        );
+        s.active_window = WindowId::Prompts;
+        s.pending_prompt.push_back(boolean_pending("first", "First"));
+        s.pending_prompt[0].text_input = "half-typed".to_string();
+        let (tx, _rx) = mpsc::unbounded_channel::<WsCommand>();
+        let (btx, _brx) = broadcast::channel::<WsEvent>(4);
+        handle_ws_event(
+            WsEvent::Prompt(Prompt {
+                prompt_id_uuid7: "second".to_string(),
+                prompt: "Second".to_string(),
+                origin: "engine".to_string(),
+                ..Default::default()
+            }),
+            &mut s,
+            &tx,
+            &btx,
+        );
+        assert_eq!(s.selected_prompt, 0, "typing in the active prompt wins");
+        assert_eq!(s.pending_prompt[0].text_input, "half-typed");
+
+        // Once the field is empty, the newest prompt is selected.
+        s.pending_prompt[0].text_input.clear();
+        handle_ws_event(
+            WsEvent::Prompt(Prompt {
+                prompt_id_uuid7: "third".to_string(),
+                prompt: "Third".to_string(),
+                origin: "engine".to_string(),
+                ..Default::default()
+            }),
+            &mut s,
+            &tx,
+            &btx,
+        );
+        assert_eq!(s.selected_prompt, s.pending_prompt.len() - 1);
+    }
+
+    #[test]
+    fn disconnect_clears_engine_prompts_but_keeps_tui_local_ones() {
+        let mut s = AppState::new(
+            crate::colors::load_colors(&std::path::PathBuf::from("")),
+            crate::hotkeys::default_hotkeys(),
+        );
+        s.connected = true;
+        s.pending_prompt.push_back(boolean_pending("engine:1", "From engine"));
+        s.pending_prompt.push_back(boolean_pending(
+            "tui-local:disable-autostart:twitch",
+            "Local confirmation",
+        ));
+        s.selected_prompt = 1;
+        let (tx, _rx) = mpsc::unbounded_channel::<WsCommand>();
+        let (btx, _brx) = broadcast::channel::<WsEvent>(4);
+        handle_ws_event(WsEvent::Disconnected, &mut s, &tx, &btx);
+        assert_eq!(s.pending_prompt.len(), 1);
+        assert_eq!(
+            s.pending_prompt[0].prompt.prompt_id_uuid7,
+            "tui-local:disable-autostart:twitch"
+        );
+        assert_eq!(s.selected_prompt, 0);
+        assert!(!s.connected);
+    }
+
+    #[test]
+    fn a_credential_session_uses_the_modules_setup_url_and_instructions() {
+        let mut s = AppState::new(
+            crate::colors::load_colors(&std::path::PathBuf::from("")),
+            crate::hotkeys::default_hotkeys(),
+        );
+        let mut module = status_module(
+            "twitch-adapter",
+            false,
+            vec![crate::db::CredentialField {
+                key: "client_id".to_string(),
+                label: "Client ID".to_string(),
+                sensitive: false,
+                optional: false,
+                list: false,
+            }],
+        );
+        module.setup_url = "https://dev.twitch.tv/console/apps".to_string();
+        start_credential_session(&mut s, module);
+        assert_eq!(s.pending_prompt.len(), 1);
+        let p = &s.pending_prompt[0].prompt;
+        assert_eq!(p.link, "https://dev.twitch.tv/console/apps");
+        assert!(p.instructions.contains("Open the setup link"));
+        assert!(p.instructions.contains("paste the value here"));
+    }
+
+    #[test]
+    fn autostart_refuses_incomplete_configs() {
+        let complete = status_module("ok", true, Vec::new());
+        assert_eq!(autostart_decision(Some(&complete)), AutostartDecision::Launch);
+
+        let no_fields = status_module("broken", false, Vec::new());
+        assert_eq!(
+            autostart_decision(Some(&no_fields)),
+            AutostartDecision::SkipNoCredentialFields
+        );
+
+        let fields = status_module(
+            "needs-key",
+            false,
+            vec![crate::db::CredentialField {
+                key: "api_key".to_string(),
+                label: "API key".to_string(),
+                sensitive: true,
+                optional: false,
+                list: false,
+            }],
+        );
+        assert_eq!(
+            autostart_decision(Some(&fields)),
+            AutostartDecision::Credentials
+        );
+
+        // No engine row yet: keep the historical launch behaviour rather than
+        // pretending a module is incomplete.
+        assert_eq!(autostart_decision(None), AutostartDecision::Launch);
+    }
+
+    #[test]
+    fn osc52_payload_is_base64_encoded() {
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
+        assert_eq!(base64_encode(b"foo"), "Zm9v");
+        assert_eq!(base64_encode(b"https://example.com/a"), "aHR0cHM6Ly9leGFtcGxlLmNvbS9h");
+    }
 }
 
 #[cfg(test)]
@@ -5258,6 +5969,44 @@ mod full_repaint_wiring_tests {
         assert!(clear_at < draw_at, "the clear must precede the draw");
     }
 
+    /// The credential-save launch must be driven by the periodic draw tick,
+    /// not only by input events: the engine's confirmation can arrive while no
+    /// key is pressed, and an input-only check would sit on it forever.
+    #[test]
+    fn a_confirmed_credential_launch_is_wired_into_the_draw_tick() {
+        let src = include_str!("main.rs");
+        let start = src.find("async fn run_app(").expect("run_app not found");
+        let end = start + src[start..].find("\nasync fn ").expect("end of run_app");
+        let run_body = &src[start..end];
+        assert!(
+            run_body.contains("apply_confirmed_launch("),
+            "the draw loop must act on a confirmed credential save"
+        );
+
+        let input_start = src
+            .find("async fn handle_input_event(")
+            .expect("handle_input_event not found");
+        let input_end =
+            input_start + src[input_start..].find("\nfn handle_prompt_key(").expect("end of input fn");
+        let input_body = &src[input_start..input_end];
+        assert!(
+            !input_body.contains("pending_launch_confirmed"),
+            "the launch check must not be input-event-only"
+        );
+    }
+
+    /// Autostart must wait for the module list (so `config_complete` is known)
+    /// rather than firing on the bare `Connected` event.
+    #[test]
+    fn autostart_gates_on_the_first_complete_module_list() {
+        let src = include_str!("main.rs");
+        let start = src.find("async fn run_app(").expect("run_app not found");
+        let end = start + src[start..].find("\nasync fn ").expect("end of run_app");
+        let body = &src[start..end];
+        assert!(body.contains("state.stats.module_list_seen"));
+        assert!(body.contains("auto_start_once("));
+    }
+
     #[test]
     fn ctrl_l_is_bound_as_the_manual_repaint_escape_hatch() {
         let src = include_str!("main.rs");
@@ -5276,30 +6025,26 @@ mod full_repaint_wiring_tests {
 mod pause_blink_wiring_tests {
     /// `AppState::pause_flash_on` is unit-tested, but its clock lives in the
     /// DRAW LOOP inside `run_app`, which no behavioural test can reach: dropping
-    /// the increment would freeze the indicator on one phase (or pin it hidden)
-    /// while every other test still passed. Assert the wiring structurally.
+    /// the wall-clock derivation would freeze the indicator on one phase (or pin
+    /// it hidden) while every other test still passed. Assert the wiring
+    /// structurally.
     #[test]
-    fn the_blink_phase_is_advanced_by_the_draw_ticker() {
+    fn the_blink_phase_is_derived_from_wall_clock() {
         let src = include_str!("main.rs");
         let start = src.find("async fn run_app(").expect("run_app not found");
         let end = start + src[start..].find("\nasync fn ").expect("end of run_app");
         let body = &src[start..end];
 
-        let tick_at = body.find("_ = redraw.tick()").expect("redraw tick arm missing");
-        let bump_at = body
-            .find("state.stats.pause_flash_tick = pause_flash_tick")
-            .expect("the blink phase must be published to stats on every redraw tick");
-        let advance_at = body
-            .find("pause_flash_tick = pause_flash_tick.wrapping_add(1)")
-            .expect("the blink phase must advance");
-        assert!(tick_at < bump_at, "the phase must be published from the redraw tick");
-        assert!(bump_at < advance_at, "publish this tick's phase, then advance");
-
-        // The watchdog `continue`s out of the tick arm while disconnected, so
-        // the advance has to come first or the cadence would drift.
+        // The phase is published to stats from wall-clock immediately before the
+        // draw, so a redraw at any cadence renders the correct phase.
         assert!(
-            advance_at < body[tick_at..].find("watchdog_last.elapsed()").expect("watchdog") + tick_at,
-            "advance the phase before anything can skip the rest of the arm"
+            body.contains("state.stats.pause_flash_tick = elapsed_tick("),
+            "the blink phase must be published to stats from wall-clock before the draw"
+        );
+        // The wake is demand-driven: the deadline must consider the blink.
+        assert!(
+            body.contains("next_redraw_delay_ms("),
+            "the loop must compute a deadline-driven wake"
         );
         // Drawn on every pass of the loop, so a phase flip is painted without a
         // full repaint (see AppState::pause_flash_on).
@@ -5428,6 +6173,7 @@ mod terminal_hygiene_tests {
             WindowId::StreamManager,
             WindowId::UserManagement,
             WindowId::Audit,
+            WindowId::Timeline,
         ] {
             let view = super::detached_view(id.name());
             assert_eq!(
@@ -5494,6 +6240,7 @@ mod engine_lifecycle_tests {
             autostart: false,
             version: String::new(),
             git_commit: String::new(),
+                setup_url: String::new(),
 
             authority: 0,
             price: 0,
@@ -6574,6 +7321,7 @@ mod module_stop_tests {
             autostart: true,
             version: String::new(),
             git_commit: String::new(),
+                setup_url: String::new(),
             authority: 0,
             price: 0,
             min_rank: 0.0,
@@ -6722,6 +7470,35 @@ mod module_stop_tests {
                 .copied(),
             Some(1),
             "a starting crash must still advance the rebuild ladder"
+        );
+    }
+
+    /// A confirmed credential save while the module is already running stops
+    /// the old process before relaunching, so the new credentials can take
+    /// effect (the action runs on the draw tick, not an input event).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_confirmed_save_restarts_an_already_running_module() {
+        let mut s = module_state("connected");
+        s.pending_launch = Some("youtube-adapter".into());
+        s.pending_launch_confirmed = true;
+        let mut table: supervisor::ProcessTable = Default::default();
+        let pid = track_sleep_module(&mut table, "youtube-adapter");
+        let plugins: Vec<crate::plugins::Plugin> = Vec::new();
+
+        apply_confirmed_launch(&mut s, &mut table, &plugins, 0, 0);
+
+        assert!(!table.contains_key("youtube-adapter"), "the old process is stopped");
+        assert!(!supervisor::pid_alive(pid as i32), "the old process is killed");
+        assert!(!s.pending_launch_confirmed);
+        assert!(s.pending_launch.is_none());
+        assert_eq!(
+            s.module_runs
+                .lock()
+                .unwrap()
+                .get("youtube-adapter")
+                .map(|s| s.as_str()),
+            Some("stopped"),
+            "with no launch plugin the restart attempt fails cleanly, leaving a known state"
         );
     }
 

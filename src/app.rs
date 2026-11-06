@@ -9,6 +9,17 @@ use std::time::{Duration, Instant};
 pub static SUPERVISOR_LOGS: OnceLock<Arc<Mutex<VecDeque<crate::windows::log::LogEntry>>>> =
     OnceLock::new();
 
+/// A wake signal the main loop selects on, so freshly produced log lines redraw
+/// immediately instead of waiting for the next periodic deadline. Producers
+/// (supervisor messages, module stdout readers) call [`log_wake`]`.notify_one()`
+/// after enqueueing; the loop drains the queues on wakeup.
+static LOG_WAKE: OnceLock<tokio::sync::Notify> = OnceLock::new();
+
+/// The global log-line wake signal (see [`LOG_WAKE`]).
+pub fn log_wake() -> &'static tokio::sync::Notify {
+    LOG_WAKE.get_or_init(tokio::sync::Notify::new)
+}
+
 /// Push a supervisor message into the global log queue (shown in the log
 /// window, not the terminal).
 pub fn supervisor_log_global(message: String) {
@@ -23,6 +34,7 @@ pub fn supervisor_log_global(message: String) {
     while q.len() > 500 {
         q.pop_front();
     }
+    log_wake().notify_one();
 }
 
 // The log DATA lives in the process-wide `LogCore` (`crate::cores::log`), which
@@ -145,6 +157,10 @@ pub enum WindowId {
     /// data is TUI-only (the engine gates `audit_list`/`audit_approve`/
     /// `audit_reject` to the control surface).
     Audit,
+    /// Timeline viewer: lists timeline events and lets the operator clean up
+    /// deletable (logs + errors) events older than a chosen date, with the
+    /// immutable delete_audit trail surfaced alongside.
+    Timeline,
 }
 
 impl WindowId {
@@ -159,6 +175,7 @@ impl WindowId {
             WindowId::StreamManager => "stream_manager",
             WindowId::UserManagement => "user_management",
             WindowId::Audit => "audit",
+            WindowId::Timeline => "timeline",
         }
     }
 
@@ -173,6 +190,7 @@ impl WindowId {
             WindowId::StreamManager => "stream manager",
             WindowId::UserManagement => "user management",
             WindowId::Audit => "audit",
+            WindowId::Timeline => "timeline",
         }
     }
 }
@@ -432,6 +450,12 @@ pub trait Window {
     fn select_module_name(&mut self, _name: &str, _stats: &GlobalStats) {}
     /// A clickable link rendered by this window (e.g. a prompt's link), if any.
     fn pending_link(&self) -> Option<(Rect, String)> { None }
+    /// Every clickable row of the rendered link. Windows that wrap a URL across
+    /// several rows override this so each row is a click target; the default
+    /// keeps the single-rectangle behaviour.
+    fn pending_links(&self) -> Vec<(Rect, String)> {
+        self.pending_link().into_iter().collect()
+    }
     /// Append a log entry to this window (the log window displays them).
     ///
     /// The main loop now writes straight to the shared global buffer
@@ -514,7 +538,6 @@ pub struct ScreenShape {
     pub log_height_pct: u16,
     pub prompts_width_pct: u16,
     pub window_count: usize,
-    pub active: WindowId,
     pub editing: bool,
     pub prompting: bool,
     pub prompt_count: usize,
@@ -940,7 +963,6 @@ impl AppState {
             log_height_pct: self.layout.log_height_pct,
             prompts_width_pct: self.layout.prompts_width_pct,
             window_count: self.tree.leaf_order().len(),
-            active: self.active_window,
             // The config editor AND the add-module browser both take over a
             // window with variable-height content; treating either as a shape
             // change forces a clean repaint when it opens or closes.
@@ -988,6 +1010,18 @@ impl AppState {
     /// [`ScreenShape`]: it changes cell backgrounds, not geometry.
     pub fn prompt_flash_on(tick: u32) -> bool {
         (tick / Self::PROMPT_FLASH_TICKS).is_multiple_of(2)
+    }
+
+    /// Whether any blink is currently on screen. The draw loop only needs its
+    /// fine-grained phase cadence while one of these is visible; when nothing is
+    /// blinking it can sleep until the next slow housekeeping deadline.
+    ///
+    /// A conservative superset is fine: the pipeline's PAUSED indicator, a
+    /// module "waiting for prompt" row, and prompt-only markers all blink, and
+    /// every one of them is a consequence of `pipeline_paused` or a pending
+    /// prompt. Over-reporting costs at most a few extra redraws.
+    pub fn blink_active(&self) -> bool {
+        self.stats.pipeline_paused || !self.pending_prompt.is_empty()
     }
 
     pub fn handle_global_key(&mut self, key: KeyEvent) -> Option<Action> {
@@ -1390,6 +1424,7 @@ impl AppState {
             Line::from(Span::styled("  join:    close this pane into its sibling", Style::default().fg(Color::Cyan))),
             Line::from(Span::styled("  Ctrl+T:  change this pane's view", Style::default().fg(Color::Cyan))),
             Line::from(Span::styled("  Ctrl+Alt+arrows: resize this pane", Style::default().fg(Color::Cyan))),
+            Line::from(Span::styled("  prompts: Ctrl+O open link · Ctrl+Y copy link", Style::default().fg(Color::Cyan))),
             Line::from(Span::styled("  header:  [W] popout · [h] split-h · [v] split-v · [x] close", Style::default().fg(Color::Cyan))),
         ];
         let w = text.iter().map(|l| l.width()).max().unwrap_or(30) as u16 + 4;
@@ -2219,10 +2254,11 @@ mod screen_shape_tests {
         assert!(s.tree.split_focused(crate::bsp::Axis::Horizontal));
         assert_ne!(shape(&s), base, "tree split changes window_count");
 
-        // Focus change.
+        // Focus change: moves no geometry, so it must NOT change the shape
+        // (else tabbing would force a full clear + repaint every time).
         let mut s = state_with_windows();
         s.active_window = WindowId::Log;
-        assert_ne!(shape(&s), base, "active window");
+        assert_eq!(shape(&s), base, "focus must not change the shape");
 
         // A prompt arriving.
         let mut s = state_with_windows();
@@ -2372,9 +2408,12 @@ mod full_repaint_tests {
         s.layout.prompts_width_pct += 5;
         let moved = s.screen_shape(100, 30);
         assert!(s.needs_full_repaint(moved, Some(shape)), "a layout drag must repaint");
+        // A focus change moves no geometry — it only flips the active-border
+        // color, which ratatui's diff already repaints. It must NOT trigger a
+        // full clear, or tabbing between panes flashes the whole screen.
         s.active_window = crate::app::WindowId::Log;
         let focused = s.screen_shape(100, 30);
-        assert!(s.needs_full_repaint(focused, Some(moved)), "a focus change must repaint");
+        assert!(!s.needs_full_repaint(focused, Some(moved)), "a focus change must not repaint");
 
         // Ctrl+L forces a repaint even with nothing changed.
         s.force_full_redraw = true;
@@ -2580,6 +2619,7 @@ mod shared_snapshot_tests {
             autostart: false,
             version: String::new(),
             git_commit: String::new(),
+            setup_url: String::new(),
             authority: 0,
             price: 0,
             min_rank: 0.0,

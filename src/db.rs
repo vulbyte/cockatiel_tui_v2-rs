@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use cockatiel_client::proto::*;
 
-#[derive(Debug, Clone, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
 pub struct CredentialField {
     pub key: String,
     pub label: String,
@@ -9,9 +9,11 @@ pub struct CredentialField {
     pub sensitive: bool,
     #[serde(default)]
     pub optional: bool,
+    #[serde(default)]
+    pub list: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ModuleStatus {
     pub name: String,
     pub description: String,
@@ -37,6 +39,10 @@ pub struct ModuleStatus {
     /// The module's git commit, reported by the engine (`module_list`'s
     /// `git_commit`). Empty when missing or null.
     pub git_commit: String,
+    /// The setup/docs page declared by the module's manifest, reported by the
+    /// engine (`module_list`'s `setup_url`). Empty when none is declared.
+    /// Credential prompts use it as their clickable link.
+    pub setup_url: String,
     /// The module's authority gate level (0=user, 1=sponsor, 2=mod, 3=admin,
     /// 4=owner), from its manifest.
     pub authority: u32,
@@ -75,14 +81,14 @@ pub fn default_authority_tiers() -> Vec<AuthorityTier> {
         .collect()
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct ConnectionInfo {
     pub ip: String,
     pub port: u16,
     pub pin: u32,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct UserSummary {
     pub uuid7: String,
     pub username: String,
@@ -114,7 +120,7 @@ impl UserSummary {
 
 /// One row of the current-stream leaderboard, as reported by the
 /// `stream-leaderboard` module and cached by the engine (`stream_leaderboard`).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct LeaderboardEntry {
     pub uuid: String,
     pub username: String,
@@ -130,7 +136,7 @@ pub struct LeaderboardEntry {
 /// One held-for-review message from the engine's `audit_list` (the timeline's
 /// `pipeline_status = 'audit'` rows). The engine's row carries the flags column
 /// under the key `reason`.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct AuditEntry {
     pub uuid7: String,
     pub platform: String,
@@ -148,7 +154,7 @@ pub struct AuditEntry {
 pub const DEFAULT_AUDIT_LIMIT: i32 = 100;
 
 /// One platform adapter's report of applying the current stream control.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct StreamControlStatusView {
     pub platform: String,
     pub revision: u64,
@@ -159,7 +165,7 @@ pub struct StreamControlStatusView {
 /// The operator's desired stream control (title / scheduled start / thumbnail)
 /// plus each adapter's apply status, polled via `stream_schedule` and edited by
 /// the stream-manager window via `stream_control`.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct StreamScheduleView {
     pub title: String,
     /// Scheduled start, epoch milliseconds. `0` = no schedule.
@@ -173,7 +179,7 @@ pub struct StreamScheduleView {
 
 /// A single per-user key/value from the user DB (ban, timeout, name_color,
 /// notes, ...). Stored as plain strings; the window renders known JSON shapes.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct UserValue {
     pub key: String,
     pub value: String,
@@ -365,7 +371,88 @@ pub fn parse_chart_time(s: &str) -> Option<ChartTime> {
     Some(ChartTime::Secs(n.saturating_mul(multiplier)))
 }
 
-#[derive(Debug, Clone)]
+/// One time bucket of a user's activity (`user_activity`), as reported by the
+/// engine. Buckets are non-zero only; the window fills the domain from
+/// `window_start_ms..window_end_ms` at `bucket_ms`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ActivityBucket {
+    pub bucket: i64,
+    pub messages: i64,
+    pub commands: i64,
+    pub score: i64,
+    pub commendations: i64,
+    pub reprimands: i64,
+    pub donations: i64,
+}
+
+/// A ban point event within a user's activity window.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ActivityBan {
+    pub banned_at: i64,
+    pub unbanned_at: i64,
+    pub reason: String,
+    pub issuer_uuid7: String,
+}
+
+/// A timeout point event within a user's activity window.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ActivityTimeout {
+    pub issued_at: i64,
+    pub duration_secs: i32,
+    pub reason: String,
+    pub issuer_uuid7: String,
+}
+
+/// The full activity drill-down for one user: the time-bucketed series plus the
+/// ban/timeout point events in the same window.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ActivitySeries {
+    pub uuid7: String,
+    pub window_start_ms: i64,
+    pub window_end_ms: i64,
+    pub bucket_ms: i64,
+    pub series: Vec<ActivityBucket>,
+    pub bans: Vec<ActivityBan>,
+    pub timeouts: Vec<ActivityTimeout>,
+}
+
+/// One timeline event row, shared by `timeline_list` and `timeline_delete_audit`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TimelineEvent {
+    pub timeline_id_uuid7: String,
+    pub event_type: i32,
+    pub platform: String,
+    pub raw_message: String,
+    pub command: String,
+    pub flags: String,
+    pub user_uuid7: String,
+    pub processed_message: String,
+    pub error_message: String,
+    pub persisted_at: i64,
+    pub pipeline_status: String,
+}
+
+/// The per-kind event counts returned beside the `timeline_list` rows.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TimelineCounts {
+    pub total: u32,
+    pub chat: u32,
+    pub logs: u32,
+    pub errors: u32,
+    pub score: u32,
+    pub audit: u32,
+}
+
+/// The result of a `timeline_cleanup` write: how many events were deleted and
+/// the immutable audit row the engine created for it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CleanupResult {
+    pub deleted: u32,
+    pub cutoff_ms: i64,
+    pub audit_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct GlobalStats {
     pub total_messages: u32,
     pub total_users: u32,
@@ -413,6 +500,8 @@ pub struct GlobalStats {
     pub modules_configured: u32,
     pub modules_live: u32,
     pub modules_ready: bool,
+    /// True once a `module_list` response has been parsed (even an empty one).
+    pub module_list_seen: bool,
     /// Latched once the first full module load completes this session. The
     /// status bar uses this so a later manual module stop never re-shows the
     /// startup "loading modules x/y" indicator.
@@ -480,9 +569,25 @@ pub struct GlobalStats {
     /// Monotonic counter bumped on every `audit_list` response, so the audit
     /// window can tell "no held messages" from "not loaded yet".
     pub audit_epoch: u64,
+    /// The activity drill-down for the currently-viewed user (`user_activity`).
+    /// Fetched on demand from the user-management window; `activity_for` names
+    /// the uuid7 the series belongs to and `activity_epoch` bumps so the window
+    /// can tell "fresh data" from "not loaded / stale".
+    pub activity: Option<ActivitySeries>,
+    pub activity_for: Option<String>,
+    pub activity_epoch: u64,
+    /// Timeline events + per-kind counts, fetched on demand via `timeline_list`.
+    pub timeline_events: Vec<TimelineEvent>,
+    pub timeline_counts: TimelineCounts,
+    pub timeline_epoch: u64,
+    /// The most recent `timeline_cleanup` response (deleted count + audit id).
+    pub cleanup_result: Option<CleanupResult>,
+    /// Immutable delete_audit rows (`timeline_delete_audit`).
+    pub delete_audit: Vec<TimelineEvent>,
+    pub delete_audit_epoch: u64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TimeBucket {
     pub timestamp: u64,
     pub counts: HashMap<String, u32>,
@@ -513,6 +618,7 @@ impl Default for GlobalStats {
             modules_configured: 0,
             modules_live: 0,
             modules_ready: true,
+            module_list_seen: false,
             modules_ever_ready: false,
             connection: ConnectionInfo::default(),
             timeline_backup: false,
@@ -532,6 +638,15 @@ impl Default for GlobalStats {
             stream_schedule: StreamScheduleView::default(),
             audit_entries: Vec::new(),
             audit_epoch: 0,
+            activity: None,
+            activity_for: None,
+            activity_epoch: 0,
+            timeline_events: Vec::new(),
+            timeline_counts: TimelineCounts::default(),
+            timeline_epoch: 0,
+            cleanup_result: None,
+            delete_audit: Vec::new(),
+            delete_audit_epoch: 0,
         }
     }
 }
@@ -828,6 +943,46 @@ pub fn update_stats_from_query(stats: &mut GlobalStats, query_id: &str, result: 
         }
         return;
     }
+    // user_activity is the user-management drill-down: a JSON object with the
+    // time-bucketed series and ban/timeout point events for one user. Fetched
+    // on demand; never part of the 2s poll.
+    if query_id == "user_activity" && result.success {
+        if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&result.result_blob) {
+            stats.activity = parse_activity_series(&v);
+            stats.activity_for = v.get("uuid7").and_then(|x| x.as_str()).map(|s| s.to_string());
+            stats.activity_epoch = stats.activity_epoch.wrapping_add(1);
+        }
+        return;
+    }
+    // timeline_list: `{ "events": [ ... ], "counts": { ... } }`. Fetched on
+    // demand (the timeline window opens / presses `r`); never on the poll.
+    if query_id == "timeline_list" && result.success {
+        if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&result.result_blob) {
+            stats.timeline_events = parse_timeline_events(v.get("events"));
+            stats.timeline_counts = parse_timeline_counts(v.get("counts"));
+            stats.timeline_epoch = stats.timeline_epoch.wrapping_add(1);
+        }
+        return;
+    }
+    // timeline_cleanup: `{ "deleted": N, "cutoff_ms": N, "audit_id": "..." }`.
+    if query_id == "timeline_cleanup" && result.success {
+        if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&result.result_blob) {
+            stats.cleanup_result = Some(CleanupResult {
+                deleted: v.get("deleted").and_then(|x| x.as_u64()).map(|x| x as u32).unwrap_or(0),
+                cutoff_ms: v.get("cutoff_ms").and_then(|x| x.as_i64()).unwrap_or(0),
+                audit_id: v.get("audit_id").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+            });
+        }
+        return;
+    }
+    // timeline_delete_audit: a plain JSON array of delete_audit event rows.
+    if query_id == "timeline_delete_audit" && result.success {
+        if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&result.result_blob) {
+            stats.delete_audit = parse_timeline_events(Some(&v));
+            stats.delete_audit_epoch = stats.delete_audit_epoch.wrapping_add(1);
+        }
+        return;
+    }
     // stats is a JSON object (not a row array) from the engine's Phase-2
     // `stats` op: all timeline aggregates in one response.
     if query_id == "stats" && result.success {
@@ -896,6 +1051,7 @@ pub fn update_stats_from_query(stats: &mut GlobalStats, query_id: &str, result: 
     }
     if let Some(rows) = parse_query_result(result) {
         if query_id == "module_list" {
+                stats.module_list_seen = true;
                 stats.module_entries.clear();
                 // The aggregate is repeated on every row (the engine keeps
                 // `module_list` an array for its other consumers); an empty
@@ -957,6 +1113,7 @@ pub fn update_stats_from_query(stats: &mut GlobalStats, query_id: &str, result: 
                         let autostart = row.get("autostart").and_then(|v| v.as_bool()).unwrap_or(false);
                         let version = row.get("version").and_then(|v| v.as_str()).unwrap_or("").to_string();
                         let git_commit = row.get("git_commit").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                        let setup_url = row.get("setup_url").and_then(|v| v.as_str()).unwrap_or("").to_string();
                         let authority = row.get("authority").and_then(|v| v.as_u64()).map(|x| x as u32).unwrap_or(2);
                         let price = row.get("price").and_then(|v| v.as_u64()).map(|x| x as u32).unwrap_or(0);
                         let min_rank = row.get("min_rank").and_then(|v| v.as_f64()).map(|x| x as f32).unwrap_or(0.0);
@@ -976,6 +1133,7 @@ pub fn update_stats_from_query(stats: &mut GlobalStats, query_id: &str, result: 
                             autostart,
                             version,
                             git_commit,
+                            setup_url,
                             authority,
                             price,
                             min_rank,
@@ -1151,6 +1309,110 @@ fn apply_user(stats: &mut GlobalStats, user: UserSummary) {
     stats.user_detail = Some(user);
     // Stable sort: equal scores keep their existing relative order.
     stats.users.sort_by_key(|b| std::cmp::Reverse(b.score));
+}
+
+/// Parse a `user_activity` object into an [`ActivitySeries`]. `None` when the
+/// blob is not a recognizable object.
+fn parse_activity_series(v: &serde_json::Value) -> Option<ActivitySeries> {
+    let uuid7 = v.get("uuid7").and_then(|x| x.as_str()).unwrap_or("").to_string();
+    let series = v
+        .get("series")
+        .and_then(|a| a.as_array())
+        .map(|arr| {
+            arr.iter()
+                .map(|b| ActivityBucket {
+                    bucket: b.get("bucket").and_then(|x| x.as_i64()).unwrap_or(0),
+                    messages: b.get("messages").and_then(|x| x.as_i64()).unwrap_or(0),
+                    commands: b.get("commands").and_then(|x| x.as_i64()).unwrap_or(0),
+                    score: b.get("score").and_then(|x| x.as_i64()).unwrap_or(0),
+                    commendations: b.get("commendations").and_then(|x| x.as_i64()).unwrap_or(0),
+                    reprimands: b.get("reprimands").and_then(|x| x.as_i64()).unwrap_or(0),
+                    donations: b.get("donations").and_then(|x| x.as_i64()).unwrap_or(0),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let bans = v
+        .get("bans")
+        .and_then(|a| a.as_array())
+        .map(|arr| {
+            arr.iter()
+                .map(|b| ActivityBan {
+                    banned_at: b.get("banned_at").and_then(|x| x.as_i64()).unwrap_or(0),
+                    unbanned_at: b.get("unbanned_at").and_then(|x| x.as_i64()).unwrap_or(0),
+                    reason: b.get("reason").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                    issuer_uuid7: b.get("issuer_uuid7").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let timeouts = v
+        .get("timeouts")
+        .and_then(|a| a.as_array())
+        .map(|arr| {
+            arr.iter()
+                .map(|t| ActivityTimeout {
+                    issued_at: t.get("issued_at").and_then(|x| x.as_i64()).unwrap_or(0),
+                    duration_secs: t.get("duration_secs").and_then(|x| x.as_i64()).map(|x| x as i32).unwrap_or(0),
+                    reason: t.get("reason").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                    issuer_uuid7: t.get("issuer_uuid7").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(ActivitySeries {
+        uuid7,
+        window_start_ms: v.get("window_start_ms").and_then(|x| x.as_i64()).unwrap_or(0),
+        window_end_ms: v.get("window_end_ms").and_then(|x| x.as_i64()).unwrap_or(0),
+        bucket_ms: v.get("bucket_ms").and_then(|x| x.as_i64()).unwrap_or(0),
+        series,
+        bans,
+        timeouts,
+    })
+}
+
+/// Parse the `events` array of a `timeline_list` / `timeline_delete_audit`
+/// response. A missing/non-array value yields an empty list.
+fn parse_timeline_events(events: Option<&serde_json::Value>) -> Vec<TimelineEvent> {
+    events
+        .and_then(|a| a.as_array())
+        .map(|arr| {
+            arr.iter()
+                .map(|e| TimelineEvent {
+                    timeline_id_uuid7: e.get("timeline_id_uuid7").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                    event_type: e.get("event_type").and_then(|x| x.as_i64()).map(|x| x as i32).unwrap_or(0),
+                    platform: e.get("platform").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                    raw_message: e.get("raw_message").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                    command: e.get("command").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                    flags: e.get("flags").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                    user_uuid7: e.get("user_uuid7").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                    processed_message: e.get("processed_message").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                    error_message: e.get("error_message").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                    persisted_at: e.get("persisted_at").and_then(|x| x.as_i64()).unwrap_or(0),
+                    pipeline_status: e.get("pipeline_status").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Parse the `counts` object of a `timeline_list` response.
+fn parse_timeline_counts(counts: Option<&serde_json::Value>) -> TimelineCounts {
+    let get = |k: &str| {
+        counts
+            .and_then(|c| c.get(k))
+            .and_then(|x| x.as_u64())
+            .map(|x| x as u32)
+            .unwrap_or(0)
+    };
+    TimelineCounts {
+        total: get("total"),
+        chat: get("chat"),
+        logs: get("logs"),
+        errors: get("errors"),
+        score: get("score"),
+        audit: get("audit"),
+    }
 }
 
 #[cfg(test)]
@@ -1920,6 +2182,7 @@ mod tests {
                 autostart: false,
                 version: String::new(),
                 git_commit: String::new(),
+                setup_url: String::new(),
 
                 authority: 0,
                 price: 0,
@@ -2123,6 +2386,25 @@ mod tests {
         assert_eq!(stats.module_entries[0].ram_bytes, Some(536_870_912));
         assert_eq!(stats.module_entries[1].ram_bytes, None);
         assert_eq!(stats.module_entries[2].ram_bytes, None);
+    }
+
+    #[test]
+    fn module_list_reads_the_setup_url() {
+        let mut stats = GlobalStats::default();
+        let envelope = serde_json::json!([
+            {"name": "twitch-adapter", "setup_url": "https://dev.twitch.tv/console/apps"},
+            {"name": "plain-adapter"}
+        ]);
+        update_stats_from_query(
+            &mut stats,
+            "module_list",
+            &userdb_result("module_list", true, "", &envelope),
+        );
+        assert_eq!(
+            stats.module_entries[0].setup_url,
+            "https://dev.twitch.tv/console/apps"
+        );
+        assert_eq!(stats.module_entries[1].setup_url, "", "absent URL is empty");
     }
 
     #[test]

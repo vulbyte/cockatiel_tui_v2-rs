@@ -14,6 +14,12 @@ use crate::db::{ChartTime, GlobalStats};
 pub struct ChartWindow {
     pub visible_platforms: HashMap<String, bool>,
     pub hovered_platform: Option<usize>,
+    /// The custom time-window input buffer, `Some` while the operator is
+    /// typing a window (`5` enters the mode, `Esc` cancels, `Enter` applies).
+    pub input: Option<String>,
+    /// True after an `Enter` whose buffer failed to parse, so the prompt can
+    /// show an `invalid` hint while the operator edits.
+    pub input_error: bool,
 }
 
 impl ChartWindow {
@@ -21,6 +27,8 @@ impl ChartWindow {
         Self {
             visible_platforms: HashMap::new(),
             hovered_platform: None,
+            input: None,
+            input_error: false,
         }
     }
 
@@ -89,6 +97,27 @@ impl ChartWindow {
         ));
         spans.push(Span::styled("[[ ]]", Style::default().fg(Color::DarkGray)));
 
+        Line::from(spans)
+    }
+
+    /// The custom time-window prompt line, drawn below the toolbar while the
+    /// operator is typing. Low-contrast; a failed parse adds a warning hint.
+    fn input_prompt_line(&self) -> Line<'static> {
+        let buffer = self.input.as_deref().unwrap_or("");
+        let mut spans = vec![
+            Span::styled("  window: ", Style::default().fg(Color::DarkGray)),
+            Span::styled(format!("{}_", buffer), Style::default().fg(Color::White)),
+        ];
+        if self.input_error {
+            spans.push(Span::styled(
+                "  invalid",
+                Style::default().fg(Color::Yellow),
+            ));
+        }
+        spans.push(Span::styled(
+            "  (e.g. 2, 15m, 3h, 2w, all)  Enter=set  Esc=cancel",
+            Style::default().fg(Color::DarkGray),
+        ));
         Line::from(spans)
     }
 
@@ -276,7 +305,7 @@ impl Window for ChartWindow {
         hotkey_text.push(' ');
         hotkey_text.push_str(&hotkeys.format_window(
             "chart",
-            &["5m", "1h", "6h", "24h", "toggle", "zoom-in", "zoom-out", "popout"],
+            &["5m", "1h", "6h", "24h", "custom", "toggle", "zoom-in", "zoom-out", "popout"],
         ));
         let hotkey = crate::windows::hotkey_wrap::layout(
             &[(hotkey_text, Style::default().fg(Color::DarkGray))],
@@ -297,12 +326,27 @@ impl Window for ChartWindow {
         let toolbar_para = Paragraph::new(toolbar);
         toolbar_para.render(toolbar_area, buf);
 
-        // Chart area (below toolbar)
+        // Custom-window input prompt (one line below the toolbar) while the
+        // operator is typing. The chart shifts down to make room for it.
+        let chart_top = if self.input.is_some() && inner.height > 1 {
+            let prompt_area = Rect {
+                x: inner.x,
+                y: inner.y + 1,
+                width: inner.width,
+                height: 1,
+            };
+            Paragraph::new(self.input_prompt_line()).render(prompt_area, buf);
+            inner.y + 2
+        } else {
+            inner.y + 1
+        };
+
+        // Chart area (below toolbar / prompt)
         let chart_area = Rect {
             x: inner.x,
-            y: inner.y + 1,
+            y: chart_top,
             width: inner.width,
-            height: inner.height.saturating_sub(1),
+            height: inner.height.saturating_sub(chart_top - inner.y),
         };
 
         let chart_lines = self.chart_lines(chart_area, stats, colors);
@@ -331,6 +375,46 @@ impl Window for ChartWindow {
     }
 
     fn handle_key(&mut self, key: crossterm::event::KeyEvent, stats: &mut GlobalStats) -> Option<Action> {
+        // Custom time-window input mode: capture the typed window until Enter
+        // (parse + apply) or Esc (cancel). Every key is consumed here so none
+        // of the chart's other bindings fire while typing.
+        if self.input.is_some() {
+            match key.code {
+                crossterm::event::KeyCode::Char(c) => {
+                    if let Some(buf) = self.input.as_mut() {
+                        buf.push(c);
+                    }
+                    self.input_error = false;
+                }
+                crossterm::event::KeyCode::Backspace => {
+                    if let Some(buf) = self.input.as_mut() {
+                        buf.pop();
+                    }
+                    self.input_error = false;
+                }
+                crossterm::event::KeyCode::Esc => {
+                    self.input = None;
+                    self.input_error = false;
+                }
+                crossterm::event::KeyCode::Enter => {
+                    let parsed = self
+                        .input
+                        .as_deref()
+                        .and_then(crate::db::parse_chart_time);
+                    match parsed {
+                        Some(t) => {
+                            stats.chart_time = t;
+                            self.input = None;
+                            self.input_error = false;
+                        }
+                        None => self.input_error = true,
+                    }
+                }
+                _ => {}
+            }
+            return Some(Action::Noop);
+        }
+
         match key.code {
             crossterm::event::KeyCode::Char('[') => {
                 stats.chart_time = stats.chart_time.prev();
@@ -355,6 +439,11 @@ impl Window for ChartWindow {
             }
             crossterm::event::KeyCode::Char('4') => {
                 stats.chart_time = ChartTime::Secs(24 * 3600);
+                Some(Action::Noop)
+            }
+            crossterm::event::KeyCode::Char('5') => {
+                self.input = Some(String::new());
+                self.input_error = false;
                 Some(Action::Noop)
             }
             crossterm::event::KeyCode::Char('h')
@@ -600,6 +689,7 @@ mod tests {
             autostart: false,
             version: String::new(),
             git_commit: String::new(),
+            setup_url: String::new(),
             authority: 0,
             price: 0,
             min_rank: 0.0,
@@ -625,5 +715,85 @@ mod tests {
             ChartWindow::platform_color(&stats, &colors, "twitch"),
             crate::colors::nearest_xterm256(0x91, 0x46, 0xFF)
         );
+    }
+
+    #[test]
+    fn five_enters_custom_time_input_mode() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut w = ChartWindow::new();
+        let mut stats = GlobalStats::default();
+        let key = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::empty());
+
+        assert!(w.input.is_none());
+        assert_eq!(w.handle_key(key('5'), &mut stats), Some(Action::Noop));
+        assert_eq!(w.input.as_deref(), Some(""));
+        assert!(!w.input_error);
+    }
+
+    #[test]
+    fn typing_and_enter_applies_a_custom_window() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut w = ChartWindow::new();
+        let mut stats = GlobalStats::default();
+        let key = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::empty());
+
+        w.handle_key(key('5'), &mut stats);
+        for c in "15m".chars() {
+            w.handle_key(key(c), &mut stats);
+        }
+        assert_eq!(w.input.as_deref(), Some("15m"));
+        w.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()), &mut stats);
+        assert_eq!(stats.chart_time, crate::db::ChartTime::Secs(15 * 60));
+        assert!(w.input.is_none(), "a parsed window clears the buffer");
+        assert!(!w.input_error);
+    }
+
+    #[test]
+    fn backspace_edits_the_custom_window_buffer() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut w = ChartWindow::new();
+        let mut stats = GlobalStats::default();
+        let key = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::empty());
+
+        w.handle_key(key('5'), &mut stats);
+        w.handle_key(key('1'), &mut stats);
+        w.handle_key(key('2'), &mut stats);
+        assert_eq!(w.input.as_deref(), Some("12"));
+        w.handle_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::empty()), &mut stats);
+        assert_eq!(w.input.as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn invalid_input_stays_in_input_mode() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut w = ChartWindow::new();
+        let mut stats = GlobalStats::default();
+        let key = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::empty());
+
+        w.handle_key(key('5'), &mut stats);
+        for c in "xyz".chars() {
+            w.handle_key(key(c), &mut stats);
+        }
+        let before = stats.chart_time;
+        w.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()), &mut stats);
+        assert_eq!(stats.chart_time, before, "an unparseable window must not apply");
+        assert_eq!(w.input.as_deref(), Some("xyz"), "the buffer is kept for editing");
+        assert!(w.input_error, "the error hint is set");
+    }
+
+    #[test]
+    fn esc_cancels_custom_time_input() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut w = ChartWindow::new();
+        let mut stats = GlobalStats::default();
+        let key = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::empty());
+
+        w.handle_key(key('5'), &mut stats);
+        w.handle_key(key('2'), &mut stats);
+        let before = stats.chart_time;
+        w.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::empty()), &mut stats);
+        assert_eq!(stats.chart_time, before, "Esc keeps the current window");
+        assert!(w.input.is_none());
+        assert!(!w.input_error);
     }
 }

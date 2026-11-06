@@ -250,11 +250,64 @@ fn prepare_module_data_dir_in(data_dir: &Path, install_dir: &Path) -> std::io::R
             continue;
         }
         let dest = data_dir.join(&file_name);
-        if !dest.exists() {
+        if dest.exists() {
+            if is_top_level_json {
+                merge_missing_json(&dest, &path)?;
+            }
+        } else {
             std::fs::copy(&path, &dest)?;
         }
     }
     Ok(())
+}
+
+/// Merge keys from an install config into an existing data-dir config without
+/// overwriting operator values. This is what carries `module_specific` (TTS
+/// model/voice, Discord server list, term-chat filters) into data dirs that the
+/// engine created with only connection fields.
+fn merge_missing_json(dest: &Path, src: &Path) -> std::io::Result<()> {
+    let Ok(dest_raw) = std::fs::read_to_string(dest) else {
+        return Ok(());
+    };
+    let Ok(src_raw) = std::fs::read_to_string(src) else {
+        return Ok(());
+    };
+    let Ok(mut dest_json) = serde_json::from_str::<serde_json::Value>(&dest_raw) else {
+        return Ok(());
+    };
+    let Ok(src_json) = serde_json::from_str::<serde_json::Value>(&src_raw) else {
+        return Ok(());
+    };
+    if merge_value_missing(&mut dest_json, &src_json) {
+        if let Ok(pretty) = serde_json::to_string_pretty(&dest_json) {
+            std::fs::write(dest, pretty)?;
+        }
+    }
+    Ok(())
+}
+
+fn merge_value_missing(dst: &mut serde_json::Value, src: &serde_json::Value) -> bool {
+    use serde_json::Value;
+    match (dst, src) {
+        (Value::Object(dst_map), Value::Object(src_map)) => {
+            let mut changed = false;
+            for (key, src_val) in src_map {
+                match dst_map.get_mut(key) {
+                    Some(dst_val) => changed |= merge_value_missing(dst_val, src_val),
+                    None => {
+                        dst_map.insert(key.clone(), src_val.clone());
+                        changed = true;
+                    }
+                }
+            }
+            changed
+        }
+        (Value::Array(dst_arr), Value::Array(src_arr)) if dst_arr.is_empty() && !src_arr.is_empty() => {
+            *dst_arr = src_arr.clone();
+            true
+        }
+        _ => false,
+    }
 }
 
 /// The modules directory: the `--modules-dir` override when set, else the
@@ -420,6 +473,36 @@ mod tests {
         assert!(!data.join("notes.txt").exists(), "non-json files are not runtime state");
         assert!(!data.join("src").exists(), "source trees are never copied");
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prepare_module_data_dir_merges_missing_module_specific_keys() {
+        let root = std::env::temp_dir().join(format!("ckt-data-merge-{}", uuid::Uuid::now_v7()));
+        let install = root.join("install");
+        let data = root.join("data");
+        std::fs::create_dir_all(&install).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(
+            install.join("config.json"),
+            r#"{"ip":"127.0.0.1","module_specific":{"model":"voice-a","v":43,"servers":{"g":["c"]},"keep":"from-install"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            data.join("config.json"),
+            r#"{"ip":"127.0.0.1","module_specific":{"v":47,"keep":"operator"}}"#,
+        )
+        .unwrap();
+
+        prepare_module_data_dir_in(&data, &install).unwrap();
+        let merged: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(data.join("config.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(merged["module_specific"]["model"], "voice-a");
+        assert_eq!(merged["module_specific"]["v"], 47, "operator value wins");
+        assert_eq!(merged["module_specific"]["servers"]["g"][0], "c");
+        assert_eq!(merged["module_specific"]["keep"], "operator");
         let _ = std::fs::remove_dir_all(&root);
     }
 

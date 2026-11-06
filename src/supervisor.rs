@@ -235,6 +235,23 @@ const TERMINAL_EMULATOR_HINTS: &[&str] = &[
     "terminator",
 ];
 
+/// Valid terminal emulators that should sort LAST in the auto-selected default
+/// priority, because they are heavy novelty renderers that burn CPU (and in
+/// turn WindowServer) even when idle. An operator can still pick one
+/// explicitly; this only keeps the auto-default from landing on it.
+const TERMINAL_EMULATOR_DEPRIORITIZED: &[&str] = &[
+    "cool-retro-term", // software CRT shader, constant redraw
+];
+
+/// Sort key for discovered emulators: deprioritized names last, otherwise
+/// alphabetical (case-insensitive, so `Ghostty` and `ghostty` order together).
+fn terminal_emulator_priority_key(name: &str) -> (u8, String) {
+    let deprioritized = TERMINAL_EMULATOR_DEPRIORITIZED
+        .iter()
+        .any(|d| name.eq_ignore_ascii_case(d));
+    (deprioritized as u8, name.to_ascii_lowercase())
+}
+
 /// Names that contain a [`TERMINAL_EMULATOR_HINTS`] substring but are NOT
 /// terminal emulators. The classifier refuses these outright.
 const TERMINAL_EMULATOR_BLOCKLIST: &[&str] = &[
@@ -330,7 +347,7 @@ pub fn discover_terminal_emulators() -> Vec<String> {
                     }
                 })
                 .collect();
-            found.sort();
+            found.sort_by_key(|n| terminal_emulator_priority_key(n));
             found.dedup();
             found
         }
@@ -347,7 +364,7 @@ pub fn discover_terminal_emulators() -> Vec<String> {
                     }
                 }
             }
-            found.sort();
+            found.sort_by_key(|n| terminal_emulator_priority_key(n));
             found
         }
         "windows" => {
@@ -5090,6 +5107,7 @@ mod tests {
             autostart: false,
             version: String::new(),
             git_commit: String::new(),
+            setup_url: String::new(),
 
             authority: 0,
             price: 0,

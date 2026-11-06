@@ -4030,6 +4030,7 @@ mod tests {
             autostart: false,
             version: String::new(),
             git_commit: String::new(),
+            setup_url: String::new(),
 
             authority: 0,
             price: 0,
