@@ -1177,6 +1177,7 @@ pub fn launch_user_db() -> Result<Child, String> {
 }
 
 /// Build the launch command for a plugin: <launch_command> <command_flags> -- --ip --port --pin --name
+#[allow(dead_code)]
 fn build_module_command(p: &Plugin, port: u16, pin: u32) -> Vec<String> {
     let m = &p.manifest;
     let mut parts: Vec<String> = m.launch_command.split_whitespace().map(String::from).collect();
@@ -1212,6 +1213,7 @@ fn build_module_command(p: &Plugin, port: u16, pin: u32) -> Vec<String> {
 /// command line. `--name` pins the module's identity to its manifest name so
 /// two modules can never collide on a blank/"unnamed_module" identity — the
 /// engine rejects the placeholder name.
+#[allow(dead_code)]
 fn append_conn_args(parts: &mut Vec<String>, port: u16, pin: u32, name: &str) {
     if parts.iter().any(|s| s == "run" || s == "start" || s == "exec") {
         parts.push("--".into());
@@ -1268,6 +1270,7 @@ fn module_binary(p: &Plugin) -> Option<PathBuf> {
 /// True when the prebuilt binary is older than any source file in the module
 /// directory (so running it would silently run stale code). A module with no
 /// `Cargo.toml` (pure-binary, no source) is never stale.
+#[allow(dead_code)]
 fn binary_is_stale(dir: &Path, bin: &Path) -> bool {
     if !dir.join("Cargo.toml").exists() {
         return false;
@@ -1327,6 +1330,7 @@ pub fn rotate_log(path: &Path, max_bytes: u64, keep: usize) {
 /// the module's `cockatiel_module_info.json`. Only called after a build that
 /// actually produced the binary, so there is never a route to a binary that
 /// failed to build.
+#[allow(dead_code)]
 fn record_binary_route(p: &Plugin, path: &Path) {
     let manifest_path = p.directory.join(crate::plugins::MANIFEST_FILENAME);
     let Ok(data) = std::fs::read_to_string(&manifest_path) else { return };
@@ -1833,6 +1837,7 @@ fn macos_bundle_identifier(path: &std::path::Path) -> Option<String> {
 
 /// Build a compiled module: run its `build_command`/`build_flags` (or
 /// `cargo build --release` for cargo, or the launch command for runtimes).
+#[allow(dead_code)]
 async fn build_module(p: &Plugin) -> Result<(), String> {
     let (cmd, flags): (Vec<String>, Vec<String>) =
         if let Some(bc) = &p.manifest.build_command {
@@ -1880,6 +1885,7 @@ async fn build_module(p: &Plugin) -> Result<(), String> {
 ///  - prebuilt binary (this OS) exists and not force-rebuilding → run it
 ///  - binary configured but missing / force-rebuilding → build it, then run it
 ///  - no binary configured (interpreted) → run launch_command + flags
+#[allow(dead_code)]
 async fn module_run_parts(p: &Plugin, port: u16, pin: u32, force_rebuild: bool) -> Result<(String, Vec<String>), String> {
     let bin = module_binary(p);
     // A stale prebuilt binary (source edited since it was built) counts as
@@ -1919,6 +1925,7 @@ pub enum LaunchMode {
 
 /// Resolve the (command, args) to launch a module under the given mode, doing
 /// any build inline. Slow for cold builds — run this on a background task.
+#[allow(dead_code)]
 pub async fn resolve_launch(p: &Plugin, port: u16, pin: u32, mode: LaunchMode) -> Result<(String, Vec<String>), String> {
     match mode {
         LaunchMode::Prebuilt => module_run_parts(p, port, pin, false).await,
@@ -1934,6 +1941,7 @@ pub async fn resolve_launch(p: &Plugin, port: u16, pin: u32, mode: LaunchMode) -
 }
 
 /// Run the configured prebuilt binary directly (no build, no staleness check).
+#[allow(dead_code)]
 fn run_force_binary(p: &Plugin, port: u16, pin: u32) -> Option<(String, Vec<String>)> {
     let bin = module_binary(p)?;
     if !bin.exists() {

@@ -520,7 +520,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         &mut supervisor,
         plugins,
         port,
-        pin,
         rebuild_rx,
         restart_rx,
         retry_rx,
@@ -823,7 +822,6 @@ async fn run_app(
     supervisor: &mut supervisor::ProcessTable,
     mut plugins: Vec<crate::plugins::Plugin>,
     port: u16,
-    pin: u32,
     mut rebuild_rx: mpsc::UnboundedReceiver<String>,
     mut restart_rx: mpsc::UnboundedReceiver<String>,
     mut retry_rx: mpsc::UnboundedReceiver<(String, supervisor::LaunchMode)>,
@@ -950,7 +948,6 @@ async fn run_app(
                         supervisor,
                         &mut plugins,
                         port,
-                        pin,
                         &ws_command_tx,
                         ws_addr,
                         &ws_auth_token,
@@ -981,10 +978,7 @@ async fn run_app(
                         state.maybe_open_support_popup_on_connect(true);
                         auto_start_once(
                             state,
-                            supervisor,
                             &plugins,
-                            port,
-                            pin,
                             &ws_command_tx,
                         ).await;
                     }
@@ -992,7 +986,7 @@ async fn run_app(
             }
             maybe_rebuild = rebuild_rx.recv() => {
                 if let Some(name) = maybe_rebuild {
-                    handle_startup_crash(state, &name, supervisor, &plugins, port, pin).await;
+                    handle_startup_crash(state, &name, supervisor, &plugins, &ws_command_tx).await;
                 }
             }
             maybe_restart = restart_rx.recv() => {
@@ -1010,14 +1004,14 @@ async fn run_app(
                 // the operator changed its state meanwhile (stopped it, or
                 // manually started it — the manual start transitioned the
                 // status to "building"/"starting", so this fires and no-ops).
-                if let Some((name, mode)) = maybe_retry {
+                if let Some((name, _)) = maybe_retry {
                     let still_pending = {
                         let runs = state.module_runs.lock().unwrap();
                         runs.get(&name).map(|s| s.as_str()) == Some("restarting")
                     };
                     if still_pending {
                         supervisor_log(state, format!("[supervisor] relaunching {} after crash backoff", name));
-                        request_launch(state, &name, supervisor, &plugins, port, pin, mode);
+                        request_launch(state, &name, &plugins, &ws_command_tx);
                     }
                 }
             }
@@ -1081,10 +1075,8 @@ async fn run_app(
                 // wake, not only when an input event happens to arrive.
                 apply_confirmed_launch(
                     state,
-                    supervisor,
                     &plugins,
-                    port,
-                    pin,
+                    &ws_command_tx,
                 );
                 // Refresh the RAM column at most once every two seconds. The
                 // sample is one `ps` call for the whole supervisor; the map is
@@ -1657,7 +1649,6 @@ async fn handle_input_event(
     supervisor: &mut supervisor::ProcessTable,
     plugins: &mut Vec<crate::plugins::Plugin>,
     port: u16,
-    pin: u32,
     ws_command_tx: &mpsc::UnboundedSender<WsCommand>,
     ws_addr: std::net::SocketAddr,
     ws_auth_token: &str,
@@ -1738,7 +1729,6 @@ async fn handle_input_event(
                         supervisor,
                         plugins,
                         port,
-                        pin,
                         ws_command_tx,
                         ws_addr,
                         ws_auth_token,
@@ -1766,7 +1756,6 @@ async fn handle_input_event(
                         supervisor,
                         plugins,
                         port,
-                        pin,
                         ws_command_tx,
                         ws_addr,
                         ws_auth_token,
@@ -1914,7 +1903,6 @@ async fn handle_input_event(
                         supervisor,
                         plugins,
                         port,
-                        pin,
                         ws_command_tx,
                         ws_addr,
                         ws_auth_token,
@@ -1946,15 +1934,7 @@ async fn handle_input_event(
                 if is_start && focused_selection_is_module(state) {
                     let name = selected_module_name(state);
                     if !name.is_empty() {
-                        request_launch(
-                            state,
-                            &name,
-                            supervisor,
-                            &*plugins,
-                            port,
-                            pin,
-                            supervisor::LaunchMode::Rebuild,
-                        );
+                        request_launch(state, &name, &*plugins, ws_command_tx);
                         return Ok(false);
                     }
                 }
@@ -1992,7 +1972,6 @@ async fn handle_input_event(
                         supervisor,
                         plugins,
                         port,
-                        pin,
                         ws_command_tx,
                         ws_addr,
                         ws_auth_token,
@@ -2016,7 +1995,6 @@ async fn handle_input_event(
                         supervisor,
                         plugins,
                         port,
-                        pin,
                         ws_command_tx,
                         ws_addr,
                         ws_auth_token,
@@ -2114,7 +2092,6 @@ async fn handle_input_event(
                                     supervisor,
                                     plugins,
                                     port,
-                                    pin,
                                     ws_command_tx,
                                     ws_addr,
                                     ws_auth_token,
@@ -2858,8 +2835,7 @@ fn adopt_module(
     mode: AdoptMode,
     supervisor: &mut supervisor::ProcessTable,
     plugins: &mut Vec<crate::plugins::Plugin>,
-    port: u16,
-    pin: u32,
+    ws_command_tx: &mpsc::UnboundedSender<WsCommand>,
 ) {
     // Validate + name the module from its manifest. Quiet: a failure is logged
     // through the log window, not printed over the live UI.
@@ -2916,40 +2892,34 @@ fn adopt_module(
         supervisor_log(state, format!("[supervisor] module '{}' re-added (already running)", name));
         return;
     }
-    request_launch(state, &name, supervisor, plugins, port, pin, supervisor::LaunchMode::Prebuilt);
+    request_launch(state, &name, plugins, ws_command_tx);
     supervisor_log(
         state,
         format!("[supervisor] added module '{}' from {} — launching", name, module_dir.display()),
     );
 }
 
-/// Request a module launch: resolve the launch command (building if needed) on
-/// a BACKGROUND task so a cold build never blocks the UI loop, then report the
-/// outcome back through `launch_rx` where `handle_launch_result` spawns it.
-/// Returns true when the request was accepted.
+/// Request a module launch by delegating it to the engine via the `module_start`
+/// query. The engine owns module process supervision (start/stop/restart), so
+/// the TUI no longer resolves or spawns module children locally. Returns true
+/// when the request was accepted.
 fn request_launch(
     state: &mut AppState,
     name: &str,
-    supervisor: &mut supervisor::ProcessTable,
     plugins: &[crate::plugins::Plugin],
-    port: u16,
-    pin: u32,
-    mode: supervisor::LaunchMode,
+    ws_command_tx: &mpsc::UnboundedSender<WsCommand>,
 ) -> bool {
-    let Some(plugin) = plugins.iter().find(|p| p.manifest.name == name) else {
-        return false;
-    };
-    if supervisor.contains_key(name) {
+    if !plugins.iter().any(|p| p.manifest.name == name) {
         return false;
     }
-    // Don't stack a launch while one is already resolving. "restarting" is NOT
-    // excluded: it means a crash-ladder backoff is pending, and an explicit
-    // operator start (or the backoff firing) should be allowed to launch now —
-    // the pending retry handler skips if the status has moved past "restarting".
+    // Dedup: an already-starting/building module must not double-launch, and a
+    // connected one must not be restarted by an ordinary start request. The old
+    // code used `supervisor.contains_key` for the "running" check plus a
+    // "building"/"starting" guard; both now live in `module_runs`.
     {
         let runs = state.module_runs.lock().unwrap();
         match runs.get(name).map(|s| s.as_str()) {
-            Some("building") | Some("starting") => return false,
+            Some("building") | Some("starting") | Some("connected") => return false,
             _ => {}
         }
     }
@@ -2957,16 +2927,13 @@ fn request_launch(
         .module_runs
         .lock()
         .unwrap()
-        .insert(name.to_string(), "building".to_string());
-
-    let Some(launch_tx) = state.launch_tx.clone() else {
-        return false;
-    };
-    let plugin = plugin.clone();
-    tokio::spawn(async move {
-        let result = supervisor::resolve_launch(&plugin, port, pin, mode).await;
-        let _ = launch_tx.send((plugin.manifest.name, result));
-    });
+        .insert(name.to_string(), "starting".to_string());
+    send_engine_query(
+        ws_command_tx,
+        "module_start".to_string(),
+        serde_json::json!({ "name": name }).to_string(),
+    );
+    supervisor_log(state, format!("[supervisor] requested engine start for {name}"));
     true
 }
 
@@ -2974,16 +2941,13 @@ fn request_launch(
 /// draw tick so a result arriving without further input still launches (the
 /// old input-only check could sit on a confirmed save forever).
 ///
-/// A module that is already running is stopped first: its old process cannot
-/// know about credentials written after it started, so restarting is the only
-/// way the save can take effect. The relaunch is the same `Prebuilt` path an
-/// ordinary start uses, so it never blocks the UI on a cold build.
+/// A module that is already running must be restarted so a credential save
+/// written after it started can take effect. The engine's `module_start` stops
+/// any existing child before starting, so the TUI just delegates the relaunch.
 fn apply_confirmed_launch(
     state: &mut AppState,
-    supervisor: &mut supervisor::ProcessTable,
     plugins: &[crate::plugins::Plugin],
-    port: u16,
-    pin: u32,
+    ws_command_tx: &mpsc::UnboundedSender<WsCommand>,
 ) {
     if !state.pending_launch_confirmed {
         return;
@@ -2994,35 +2958,15 @@ fn apply_confirmed_launch(
     };
     state.pending_launch_confirmed = false;
 
-    if supervisor.contains_key(&name) {
-        state
-            .module_runs
-            .lock()
-            .unwrap()
-            .insert(name.clone(), "stopped".to_string());
-        if let Some(proc) = supervisor.remove(&name) {
-            let mut proc = proc.lock().unwrap();
-            supervisor_log(
-                state,
-                format!(
-                    "[supervisor] {} credentials saved — restarting (pid {})",
-                    name,
-                    proc.pid()
-                ),
-            );
-            proc.kill();
-        }
-    }
+    // Mark it stopped first so `request_launch`'s dedup does not treat a
+    // still-"connected" module as already running and skip the relaunch.
+    state
+        .module_runs
+        .lock()
+        .unwrap()
+        .insert(name.clone(), "stopped".to_string());
 
-    if !request_launch(
-        state,
-        &name,
-        supervisor,
-        plugins,
-        port,
-        pin,
-        supervisor::LaunchMode::Prebuilt,
-    ) {
+    if !request_launch(state, &name, plugins, ws_command_tx) {
         supervisor_log(
             state,
             format!(
@@ -3088,10 +3032,7 @@ fn autostart_decision(entry: Option<&crate::db::ModuleStatus>) -> AutostartDecis
 /// credential fields to ask for is skipped with a clear log line.
 async fn auto_start_once(
     state: &mut AppState,
-    supervisor: &mut supervisor::ProcessTable,
     plugins: &[crate::plugins::Plugin],
-    port: u16,
-    pin: u32,
     ws_command_tx: &mpsc::UnboundedSender<WsCommand>,
 ) {
     let autostart: Vec<String> = autostart_module_names(plugins);
@@ -3112,7 +3053,7 @@ async fn auto_start_once(
                     // Skip already-running and already-starting modules; each
                     // launch is async (build can take a while) and reports back
                     // via launch_rx.
-                    request_launch(state, name, supervisor, plugins, port, pin, supervisor::LaunchMode::Prebuilt);
+                    request_launch(state, name, plugins, ws_command_tx);
                 }
                 AutostartDecision::Credentials => {
                     if let Some(module) = entry {
@@ -3430,8 +3371,7 @@ async fn handle_startup_crash(
     name: &str,
     supervisor: &mut supervisor::ProcessTable,
     plugins: &[crate::plugins::Plugin],
-    port: u16,
-    pin: u32,
+    ws_command_tx: &mpsc::UnboundedSender<WsCommand>,
 ) {
     if explicitly_stopped(state, name) {
         return;
@@ -3453,15 +3393,7 @@ async fn handle_startup_crash(
         let mut proc = proc.lock().unwrap();
         proc.kill();
     }
-    request_launch(
-        state,
-        name,
-        supervisor,
-        plugins,
-        port,
-        pin,
-        supervisor::LaunchMode::Rebuild,
-    );
+    request_launch(state, name, plugins, ws_command_tx);
 }
 
 /// Set a module's autostart flag in its manifest file on disk.
@@ -3879,7 +3811,6 @@ async fn dispatch_action(
     supervisor: &mut supervisor::ProcessTable,
     plugins: &mut Vec<crate::plugins::Plugin>,
     port: u16,
-    pin: u32,
     ws_command_tx: &mpsc::UnboundedSender<WsCommand>,
     ws_addr: std::net::SocketAddr,
     ws_auth_token: &str,
@@ -3954,7 +3885,7 @@ async fn dispatch_action(
             return Ok(false);
         }
         Action::AdoptModule(dir, mode) => {
-            adopt_module(state, &dir, mode, supervisor, plugins, port, pin);
+            adopt_module(state, &dir, mode, supervisor, plugins, ws_command_tx);
             state.force_full_redraw = true;
             return Ok(false);
         }
@@ -4029,7 +3960,7 @@ async fn dispatch_action(
                 supervisor_log(state, engine_start_note(&outcome));
                 return Ok(false);
             }
-            if plugins.iter().any(|p| p.manifest.name == name) && !supervisor.contains_key(&name) {
+            if plugins.iter().any(|p| p.manifest.name == name) {
                 // If the module declares credentials it doesn't have yet,
                 // ask for them via the prompt subwindow instead of launching a
                 // process that would hang waiting for interactive input.
@@ -4051,15 +3982,7 @@ async fn dispatch_action(
                         start_credential_session(state, module);
                     }
                 } else {
-                    request_launch(
-                        state,
-                        &name,
-                        supervisor,
-                        plugins,
-                        port,
-                        pin,
-                        supervisor::LaunchMode::Prebuilt,
-                    );
+                    request_launch(state, &name, plugins, ws_command_tx);
                 }
             }
         }
@@ -4106,13 +4029,12 @@ async fn dispatch_action(
                     .selected_prompt
                     .min(state.pending_prompt.len() - 1);
             }
-            if let Some(proc) = supervisor.remove(&name) {
-                let mut proc = proc.lock().unwrap();
-                supervisor_log(state, format!("[supervisor] Killing {} (pid {})", name, proc.pid()));
-                proc.kill();
-            } else {
-                supervisor_log(state, format!("[supervisor] {} is not running (nothing to kill)", name));
-            }
+            send_engine_query(
+                ws_command_tx,
+                "module_stop".to_string(),
+                serde_json::json!({ "name": name }).to_string(),
+            );
+            supervisor_log(state, format!("[supervisor] requested engine stop for {name}"));
         }
         Action::DuplicateModule(name) => {
             // Copy the selected module under a NEW name: the engine assigns a
@@ -4148,7 +4070,7 @@ async fn dispatch_action(
                 state,
                 format!("[supervisor] copied {} → {} (new instance UUID + own process)", name, new_name),
             );
-            request_launch(state, &new_name, supervisor, &*plugins, port, pin, supervisor::LaunchMode::Prebuilt);
+            request_launch(state, &new_name, &*plugins, ws_command_tx);
         }
         Action::DeleteModule(name) => {
             // Confirm before destroying the module's registration.
@@ -5645,7 +5567,6 @@ mod tests {
                 &mut supervisor,
                 &mut plugins,
                 0,
-                0,
                 &tx,
                 "127.0.0.1:1".parse().unwrap(),
                 "",
@@ -6684,7 +6605,6 @@ mod engine_lifecycle_tests {
                     &mut supervisor,
                     &mut plugins,
                     0,
-                    0,
                     &tx,
                     "127.0.0.1:1".parse().unwrap(),
                     "",
@@ -7290,12 +7210,11 @@ mod stale_connected_tests {
 mod module_stop_tests {
     //! Stopping a module must work no matter what the module is doing — in
     //! particular while it is parked on a Prompt awaiting the operator. These
-    //! tests pin the two halves of that guarantee: `StopModule` really kills the
-    //! tracked child and clears its stale prompt, and no automatic recovery path
-    //! may relaunch a module the operator explicitly stopped.
+    //! tests pin the two halves of that guarantee: `StopModule` delegates the
+    //! stop to the engine and clears the module's stale prompt, and no automatic
+    //! recovery path may relaunch a module the operator explicitly stopped.
     use super::*;
     use crate::app::{PendingPrompt, Window, WindowId};
-    use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
     /// App state with the `youtube-adapter` module row selected and a pending
@@ -7369,44 +7288,18 @@ mod module_stop_tests {
         s
     }
 
-    /// A real, long-lived child in its own process group — the same shape every
-    /// supervisor child has, so the group TERM/KILL in `ManagedProcess::kill`
-    /// actually reaches it.
-    fn track_sleep_module(table: &mut supervisor::ProcessTable, name: &str) -> u32 {
-        let mut cmd = std::process::Command::new("/bin/sh");
-        cmd.args(["-c", "sleep 300"]);
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            cmd.process_group(0);
-        }
-        let child = cmd.spawn().expect("spawn a stand-in module");
-        let pid = child.id();
-        table.insert(
-            name.to_string(),
-            Arc::new(Mutex::new(supervisor::ManagedProcess {
-                child,
-                terminal_window: None,
-                terminal_pidfile: None,
-            })),
-        );
-        pid
-    }
-
     #[tokio::test(flavor = "multi_thread")]
-    async fn stop_kills_a_prompt_parked_module_and_clears_its_prompt() {
+    async fn stop_delegates_to_the_engine_and_clears_its_prompt() {
         let mut s = module_state("connected");
         let mut table: supervisor::ProcessTable = Default::default();
-        let pid = track_sleep_module(&mut table, "youtube-adapter");
         let mut plugins: Vec<crate::plugins::Plugin> = Vec::new();
-        let (tx, _rx) = mpsc::unbounded_channel::<WsCommand>();
+        let (tx, mut rx) = mpsc::unbounded_channel::<WsCommand>();
 
         dispatch_action(
             &mut s,
             Action::StopModule("youtube-adapter".into()),
             &mut table,
             &mut plugins,
-            0,
             0,
             &tx,
             "127.0.0.1:1".parse().unwrap(),
@@ -7415,10 +7308,6 @@ mod module_stop_tests {
         .await
         .unwrap();
 
-        assert!(
-            !table.contains_key("youtube-adapter"),
-            "a stopped module must be untracked"
-        );
         assert_eq!(
             s.module_runs
                 .lock()
@@ -7428,13 +7317,16 @@ mod module_stop_tests {
             Some("stopped")
         );
         assert!(
-            !supervisor::pid_alive(pid as i32),
-            "the module process must be force-killed (TERM -> KILL)"
-        );
-        assert!(
             s.pending_prompt.is_empty(),
             "a stopped module's queued prompt must be dropped, not left to time out"
         );
+        match rx.try_recv() {
+            Ok(WsCommand::SendQuery { query_id, sql }) => {
+                assert_eq!(query_id, "module_stop");
+                assert_eq!(sql, serde_json::json!({ "name": "youtube-adapter" }).to_string());
+            }
+            other => panic!("expected a module_stop query, got {other:?}"),
+        }
     }
 
     /// The unguarded startup-rebuild path was the hole: a process monitor that
@@ -7446,7 +7338,8 @@ mod module_stop_tests {
         let mut s = module_state("stopped");
         let mut table: supervisor::ProcessTable = Default::default();
         let plugins: Vec<crate::plugins::Plugin> = Vec::new();
-        handle_startup_crash(&mut s, "youtube-adapter", &mut table, &plugins, 0, 0).await;
+        let (dummy_tx, _dummy_rx) = mpsc::unbounded_channel::<WsCommand>();
+        handle_startup_crash(&mut s, "youtube-adapter", &mut table, &plugins, &dummy_tx).await;
         assert!(
             s.rebuild_attempts.lock().unwrap().is_empty(),
             "a stopped module must never be queued for a rebuild"
@@ -7461,7 +7354,8 @@ mod module_stop_tests {
         let mut s = module_state("starting");
         let mut table: supervisor::ProcessTable = Default::default();
         let plugins: Vec<crate::plugins::Plugin> = Vec::new();
-        handle_startup_crash(&mut s, "youtube-adapter", &mut table, &plugins, 0, 0).await;
+        let (dummy_tx, _dummy_rx) = mpsc::unbounded_channel::<WsCommand>();
+        handle_startup_crash(&mut s, "youtube-adapter", &mut table, &plugins, &dummy_tx).await;
         assert_eq!(
             s.rebuild_attempts
                 .lock()
@@ -7473,22 +7367,24 @@ mod module_stop_tests {
         );
     }
 
-    /// A confirmed credential save while the module is already running stops
-    /// the old process before relaunching, so the new credentials can take
-    /// effect (the action runs on the draw tick, not an input event).
+    /// A confirmed credential save delegates the relaunch to the engine rather
+    /// than killing a local child: it clears the pending state and sends a
+    /// `module_start` query (the engine stops any existing child itself).
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_confirmed_save_restarts_an_already_running_module() {
+    async fn a_confirmed_save_requests_an_engine_relaunch() {
         let mut s = module_state("connected");
         s.pending_launch = Some("youtube-adapter".into());
         s.pending_launch_confirmed = true;
-        let mut table: supervisor::ProcessTable = Default::default();
-        let pid = track_sleep_module(&mut table, "youtube-adapter");
-        let plugins: Vec<crate::plugins::Plugin> = Vec::new();
+        let manifest: crate::plugins::ModuleManifest =
+            serde_json::from_str(r#"{"name":"youtube-adapter"}"#).unwrap();
+        let plugins = vec![crate::plugins::Plugin {
+            manifest,
+            directory: std::path::PathBuf::new(),
+        }];
+        let (tx, mut rx) = mpsc::unbounded_channel::<WsCommand>();
 
-        apply_confirmed_launch(&mut s, &mut table, &plugins, 0, 0);
+        apply_confirmed_launch(&mut s, &plugins, &tx);
 
-        assert!(!table.contains_key("youtube-adapter"), "the old process is stopped");
-        assert!(!supervisor::pid_alive(pid as i32), "the old process is killed");
         assert!(!s.pending_launch_confirmed);
         assert!(s.pending_launch.is_none());
         assert_eq!(
@@ -7497,9 +7393,16 @@ mod module_stop_tests {
                 .unwrap()
                 .get("youtube-adapter")
                 .map(|s| s.as_str()),
-            Some("stopped"),
-            "with no launch plugin the restart attempt fails cleanly, leaving a known state"
+            Some("starting"),
+            "the relaunch is delegated to the engine, so the TUI marks it starting"
         );
+        match rx.try_recv() {
+            Ok(WsCommand::SendQuery { query_id, sql }) => {
+                assert_eq!(query_id, "module_start");
+                assert_eq!(sql, serde_json::json!({ "name": "youtube-adapter" }).to_string());
+            }
+            other => panic!("expected a module_start query, got {other:?}"),
+        }
     }
 
     #[test]
