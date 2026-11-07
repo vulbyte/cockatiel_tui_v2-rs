@@ -5113,6 +5113,7 @@ mod tests {
             avg_ms: None,
             ram_bytes: None,
             autostart: false,
+            live_only: false,
             version: String::new(),
             git_commit: String::new(),
             setup_url: String::new(),

@@ -506,6 +506,10 @@ pub trait Window {
     /// opposite of its current (`current`) state. Only the modules window
     /// implements it.
     fn open_autostart_dialog(&mut self, _module: String, _current: bool) {}
+    /// Open the live-only confirmation dialog for `module`, targeting the
+    /// opposite of its current (`current`) state. Only the modules window
+    /// implements it.
+    fn open_live_only_dialog(&mut self, _module: String, _current: bool) {}
     /// Open the cost (points) editor for `module`, prefilled with `current`.
     fn open_price_dialog(&mut self, _module: String, _current: String) {}
     /// Open the minimum-rank (0-1) editor for `module`, prefilled with `current`.
@@ -2617,6 +2621,7 @@ mod shared_snapshot_tests {
             avg_ms: None,
             ram_bytes: None,
             autostart: false,
+            live_only: false,
             version: String::new(),
             git_commit: String::new(),
             setup_url: String::new(),

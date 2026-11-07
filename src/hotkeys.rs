@@ -26,6 +26,12 @@ pub enum Action {
     /// Write the module's autostart flag to `value`. Produced by the autostart
     /// confirmation dialog — never bound to a key directly.
     SetAutostart(String, bool),
+    /// The `Shift+L` key: open the live-only CONFIRMATION dialog for the
+    /// selected module (the dialog resolves to [`Action::SetLiveOnly`]).
+    ToggleLiveOnly(String),
+    /// Write the module's live-only flag to `value`. Produced by the live-only
+    /// confirmation dialog — never bound to a key directly.
+    SetLiveOnly(String, bool),
     /// The `C` key: open the cost (points) editor for the selected module.
     EditModulePrice(String),
     /// The `R` key: open the minimum-rank (0-1) editor for the selected module.
@@ -257,6 +263,7 @@ fn parse_action(s: &str) -> Action {
         "StopModule" => Action::StopModule(String::new()),
         "DeleteModule" => Action::DeleteModule(String::new()),
         "ToggleAutostart" => Action::ToggleAutostart(String::new()),
+        "ToggleLiveOnly" => Action::ToggleLiveOnly(String::new()),
         "EditModulePrice" => Action::EditModulePrice(String::new()),
         "EditModuleRank" => Action::EditModuleRank(String::new()),
         "EditModuleAuthority" => Action::EditModuleAuthority(String::new()),
@@ -369,6 +376,8 @@ pub fn action_label(action: &Action) -> &'static str {
         Action::DeleteModule(_) => "del",
         Action::ToggleAutostart(_) => "auto",
         Action::SetAutostart(_, _) => "autostart",
+        Action::ToggleLiveOnly(_) => "live-only",
+        Action::SetLiveOnly(_, _) => "set-live-only",
         Action::EditModulePrice(_) => "cost",
         Action::EditModuleRank(_) => "rank",
         Action::EditModuleAuthority(_) => "auth",
@@ -689,6 +698,10 @@ pub fn default_hotkeys() -> HotkeyConfig {
     module_actions.insert(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::empty()), Action::StopModule(String::new()));
     insert_shifted(&mut module_actions, 'D', Action::DeleteModule(String::new()));
     insert_shifted(&mut module_actions, 'A', Action::ToggleAutostart(String::new()));
+    // `Shift+L` toggles live-only (start automatically only while a stream is
+    // live). `L` is free in the modules window (the add-module browser uses it
+    // only inside its own modal link/move step, which consumes every key).
+    insert_shifted(&mut module_actions, 'L', Action::ToggleLiveOnly(String::new()));
     // `C` opens the cost (points) editor and `R` the minimum-rank (0-1) editor.
     // Duplicate stays on `y`, clear on `b`.
     insert_shifted(&mut module_actions, 'C', Action::EditModulePrice(String::new()));
@@ -953,6 +966,7 @@ mod tests {
         check('S', |a| matches!(a, Action::StartModule(_)));
         check('D', |a| matches!(a, Action::DeleteModule(_)));
         check('A', |a| matches!(a, Action::ToggleAutostart(_)));
+        check('L', |a| matches!(a, Action::ToggleLiveOnly(_)));
         check('C', |a| matches!(a, Action::EditModulePrice(_)));
         check('R', |a| matches!(a, Action::EditModuleRank(_)));
         check('G', |a| matches!(a, Action::EditModuleAuthority(_)));
@@ -989,6 +1003,8 @@ mod tests {
         // silent `Noop`s.
         assert_eq!(parse_action("EditConfig"), Action::EditConfig(String::new()));
         assert_eq!(parse_action("EditModuleAuthority"), Action::EditModuleAuthority(String::new()));
+        assert_eq!(parse_action("ToggleAutostart"), Action::ToggleAutostart(String::new()));
+        assert_eq!(parse_action("ToggleLiveOnly"), Action::ToggleLiveOnly(String::new()));
         assert_eq!(parse_action("EditUserDbConfig"), Action::EditUserDbConfig);
         assert_eq!(parse_action("EditTuiConfig"), Action::EditTuiConfig);
         assert_eq!(parse_action("RestartEngine"), Action::RestartEngine);
@@ -999,6 +1015,10 @@ mod tests {
         assert_eq!(action_label(&Action::RemoveEngine), "detach");
         assert_eq!(action_label(&Action::EditModuleAuthority(String::new())), "auth");
         assert_eq!(action_label(&Action::SetModuleAuthority(String::new(), 2)), "set-auth");
+        assert_eq!(action_label(&Action::ToggleAutostart(String::new())), "auto");
+        assert_eq!(action_label(&Action::SetAutostart(String::new(), true)), "autostart");
+        assert_eq!(action_label(&Action::ToggleLiveOnly(String::new())), "live-only");
+        assert_eq!(action_label(&Action::SetLiveOnly(String::new(), true)), "set-live-only");
     }
 
     /// The shifted module keys must not land on a global or editor binding
@@ -1007,7 +1027,7 @@ mod tests {
     #[test]
     fn the_shifted_keys_collide_with_nothing() {
         let cfg = keymap();
-        for ch in ['E', 'R', 'X', 'S', 'D', 'A', 'C', 'G', 'K', 'W'] {
+        for ch in ['E', 'R', 'X', 'S', 'D', 'A', 'L', 'C', 'G', 'K', 'W'] {
             for mods in [KeyModifiers::SHIFT, KeyModifiers::empty()] {
                 let k = KeyEvent::new(KeyCode::Char(ch), mods);
                 // `W` is the one intentional global shifted key: it pops out the

@@ -421,6 +421,7 @@ fn natural_column_widths(
         let price = format_price(module.price);
         grow(Column::Cost, &price);
         grow(Column::Autostart, if module.autostart { "A" } else { "" });
+        grow(Column::LiveOnly, if module.live_only { "L" } else { "" });
         grow(Column::Semver, &module.version);
         grow(Column::Git, &module.git_commit);
         let ms = format_ms(module.avg_ms);
@@ -729,8 +730,8 @@ fn hint_labels(row: GroupedRow, engine_removed: bool) -> &'static [&'static str]
             "edit", "start", "stop", "restart", "detach", "select", "popout", "users",
         ],
         EntryKind::Module(_) => &[
-            "start", "stop", "del", "cost", "rank", "auto", "copy", "creds", "edit", "clear",
-            "test", "select", "popout", "users",
+            "start", "stop", "del", "cost", "rank", "auto", "live-only", "copy", "creds", "edit",
+            "clear", "test", "select", "popout", "users",
         ],
     }
 }
@@ -936,6 +937,8 @@ pub struct ModulesWindow {
 enum ModuleDialog {
     /// `A`: confirm toggling autostart to `enable`.
     Autostart { module: String, enable: bool },
+    /// `Shift+L`: confirm toggling live-only to `enable`.
+    LiveOnly { module: String, enable: bool },
     /// `C`: type a new price (points).
     Price { module: String, input: String },
     /// `R`: type a new minimum rank (0-1).
@@ -969,6 +972,29 @@ fn render_dialog(dialog: &Option<ModuleDialog>, area: Rect, buf: &mut Buffer, co
                 (String::new(), Style::default()),
                 (
                     " Autostart modules launch when the engine starts.".to_string(),
+                    Style::default().fg(Color::Gray),
+                ),
+                (String::new(), Style::default()),
+                (
+                    " [y] yes    [n/esc] no".to_string(),
+                    Style::default().fg(Color::Cyan),
+                ),
+            ],
+        ),
+        ModuleDialog::LiveOnly { module, enable } => (
+            " live only ",
+            vec![
+                (
+                    format!(
+                        " {} live only for {}?",
+                        if *enable { "Enable" } else { "Disable" },
+                        module
+                    ),
+                    bold,
+                ),
+                (String::new(), Style::default()),
+                (
+                    " Live-only modules start automatically only while a stream is live.".to_string(),
                     Style::default().fg(Color::Gray),
                 ),
                 (String::new(), Style::default()),
@@ -3265,6 +3291,14 @@ impl Window for ModulesWindow {
                                             Color::DarkGray
                                         }),
                                     ),
+                                    Column::LiveOnly => (
+                                        if module.live_only { "L" } else { "" }.to_string(),
+                                        row_style.fg(if is_selected {
+                                            Color::Black
+                                        } else {
+                                            Color::DarkGray
+                                        }),
+                                    ),
                                     Column::Semver => (
                                         module.version.clone(),
                                         row_style.fg(if is_selected {
@@ -3651,6 +3685,17 @@ impl Window for ModulesWindow {
                     Some(Action::Noop)
                 }
             },
+            ModuleDialog::LiveOnly { module, enable } => match key.code {
+                KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => {
+                    Some(Action::SetLiveOnly(module, enable))
+                }
+                KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => Some(Action::Noop),
+                _ => {
+                    // Any other key is consumed but keeps the dialog open.
+                    self.dialog = Some(ModuleDialog::LiveOnly { module, enable });
+                    Some(Action::Noop)
+                }
+            },
             ModuleDialog::Price { module, mut input } => match key.code {
                 KeyCode::Enter => Some(Action::SetModulePrice(module, input)),
                 KeyCode::Esc => Some(Action::Noop),
@@ -3733,6 +3778,13 @@ impl Window for ModulesWindow {
 
     fn open_autostart_dialog(&mut self, module: String, current: bool) {
         self.dialog = Some(ModuleDialog::Autostart {
+            module,
+            enable: !current,
+        });
+    }
+
+    fn open_live_only_dialog(&mut self, module: String, current: bool) {
+        self.dialog = Some(ModuleDialog::LiveOnly {
             module,
             enable: !current,
         });
@@ -4028,6 +4080,7 @@ mod tests {
             avg_ms: None,
             ram_bytes: None,
             autostart: false,
+            live_only: false,
             version: String::new(),
             git_commit: String::new(),
             setup_url: String::new(),
@@ -6760,7 +6813,7 @@ mod engine_row_tests {
             bar
         );
         // Spelled out, so a regression names the key that leaked back in.
-        for gone in ["del:[D]", "auto:[A]", "copy:[y]", "clear:[b]", "test:[t]"] {
+        for gone in ["del:[D]", "auto:[A]", "live-only:[L]", "copy:[y]", "clear:[b]", "test:[t]"] {
             assert!(
                 !bar.contains(gone),
                 "the engine row must not advertise {:?}:\n{}",
@@ -6788,8 +6841,8 @@ mod engine_row_tests {
         assert_eq!(
             bar_labels(&bar),
             vec![
-                "nav", "start", "stop", "del", "cost", "rank", "auto", "copy", "creds", "edit",
-                "clear", "test", "select", "popout", "users", "pause"
+                "nav", "start", "stop", "del", "cost", "rank", "auto", "liveonly", "copy", "creds",
+                "edit", "clear", "test", "select", "popout", "users", "pause"
             ],
             "module bar:\n{}",
             bar

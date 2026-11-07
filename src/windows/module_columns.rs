@@ -29,6 +29,7 @@ pub enum Column {
     Time,
     Ram,
     Autostart,
+    LiveOnly,
     Role,
     Rank,
     Cost,
@@ -37,7 +38,7 @@ pub enum Column {
 }
 
 /// The number of columns the table knows about.
-pub const COLUMN_COUNT: usize = 10;
+pub const COLUMN_COUNT: usize = 11;
 
 /// The two cells every row reserves before its first column, matching the
 /// list's long-standing indent.
@@ -54,6 +55,7 @@ impl Column {
         Column::Time,
         Column::Ram,
         Column::Autostart,
+        Column::LiveOnly,
         Column::Role,
         Column::Rank,
         Column::Cost,
@@ -104,6 +106,7 @@ pub const COLUMNS: [ColumnSpec; COLUMN_COUNT] = [
     ColumnSpec { header: "TIME", min_width: 6, weight: 2, align: Align::Right },
     ColumnSpec { header: "RAM", min_width: 4, weight: 1, align: Align::Right },
     ColumnSpec { header: "AUTOSTART", min_width: 9, weight: 1, align: Align::Left },
+    ColumnSpec { header: "LIVE", min_width: 4, weight: 1, align: Align::Left },
     ColumnSpec { header: "ROLE", min_width: 4, weight: 1, align: Align::Left },
     ColumnSpec { header: "RANK", min_width: 4, weight: 1, align: Align::Left },
     ColumnSpec { header: "COST", min_width: 4, weight: 1, align: Align::Right },
@@ -120,6 +123,7 @@ const DROP_ORDER: [Column; COLUMN_COUNT] = [
     Column::Git,
     Column::Semver,
     Column::Autostart,
+    Column::LiveOnly,
     Column::Cost,
     Column::Rank,
     Column::Ram,
@@ -497,6 +501,7 @@ mod tests {
     fn natural_width_counts_headers_mins_and_wide_cells() {
         assert_eq!(natural_width(Column::Module, ["a", "音声"]), 20);
         assert_eq!(natural_width(Column::Autostart, ["A"]), 9);
+        assert_eq!(natural_width(Column::LiveOnly, ["L"]), 4);
         assert_eq!(natural_width(Column::Status, ["waiting for prompt"]), 18);
     }
 
@@ -528,6 +533,7 @@ mod tests {
                 Column::Time,
                 Column::Ram,
                 Column::Autostart,
+                Column::LiveOnly,
                 Column::Role,
                 Column::Rank,
                 Column::Cost,
@@ -535,7 +541,7 @@ mod tests {
                 Column::Git,
             ]
         );
-        assert_eq!(COLUMN_COUNT, 10);
+        assert_eq!(COLUMN_COUNT, 11);
         assert_eq!(Column::Ram.header(), "RAM");
         assert_eq!(Column::Ram.index(), Column::Time.index() + 1);
     }

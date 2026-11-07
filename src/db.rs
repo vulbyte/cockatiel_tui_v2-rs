@@ -33,6 +33,10 @@ pub struct ModuleStatus {
     pub ram_bytes: Option<u64>,
     /// Whether the module is set to start automatically (from its manifest).
     pub autostart: bool,
+    /// Whether the module is started only while a stream is live (from its
+    /// manifest). The engine starts it while a stream is live and stops it when
+    /// all streams end.
+    pub live_only: bool,
     /// The module's own semver, reported by the engine (`module_list`'s
     /// `version`). Empty when the engine does not know it.
     pub version: String,
@@ -1111,6 +1115,7 @@ pub fn update_stats_from_query(stats: &mut GlobalStats, query_id: &str, result: 
                         let avg_ms = row.get("avg_ms").and_then(|v| v.as_f64()).map(|f| f as f32);
                         let ram_bytes = row.get("ram_bytes").and_then(|v| v.as_u64());
                         let autostart = row.get("autostart").and_then(|v| v.as_bool()).unwrap_or(false);
+                        let live_only = row.get("live_only").and_then(|v| v.as_bool()).unwrap_or(false);
                         let version = row.get("version").and_then(|v| v.as_str()).unwrap_or("").to_string();
                         let git_commit = row.get("git_commit").and_then(|v| v.as_str()).unwrap_or("").to_string();
                         let setup_url = row.get("setup_url").and_then(|v| v.as_str()).unwrap_or("").to_string();
@@ -1131,6 +1136,7 @@ pub fn update_stats_from_query(stats: &mut GlobalStats, query_id: &str, result: 
                             avg_ms,
                             ram_bytes,
                             autostart,
+                            live_only,
                             version,
                             git_commit,
                             setup_url,
@@ -2180,6 +2186,7 @@ mod tests {
                 avg_ms: None,
                 ram_bytes: None,
                 autostart: false,
+                live_only: false,
                 version: String::new(),
                 git_commit: String::new(),
                 setup_url: String::new(),

@@ -2546,6 +2546,7 @@ fn is_dispatchable(action: &Action) -> bool {
             | Action::StopModule(_)
             | Action::DeleteModule(_)
             | Action::ToggleAutostart(_)
+            | Action::ToggleLiveOnly(_)
             | Action::EditModulePrice(_)
             | Action::EditModuleRank(_)
             | Action::EditModuleAuthority(_)
@@ -2596,6 +2597,7 @@ fn is_module_scoped(action: &Action) -> bool {
         action,
         Action::DeleteModule(_)
             | Action::ToggleAutostart(_)
+            | Action::ToggleLiveOnly(_)
             | Action::EditModulePrice(_)
             | Action::EditModuleRank(_)
             | Action::EditModuleAuthority(_)
@@ -2704,6 +2706,7 @@ fn fill_window_action(state: &AppState, window_name: &str, action: Action) -> Ac
         Action::StopModule(_) => Action::StopModule(name),
         Action::DeleteModule(_) => Action::DeleteModule(name),
         Action::ToggleAutostart(_) => Action::ToggleAutostart(name),
+        Action::ToggleLiveOnly(_) => Action::ToggleLiveOnly(name),
         Action::EditModulePrice(_) => Action::EditModulePrice(name),
         Action::EditModuleRank(_) => Action::EditModuleRank(name),
         Action::EditModuleAuthority(_) => Action::EditModuleAuthority(name),
@@ -4150,6 +4153,53 @@ async fn dispatch_action(
                 );
             }
         }
+        Action::ToggleLiveOnly(name) => {
+            // `Shift+L` OPENS A CONFIRMATION DIALOG rather than writing
+            // immediately, mirroring the autostart toggle. The dialog resolves
+            // to `SetLiveOnly` on confirm; the write lives there.
+            let current = state
+                .stats
+                .module_entries
+                .iter()
+                .find(|m| m.name == name)
+                .map(|m| m.live_only)
+                .unwrap_or(false);
+            if let Some(window) = state.get_window_mut(WindowId::Modules) {
+                window.open_live_only_dialog(name, current);
+            }
+        }
+        Action::SetLiveOnly(name, enable) => {
+            // Write the chosen value to the module's manifest file AND the
+            // in-memory view so the `L` marker updates immediately.
+            let mut wrote = false;
+            if let Some(plugin) = plugins.iter().find(|p| p.manifest.name == name) {
+                let manifest_path = plugin.directory.join(crate::plugins::MANIFEST_FILENAME);
+                if let Ok(data) = std::fs::read_to_string(&manifest_path) {
+                    if let Ok(mut manifest) = serde_json::from_str::<serde_json::Value>(&data) {
+                        manifest["live_only"] = serde_json::json!(enable);
+                        if let Ok(pretty) = serde_json::to_string_pretty(&manifest) {
+                            let _ = std::fs::write(&manifest_path, pretty);
+                            wrote = true;
+                        }
+                        for m in &mut state.stats.module_entries {
+                            if m.name == name {
+                                m.live_only = enable;
+                            }
+                        }
+                    }
+                }
+            }
+            if wrote {
+                supervisor_log(
+                    state,
+                    format!(
+                        "[supervisor] {} live only {}",
+                        name,
+                        if enable { "enabled" } else { "disabled" }
+                    ),
+                );
+            }
+        }
         Action::EditModulePrice(name) => {
             // `C`: open a text editor for the module's price (points). The
             // editor resolves to `SetModulePrice`.
@@ -5392,6 +5442,7 @@ mod tests {
                     avg_ms: None,
                     ram_bytes: None,
                     autostart: false,
+                    live_only: false,
                     version: String::new(),
                     git_commit: String::new(),
                 setup_url: String::new(),
@@ -5543,6 +5594,7 @@ mod tests {
                 avg_ms: None,
                 ram_bytes: None,
                 autostart: false,
+                live_only: false,
                 version: String::new(),
                 git_commit: String::new(),
                 setup_url: String::new(),
@@ -5632,6 +5684,7 @@ mod tests {
             avg_ms: None,
             ram_bytes: None,
             autostart: true,
+            live_only: false,
             version: String::new(),
             git_commit: String::new(),
             setup_url: String::new(),
@@ -6159,6 +6212,7 @@ mod engine_lifecycle_tests {
             avg_ms: None,
             ram_bytes: None,
             autostart: false,
+            live_only: false,
             version: String::new(),
             git_commit: String::new(),
                 setup_url: String::new(),
@@ -7238,6 +7292,7 @@ mod module_stop_tests {
             avg_ms: None,
             ram_bytes: None,
             autostart: true,
+            live_only: false,
             version: String::new(),
             git_commit: String::new(),
                 setup_url: String::new(),
