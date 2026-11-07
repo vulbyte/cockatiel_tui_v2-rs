@@ -2560,6 +2560,7 @@ fn is_dispatchable(action: &Action) -> bool {
             | Action::RunTests
             | Action::UserQuery(_, _)
             | Action::TogglePipelinePause
+            | Action::ToggleStreamLive
             | Action::RemoveEngine
             | Action::RestartEngine
             | Action::MoveModuleStage(_, _)
@@ -4479,6 +4480,27 @@ async fn dispatch_action(
                 ws_command_tx,
                 "pipeline_set_paused".to_string(),
                 pipeline_pause_toggle_sql(state.stats.pipeline_paused),
+            );
+        }
+        Action::ToggleStreamLive => {
+            // Force the engine's stream-liveness override to the OPPOSITE of the
+            // current effective state, so live-only modules can be exercised
+            // before (or independently of) a real stream.
+            if !state.connected {
+                supervisor_log(state, "[supervisor] cannot toggle stream live — engine disconnected");
+                return Ok(false);
+            }
+            send_engine_query(
+                ws_command_tx,
+                "stream_set_live".to_string(),
+                serde_json::json!({ "live": !state.stats.stream_live }).to_string(),
+            );
+            supervisor_log(
+                state,
+                format!(
+                    "[supervisor] stream marked {}",
+                    if state.stats.stream_live { "offline" } else { "live" }
+                ),
             );
         }
         // The two engine-only actions, guarded HERE rather than at the key

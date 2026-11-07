@@ -2894,7 +2894,7 @@ impl Window for ModulesWindow {
         // `window_actions` and `format_window` cannot see it — pull it in
         // explicitly so the one window that shows the pause state also shows
         // the key that changes it. It then wraps like every other hint.
-        let global_pause = hotkeys.format_global_actions(&["pause"]);
+        let global_pause = hotkeys.format_global_actions(&["pause", "live"]);
         if !global_pause.is_empty() {
             hotkey_text.push(' ');
             hotkey_text.push_str(&global_pause);
@@ -6634,7 +6634,7 @@ mod engine_row_tests {
         // ...and the bar offers nothing that goes nowhere.
         assert_eq!(
             bar_labels(&screen),
-            vec!["nav", "edit", "select", "popout", "users", "pause"],
+            vec!["nav", "edit", "select", "popout", "users", "pause", "live"],
             "the removed engine's bar must not offer restart/detach:\n{}",
             screen
         );
@@ -6807,7 +6807,7 @@ mod engine_row_tests {
             bar_labels(&bar),
             vec![
                 "nav", "edit", "start", "stop", "restart", "detach", "select", "popout", "users",
-                "pause"
+                "pause", "live"
             ],
             "engine bar:\n{}",
             bar
@@ -6842,7 +6842,7 @@ mod engine_row_tests {
             bar_labels(&bar),
             vec![
                 "nav", "start", "stop", "del", "cost", "rank", "auto", "liveonly", "copy", "creds",
-                "edit", "clear", "test", "select", "popout", "users", "pause"
+                "edit", "clear", "test", "select", "popout", "users", "pause", "live"
             ],
             "module bar:\n{}",
             bar
@@ -6864,7 +6864,7 @@ mod engine_row_tests {
         let bar = super::tests::render_with(&mut w, &stats, 220, 20, &keymap());
         assert_eq!(
             bar_labels(&bar),
-            vec!["nav", "select", "popout", "users", "pause"],
+            vec!["nav", "select", "popout", "users", "pause", "live"],
             "a header names no module and no engine:\n{}",
             bar
         );

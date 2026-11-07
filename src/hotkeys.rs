@@ -85,6 +85,10 @@ pub enum Action {
     /// module-scoped), so it is bound in the `nav` section and dispatched with
     /// the negation of the currently-known state.
     TogglePipelinePause,
+    /// Toggle the engine's manual stream-liveness override (start/stop the
+    /// `live_only` modules without an actual stream). Dispatched with the
+    /// negation of the currently-known live state.
+    ToggleStreamLive,
     /// Forget the engine: ask it to shut down (it decides whether to obey), then
     /// drop the connection and everything the TUI learned from it.
     ///
@@ -287,6 +291,7 @@ fn parse_action(s: &str) -> Action {
         "PopOut" => Action::PopOut(String::new()),
         "RunTests" => Action::RunTests,
         "TogglePipelinePause" => Action::TogglePipelinePause,
+        "ToggleStreamLive" => Action::ToggleStreamLive,
         "RemoveEngine" => Action::RemoveEngine,
         "RestartEngine" => Action::RestartEngine,
         "SplitVertical" => Action::SplitVertical,
@@ -398,6 +403,7 @@ pub fn action_label(action: &Action) -> &'static str {
         Action::PopOut(_) => "popout",
         Action::UserQuery(_, _) => "userdb",
         Action::TogglePipelinePause => "pause",
+        Action::ToggleStreamLive => "live",
         // `detach`, not `remove`: the row it acts on is a connection, not a
         // directory, and a hint bar that says "remove" next to `del:[d]` reads
         // as "delete the engine's files". Nothing is deleted here.
@@ -674,6 +680,10 @@ pub fn default_hotkeys() -> HotkeyConfig {
     // internal key handling (which uses hjkl, arrows, w and 1-5) — so it
     // collides with no existing binding.
     global.insert(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::empty()), Action::TogglePipelinePause);
+    // `o` toggles the engine's manual stream-liveness override ("on/off"), so
+    // live-only modules can be exercised without an actual stream. `o` is bound
+    // nowhere else (Ctrl+o opens a prompt link, but bare `o` is free).
+    global.insert(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::empty()), Action::ToggleStreamLive);
     // Shift+W pops out the FOCUSED pane from anywhere, so every view (not just
     // log/chart/modules/logo) gets the same keyboard path the header [W] uses.
     insert_shifted(&mut global, 'W', Action::PopOut(String::new()));

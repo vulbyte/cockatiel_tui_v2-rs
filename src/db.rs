@@ -529,6 +529,13 @@ pub struct GlobalStats {
     /// broken. A `true` default can only over-report for that same 2s, and it
     /// over-reports the state that is actually true.
     pub pipeline_paused: bool,
+    /// Whether the engine considers ANY channel live right now (the effective
+    /// value from `stream_live`, after the manual override). Drives the `o`
+    /// stream-live toggle.
+    pub stream_live: bool,
+    /// The engine's manual stream-liveness override (`stream_live`'s
+    /// `manual_override`), or `None` when auto-detecting from adapters.
+    pub stream_manual_override: Option<bool>,
     /// A missing required dependency the engine is BLOCKED on (`db_status`'s
     /// `blocked_reason`: `"user_db"` / `"timeline_db"`). While set, dispatch is
     /// held exactly like a pause, but the modules window shows BLOCKED instead
@@ -628,6 +635,8 @@ impl Default for GlobalStats {
             timeline_backup: false,
             userdb_backup: false,
             pipeline_paused: true,
+            stream_live: false,
+            stream_manual_override: None,
             blocked_reason: None,
             resume_when_unblocked: false,
             pause_flash_tick: 0,
@@ -747,6 +756,17 @@ pub fn update_stats_from_query(stats: &mut GlobalStats, query_id: &str, result: 
                 .get("timeline_db_target_mb")
                 .and_then(|b| b.as_u64())
                 .unwrap_or(stats.db_target_mb);
+        }
+        return;
+    }
+    // stream_live is a JSON object: the aggregate liveness + manual override.
+    if query_id == "stream_live" && result.success {
+        if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&result.result_blob) {
+            stats.stream_live = v.get("live").and_then(|b| b.as_bool()).unwrap_or(stats.stream_live);
+            stats.stream_manual_override = match v.get("manual_override") {
+                Some(serde_json::Value::Bool(b)) => Some(*b),
+                _ => None,
+            };
         }
         return;
     }
@@ -1164,6 +1184,7 @@ pub fn core_queries(chart_time: ChartTime, columns: u32) -> Vec<(&'static str, S
         ("stats", stats_payload),
         ("module_list", "SELECT 1".to_string()), // virtual query, engine returns module list
         ("db_status", "SELECT 1".to_string()),   // virtual: timeline/userdb backup status + pipeline_paused
+        ("stream_live", "SELECT 1".to_string()), // virtual: aggregate stream liveness + manual override
     ]
 }
 

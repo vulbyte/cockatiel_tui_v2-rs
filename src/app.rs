@@ -1050,6 +1050,7 @@ impl AppState {
                 // window action — a global binding must work from ANY focused
                 // window.
                 Action::TogglePipelinePause => return Some(Action::TogglePipelinePause),
+                Action::ToggleStreamLive => return Some(Action::ToggleStreamLive),
                 // Pane management: split/join work from any focused pane, so
                 // they are forwarded for dispatch like the pause toggle.
                 Action::SplitVertical => return Some(Action::SplitVertical),
