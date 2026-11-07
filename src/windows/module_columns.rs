@@ -12,6 +12,8 @@
 //! trailing `…` and returns exactly-sized cells so no row can write past the
 //! pane.
 
+use std::collections::{HashMap, HashSet};
+
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 /// Horizontal alignment of a column's values.
@@ -22,7 +24,7 @@ pub enum Align {
 }
 
 /// The columns of the module table, in display order.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Column {
     Module,
     Status,
@@ -208,6 +210,29 @@ pub fn fit(text: &str, width: usize, align: Align) -> String {
     }
 }
 
+/// Operator overrides for one frame's table layout: which columns are
+/// collapsed, any manual width overrides, and the display order. `Default` is
+/// the natural table in [`Column::ALL`] order.
+#[derive(Debug, Clone)]
+pub struct ColumnOverrides {
+    /// Columns collapsed to a `*` header with blank cells.
+    pub collapsed: HashSet<Column>,
+    /// Manual width overrides from shift+left/right (absent = natural width).
+    pub widths: HashMap<Column, usize>,
+    /// Column display order (reorderable via drag-and-drop).
+    pub order: [Column; COLUMN_COUNT],
+}
+
+impl Default for ColumnOverrides {
+    fn default() -> Self {
+        Self {
+            collapsed: HashSet::new(),
+            widths: HashMap::new(),
+            order: Column::ALL,
+        }
+    }
+}
+
 /// The allocated widths and offsets of the module table for one frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ColumnLayout {
@@ -215,35 +240,54 @@ pub struct ColumnLayout {
     offsets: [usize; COLUMN_COUNT],
     visible: [bool; COLUMN_COUNT],
     used: usize,
+    order: [Column; COLUMN_COUNT],
+    collapsed: HashSet<Column>,
 }
 
 impl ColumnLayout {
     /// Build a layout for a pane of `avail` cells from per-column natural
-    /// widths.
+    /// widths, honouring [`ColumnOverrides`] (collapse, width overrides and
+    /// display order).
     ///
     /// If the natural widths fit, every visible column is expanded by weight
     /// until the table fills the pane. If they do not, columns shrink toward
     /// their minimums. Only when even those minimums cannot fit are columns
     /// dropped, in [`DROP_ORDER`].
-    pub fn new(avail: usize, natural: [usize; COLUMN_COUNT]) -> Self {
+    pub fn new(avail: usize, natural: [usize; COLUMN_COUNT], overrides: &ColumnOverrides) -> Self {
+        let order = overrides.order;
         let mut visible = [true; COLUMN_COUNT];
         let mut widths = [0usize; COLUMN_COUNT];
+        let mut floor = [0usize; COLUMN_COUNT];
+        let mut pinned = [false; COLUMN_COUNT];
+
         for column in Column::ALL {
             let i = column.index();
-            widths[i] = natural[i].max(min_width(column));
+            if overrides.collapsed.contains(&column) {
+                // A collapsed column is one `*` cell wide, never expands, and
+                // ignores its spec's minimum.
+                floor[i] = 1;
+                widths[i] = 1;
+                pinned[i] = true;
+            } else if let Some(w) = overrides.widths.get(&column) {
+                // A manual override is a fixed floor: shift+left clamps at the
+                // spec minimum, shift+right grows past the natural width.
+                floor[i] = (*w).max(min_width(column));
+                widths[i] = floor[i];
+                pinned[i] = true;
+            } else {
+                floor[i] = min_width(column);
+                widths[i] = natural[i].max(floor[i]);
+            }
         }
 
         loop {
             let visible_indices: Vec<usize> = (0..COLUMN_COUNT).filter(|&i| visible[i]).collect();
             if visible_indices.is_empty() {
-                return Self::empty();
+                return Self::empty(order, overrides.collapsed.clone());
             }
             let overhead = ROW_INDENT + COLUMN_GAP * visible_indices.len().saturating_sub(1);
             let budget = avail.saturating_sub(overhead);
-            let min_sum: usize = visible_indices
-                .iter()
-                .map(|&i| min_width(Column::ALL[i]))
-                .sum();
+            let min_sum: usize = visible_indices.iter().map(|&i| floor[i]).sum();
 
             if min_sum > budget {
                 // Still too wide even at minimums: drop the next column and
@@ -252,34 +296,38 @@ impl ColumnLayout {
                     visible[column.index()] = false;
                     continue;
                 }
-                return Self::empty();
+                return Self::empty(order, overrides.collapsed.clone());
             }
 
             let natural_sum: usize = visible_indices.iter().map(|&i| widths[i]).sum();
             if natural_sum <= budget {
-                expand(&mut widths, &visible_indices, budget - natural_sum);
+                expand(&mut widths, &visible_indices, &pinned, budget - natural_sum);
             } else {
-                shrink(&mut widths, &visible_indices, natural_sum - budget);
+                shrink(&mut widths, &visible_indices, &pinned, &floor, natural_sum - budget);
             }
             break;
         }
 
-        let offsets = offsets_for(&visible, &widths);
+        let offsets = offsets_for(&order, &visible, &widths);
         let used = used_for(&visible, &widths);
         Self {
             widths,
             offsets,
             visible,
             used,
+            order,
+            collapsed: overrides.collapsed.clone(),
         }
     }
 
-    fn empty() -> Self {
+    fn empty(order: [Column; COLUMN_COUNT], collapsed: HashSet<Column>) -> Self {
         Self {
             widths: [0; COLUMN_COUNT],
             offsets: [0; COLUMN_COUNT],
             visible: [false; COLUMN_COUNT],
             used: 0,
+            order,
+            collapsed,
         }
     }
 
@@ -305,19 +353,23 @@ impl ColumnLayout {
 
     /// Visible columns in display order, with their offsets and widths.
     pub fn columns(&self) -> impl Iterator<Item = (Column, usize, usize)> + '_ {
-        Column::ALL
+        self.order
             .iter()
             .copied()
             .filter(|c| self.is_visible(*c))
             .map(|c| (c, self.x(c), self.width(c)))
     }
 
-    /// Fit one cell into its column.
+    /// Fit one cell into its column. A collapsed column yields a blank cell.
     pub fn cell(&self, column: Column, text: &str) -> String {
+        if self.collapsed.contains(&column) {
+            return String::new();
+        }
         fit(text, self.width(column), column.align())
     }
 
-    /// The header row, ready to render as one line.
+    /// The header row, ready to render as one line. A collapsed column shows
+    /// a single `*` instead of its label.
     pub fn header_line(&self) -> String {
         if self.used == 0 {
             return String::new();
@@ -329,7 +381,11 @@ impl ColumnLayout {
                 out.push(' ');
             }
             first = false;
-            out.push_str(&self.cell(column, column.header()));
+            if self.collapsed.contains(&column) {
+                out.push('*');
+            } else {
+                out.push_str(&self.cell(column, column.header()));
+            }
         }
         out
     }
@@ -364,29 +420,38 @@ impl ColumnLayout {
     }
 }
 
-/// Distribute `spare` cells across visible columns by weight. When there is
-/// enough for one cell each, every column gets that first (the literal
-/// "expand all columns"), then the rest is split by weight with the integer
-/// remainder going to the earliest columns.
-fn expand(widths: &mut [usize; COLUMN_COUNT], visible: &[usize], mut spare: usize) {
-    if spare >= visible.len() {
-        for &i in visible {
+/// Distribute `spare` cells across visible, non-pinned columns by weight. When
+/// there is enough for one cell each, every flexible column gets that first
+/// (the literal "expand all columns"), then the rest is split by weight with
+/// the integer remainder going to the earliest columns.
+fn expand(
+    widths: &mut [usize; COLUMN_COUNT],
+    visible: &[usize],
+    pinned: &[bool; COLUMN_COUNT],
+    mut spare: usize,
+) {
+    let flexible: Vec<usize> = visible.iter().copied().filter(|&i| !pinned[i]).collect();
+    if flexible.is_empty() {
+        return;
+    }
+    if spare >= flexible.len() {
+        for &i in &flexible {
             widths[i] += 1;
         }
-        spare -= visible.len();
+        spare -= flexible.len();
     }
     if spare == 0 {
         return;
     }
 
-    let total_weight: usize = visible
+    let total_weight: usize = flexible
         .iter()
         .map(|&i| Column::ALL[i].spec().weight)
         .sum::<usize>()
         .max(1);
-    let mut remainders: Vec<(usize, usize)> = Vec::with_capacity(visible.len());
+    let mut remainders: Vec<(usize, usize)> = Vec::with_capacity(flexible.len());
     let mut handed_out = 0usize;
-    for &i in visible {
+    for &i in &flexible {
         let weight = Column::ALL[i].spec().weight;
         let share = spare * weight / total_weight;
         widths[i] += share;
@@ -400,18 +465,26 @@ fn expand(widths: &mut [usize; COLUMN_COUNT], visible: &[usize], mut spare: usiz
     }
 }
 
-/// Shrink `deficit` cells from visible columns, one cell at a time, always
-/// taking from the column with the most weighted headroom. Deterministic ties
-/// go to the earlier column.
-fn shrink(widths: &mut [usize; COLUMN_COUNT], visible: &[usize], mut deficit: usize) {
+/// Shrink `deficit` cells from visible, non-pinned columns, one cell at a time,
+/// always taking from the column with the most weighted headroom. Deterministic
+/// ties go to the earlier column.
+fn shrink(
+    widths: &mut [usize; COLUMN_COUNT],
+    visible: &[usize],
+    pinned: &[bool; COLUMN_COUNT],
+    floor: &[usize; COLUMN_COUNT],
+    mut deficit: usize,
+) {
     while deficit > 0 {
         let mut best: Option<(usize, usize)> = None;
         for &i in visible {
-            let floor = min_width(Column::ALL[i]);
-            if widths[i] <= floor {
+            if pinned[i] {
                 continue;
             }
-            let score = (widths[i] - floor) * Column::ALL[i].spec().weight;
+            if widths[i] <= floor[i] {
+                continue;
+            }
+            let score = (widths[i] - floor[i]) * Column::ALL[i].spec().weight;
             match best {
                 Some((best_score, _)) if best_score >= score => {}
                 _ => best = Some((score, i)),
@@ -426,13 +499,15 @@ fn shrink(widths: &mut [usize; COLUMN_COUNT], visible: &[usize], mut deficit: us
 }
 
 fn offsets_for(
+    order: &[Column; COLUMN_COUNT],
     visible: &[bool; COLUMN_COUNT],
     widths: &[usize; COLUMN_COUNT],
 ) -> [usize; COLUMN_COUNT] {
     let mut offsets = [0usize; COLUMN_COUNT];
     let mut x = ROW_INDENT;
     let mut first = true;
-    for i in 0..COLUMN_COUNT {
+    for column in order {
+        let i = column.index();
         if !visible[i] {
             continue;
         }
@@ -508,7 +583,7 @@ mod tests {
     #[test]
     fn a_wide_pane_expands_every_column_to_fill_it() {
         let n = natural(16, 9);
-        let layout = ColumnLayout::new(120, n);
+        let layout = ColumnLayout::new(120, n, &ColumnOverrides::default());
         assert_eq!(layout.used(), 120, "the table must fill the pane");
         for column in Column::ALL {
             assert!(layout.is_visible(column));
@@ -548,7 +623,7 @@ mod tests {
 
     #[test]
     fn drop_order_spends_the_version_columns_before_the_row_identity() {
-        let layout = ColumnLayout::new(40, natural(30, 20));
+        let layout = ColumnLayout::new(40, natural(30, 20), &ColumnOverrides::default());
         assert!(!layout.is_visible(Column::Git), "GIT goes first");
         assert!(!layout.is_visible(Column::Git), "GIT goes second");
         assert!(!layout.is_visible(Column::Semver), "SEMVER goes third");
@@ -559,7 +634,7 @@ mod tests {
     #[test]
     fn a_narrow_pane_shrinks_to_minimums_before_dropping() {
         let n = natural(30, 20);
-        let layout = ColumnLayout::new(90, n);
+        let layout = ColumnLayout::new(90, n, &ColumnOverrides::default());
         assert!(layout.used() <= 90);
         for column in Column::ALL {
             assert!(
@@ -574,7 +649,7 @@ mod tests {
 
     #[test]
     fn an_impossibly_narrow_pane_drops_columns_in_priority_order() {
-        let layout = ColumnLayout::new(24, natural(30, 20));
+        let layout = ColumnLayout::new(24, natural(30, 20), &ColumnOverrides::default());
         assert!(!layout.is_visible(Column::Git), "GIT goes first");
         assert!(
             !layout.is_visible(Column::Autostart),
@@ -587,7 +662,7 @@ mod tests {
     #[test]
     fn tiny_widths_never_overflow_or_panic() {
         for avail in [0usize, 1, 2, 3, 5, 8, 12] {
-            let layout = ColumnLayout::new(avail, natural(40, 30));
+            let layout = ColumnLayout::new(avail, natural(40, 30), &ColumnOverrides::default());
             assert!(
                 layout.used() <= avail,
                 "avail {avail} used {}",
@@ -606,7 +681,7 @@ mod tests {
 
     #[test]
     fn header_offsets_match_row_cells() {
-        let layout = ColumnLayout::new(100, natural(30, 18));
+        let layout = ColumnLayout::new(100, natural(30, 18), &ColumnOverrides::default());
         let header = layout.header_line();
         assert_eq!(display_width(&header), layout.used());
         // The header's STATUS label starts where a status cell starts.
@@ -618,5 +693,63 @@ mod tests {
         let time_end = layout.x(Column::Time) + layout.width(Column::Time);
         let before_time_end: String = header.chars().take(time_end).collect();
         assert!(before_time_end.ends_with("TIME"));
+    }
+
+    #[test]
+    fn a_collapsed_column_renders_a_star_header_and_blank_cells() {
+        let mut overrides = ColumnOverrides::default();
+        overrides.collapsed.insert(Column::Ram);
+        let layout = ColumnLayout::new(120, natural(16, 9), &overrides);
+
+        // The collapsed column survives as a one-cell `*` in the header.
+        assert!(layout.is_visible(Column::Ram));
+        assert_eq!(layout.width(Column::Ram), 1);
+
+        let header = layout.header_line();
+        let at = layout.x(Column::Ram);
+        let before: String = header.chars().take(at).collect();
+        assert_eq!(display_width(&before), at, "header must keep its column offsets");
+        assert!(
+            header[before.len()..].starts_with('*'),
+            "collapsed column must render a `*` header: {header:?}"
+        );
+
+        // Its cells are blank, not truncated content.
+        assert_eq!(layout.cell(Column::Ram, "512 MB"), "");
+    }
+
+    #[test]
+    fn a_width_override_clamps_to_the_spec_minimum() {
+        // Shift+left cannot shrink below the column's header/minimum.
+        let mut overrides = ColumnOverrides::default();
+        overrides.widths.insert(Column::Module, 3); // below the 20 minimum
+        let layout = ColumnLayout::new(200, natural(16, 9), &overrides);
+        assert_eq!(layout.width(Column::Module), min_width(Column::Module));
+
+        // Shift+right grows past the natural width.
+        let mut overrides = ColumnOverrides::default();
+        overrides.widths.insert(Column::Module, 40);
+        let layout = ColumnLayout::new(200, natural(16, 9), &overrides);
+        assert_eq!(layout.width(Column::Module), 40);
+    }
+
+    #[test]
+    fn reorder_changes_the_columns_iterator_order() {
+        // Move GIT to the front.
+        let mut order = Column::ALL;
+        order.swap(0, Column::Git.index());
+        let overrides = ColumnOverrides { order, ..Default::default() };
+
+        let layout = ColumnLayout::new(200, natural(16, 9), &overrides);
+        let order: Vec<Column> = layout.columns().map(|(c, _, _)| c).collect();
+        assert_eq!(order[0], Column::Git, "GIT must now lead the display order");
+        assert_eq!(
+            order.last(),
+            Some(&Column::Module),
+            "the swapped column lands where MODULE was"
+        );
+
+        // Offsets follow the new order: GIT starts at the row indent.
+        assert_eq!(layout.x(Column::Git), ROW_INDENT);
     }
 }

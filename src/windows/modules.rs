@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -14,7 +14,7 @@ use crate::colors::ColorConfig;
 use crate::db::{AuthorityTier, GlobalStats, ModuleStatus};
 use crate::hotkeys::{Action, AdoptMode, HotkeyConfig};
 use crate::windows::module_columns::{
-    self, Align, Column, ColumnLayout, COLUMN_COUNT,
+    self, Align, Column, ColumnLayout, ColumnOverrides, COLUMN_COUNT,
 };
 
 /// The engine row's status badge for this frame, if any.
@@ -928,6 +928,35 @@ pub struct ModulesWindow {
 
     dialog: Option<ModuleDialog>,
 
+    /// The column currently focused for resize/collapse, or `None` (normal row
+    /// nav).
+
+    pub column_selected: Option<Column>,
+
+    /// Columns collapsed to a `*` header with blank cells.
+
+    pub collapsed: HashSet<Column>,
+
+    /// Manual width overrides from shift+left/right (absent = natural width).
+
+    pub column_widths: HashMap<Column, usize>,
+
+    /// Column display order (reorderable via drag-and-drop).
+
+    pub column_order: [Column; COLUMN_COUNT],
+
+    /// The column being dragged by the header, plus the mouse column position.
+
+    dragging_column: Option<(Column, u16)>,
+
+    /// The column layout of the last rendered frame (for mouse hit-testing).
+
+    last_columns: Option<ColumnLayout>,
+
+    /// The header row's absolute screen rect from the last rendered frame.
+
+    header_rect: Option<Rect>,
+
 }
 
 /// The modules window's modal dialog. `A` confirms an autostart toggle; `C` and
@@ -1516,6 +1545,13 @@ impl ModulesWindow {
             last_saved_engine: None,
             browser: None,
             dialog: None,
+            column_selected: None,
+            collapsed: HashSet::new(),
+            column_widths: HashMap::new(),
+            column_order: Column::ALL,
+            dragging_column: None,
+            last_columns: None,
+            header_rect: None,
         }
     }
 
@@ -2786,6 +2822,80 @@ impl ModulesWindow {
 
 }
 
+/// Column-manipulation helpers: selection, resize, collapse and drag reorder.
+impl ModulesWindow {
+    /// The visible columns in display order, from the last rendered layout (or
+    /// the full configured order before the first render).
+    fn visible_columns_in_order(&self) -> Vec<Column> {
+        match &self.last_columns {
+            Some(layout) => layout.columns().map(|(c, _, _)| c).collect(),
+            None => self.column_order.to_vec(),
+        }
+    }
+
+    /// Grow/shrink the selected column by one cell, recording the result as a
+    /// manual width override. Shrinking clamps at the spec minimum (which folds
+    /// in the header width), so a header can never be clipped away.
+    fn resize_column(&mut self, column: Column, grow: bool) {
+        let min = module_columns::min_width(column);
+        let current = self
+            .column_widths
+            .get(&column)
+            .copied()
+            .or_else(|| self.last_columns.as_ref().map(|l| l.width(column)))
+            .unwrap_or(min);
+        let next = if grow {
+            current.saturating_add(1)
+        } else {
+            current.saturating_sub(1).max(min)
+        };
+        self.column_widths.insert(column, next);
+    }
+
+    /// Collapse a column to a `*`, or restore it.
+    fn toggle_collapse(&mut self, column: Column) {
+        if !self.collapsed.insert(column) {
+            self.collapsed.remove(&column);
+        }
+    }
+
+    /// The column whose header covers mouse column `column_x`, if any.
+    fn column_at(&self, column_x: u16) -> Option<Column> {
+        let layout = self.last_columns.as_ref()?;
+        let header = self.header_rect?;
+        let rel = column_x.saturating_sub(header.x) as usize;
+        layout
+            .columns()
+            .find(|(_, x, w)| rel >= *x && rel < x + w)
+            .map(|(c, _, _)| c)
+    }
+
+    /// The drop target for an in-flight drag (the column under the mouse).
+    fn drop_target_column(&self) -> Option<Column> {
+        let (_, mouse_x) = self.dragging_column?;
+        self.column_at(mouse_x)
+    }
+
+    /// Move `from` to `to`'s position in the display order, shifting the rest.
+    fn reorder_columns(&mut self, from: Column, to: Column) {
+        let from_idx = match self.column_order.iter().position(|&c| c == from) {
+            Some(i) => i,
+            None => return,
+        };
+        let to_idx = match self.column_order.iter().position(|&c| c == to) {
+            Some(i) => i,
+            None => return,
+        };
+        let moved = self.column_order[from_idx];
+        if from_idx < to_idx {
+            self.column_order.copy_within(from_idx + 1..=to_idx, from_idx);
+        } else {
+            self.column_order.copy_within(to_idx..from_idx, to_idx + 1);
+        }
+        self.column_order[to_idx] = moved;
+    }
+}
+
 impl Window for ModulesWindow {
 
     fn selected_module_name(&self, stats: &GlobalStats) -> Option<String> {
@@ -2832,6 +2942,40 @@ impl Window for ModulesWindow {
             (Some(rect), Some(url)) => Some((*rect, url.clone())),
             _ => None,
         }
+    }
+
+    fn handle_mouse(&mut self, mouse: crossterm::event::MouseEvent, _area: Rect) -> Option<Action> {
+        use crossterm::event::{MouseButton, MouseEventKind};
+        // Column drag-and-drop reorder lives on the header row only; without a
+        // rendered header (browser/editor open, or before the first frame) there
+        // is nothing to drag.
+        let header = self.header_rect?;
+        match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                if mouse.row == header.y {
+                    if let Some(column) = self.column_at(mouse.column) {
+                        self.dragging_column = Some((column, mouse.column));
+                        return Some(Action::Noop);
+                    }
+                }
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                if let Some((column, _)) = self.dragging_column {
+                    self.dragging_column = Some((column, mouse.column));
+                    return Some(Action::Noop);
+                }
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                if let Some((column, _)) = self.dragging_column.take() {
+                    if let Some(drop) = self.column_at(mouse.column) {
+                        self.reorder_columns(column, drop);
+                    }
+                    return Some(Action::Noop);
+                }
+            }
+            _ => {}
+        }
+        None
     }
 
     fn render(&mut self, area: Rect, buf: &mut Buffer, is_active: bool, stats: &GlobalStats, colors: &ColorConfig, hotkeys: &HotkeyConfig, prompts: &[PendingPrompt]) {
@@ -2921,14 +3065,76 @@ impl Window for ModulesWindow {
         // enough to leave at least one table cell beside it.
         let list_width = inner.width.saturating_sub(1);
         let natural = natural_column_widths(stats, &prompts_waiting);
-        let columns = ColumnLayout::new(list_width as usize, natural);
+        let overrides = ColumnOverrides {
+            collapsed: self.collapsed.clone(),
+            widths: self.column_widths.clone(),
+            order: self.column_order,
+        };
+        let columns = ColumnLayout::new(list_width as usize, natural, &overrides);
         debug_assert!(columns.used() <= list_width as usize);
+        // Remember the layout and the header's absolute rect so the mouse can
+        // hit-test columns and drive drag-and-drop reordering next frame.
+        self.last_columns = Some(columns.clone());
+        self.header_rect = Some(Rect {
+            x: inner.x,
+            y: inner.y,
+            width: list_width,
+            height: 1,
+        });
         let header = columns.header_line();
         Line::from(Span::styled(
             header,
             Style::default().fg(Color::DarkGray).add_modifier(Modifier::BOLD),
         ))
         .render(Rect { x: inner.x, y: inner.y, width: list_width, height: 1 }, buf);
+        // While dragging a header, hint the drop target with an underline.
+        if let Some(drop) = self.drop_target_column() {
+            if columns.is_visible(drop) {
+                let text = if self.collapsed.contains(&drop) {
+                    "*".to_string()
+                } else {
+                    columns.cell(drop, drop.header())
+                };
+                Line::from(Span::styled(
+                    text,
+                    Style::default()
+                        .fg(Color::White)
+                        .add_modifier(Modifier::UNDERLINED | Modifier::BOLD),
+                ))
+                .render(
+                    Rect {
+                        x: inner.x + columns.x(drop) as u16,
+                        y: inner.y,
+                        width: columns.width(drop) as u16,
+                        height: 1,
+                    },
+                    buf,
+                );
+            }
+        }
+        // Highlight the focused column's header cell (column mode).
+        if let Some(sel) = self.column_selected {
+            if columns.is_visible(sel) {
+                let text = if self.collapsed.contains(&sel) {
+                    "*".to_string()
+                } else {
+                    columns.cell(sel, sel.header())
+                };
+                Line::from(Span::styled(
+                    text,
+                    Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD),
+                ))
+                .render(
+                    Rect {
+                        x: inner.x + columns.x(sel) as u16,
+                        y: inner.y,
+                        width: columns.width(sel) as u16,
+                        height: 1,
+                    },
+                    buf,
+                );
+            }
+        }
         let mut y = inner.y + 1;
         let list_top = y;
 
@@ -3087,76 +3293,58 @@ impl Window for ModulesWindow {
                                 stats.resume_when_unblocked,
                                 crate::app::AppState::pause_flash_on(stats.pause_flash_tick),
                             );
-                            let mut spans = Vec::new();
-                            let mut cursor = 0usize;
+                            // Build each cell as a positioned span, then sort by
+                            // x so the engine row stays correct under any column
+                            // reorder (`push_cell_at` only moves forward).
+                            let mut cells: Vec<(usize, String, Style)> = Vec::new();
                             if columns.is_visible(Column::Module) {
-                                push_cell_at(
-                                    &mut spans,
-                                    &mut cursor,
+                                cells.push((
                                     columns.x(Column::Module),
-                                    row_style,
                                     columns.cell(Column::Module, "cockatiel-engine"),
-                                    row_style.fg(if is_selected {
-                                        Color::Black
-                                    } else {
-                                        Color::White
-                                    }),
-                                );
+                                    row_style.fg(if is_selected { Color::Black } else { Color::White }),
+                                ));
                             }
                             if columns.is_visible(Column::Status) {
-                                push_cell_at(
-                                    &mut spans,
-                                    &mut cursor,
+                                cells.push((
                                     columns.x(Column::Status),
-                                    row_style,
                                     columns.cell(Column::Status, status_text),
-                                    row_style.fg(if is_selected {
-                                        Color::Black
-                                    } else {
-                                        engine_status_color
-                                    }),
-                                );
+                                    row_style.fg(if is_selected { Color::Black } else { engine_status_color }),
+                                ));
                             }
                             if columns.is_visible(Column::Time) {
-                                push_cell_at(
-                                    &mut spans,
-                                    &mut cursor,
+                                cells.push((
                                     columns.x(Column::Time),
-                                    row_style,
                                     columns.cell(Column::Time, &total_text),
-                                    row_style.fg(if is_selected {
-                                        Color::Black
-                                    } else {
-                                        ms_color(Some(total_ms))
-                                    }),
-                                );
+                                    row_style.fg(if is_selected { Color::Black } else { ms_color(Some(total_ms)) }),
+                                ));
                             }
                             if columns.is_visible(Column::Ram) {
-                                push_cell_at(
-                                    &mut spans,
-                                    &mut cursor,
+                                cells.push((
                                     columns.x(Column::Ram),
-                                    row_style,
-                                    columns.cell(
-                                        Column::Ram,
-                                        &format_ram(stats.engine_ram_bytes),
-                                    ),
-                                    row_style.fg(if is_selected {
-                                        Color::Black
-                                    } else {
-                                        ram_color(stats.engine_ram_bytes)
-                                    }),
-                                );
+                                    columns.cell(Column::Ram, &format_ram(stats.engine_ram_bytes)),
+                                    row_style.fg(if is_selected { Color::Black } else { ram_color(stats.engine_ram_bytes) }),
+                                ));
+                            }
+                            if columns.is_visible(Column::Semver) {
+                                cells.push((
+                                    columns.x(Column::Semver),
+                                    columns.cell(Column::Semver, &stats.engine_version),
+                                    row_style.fg(if is_selected { Color::Black } else { Color::DarkGray }),
+                                ));
+                            }
+                            if columns.is_visible(Column::Git) {
+                                cells.push((
+                                    columns.x(Column::Git),
+                                    columns.cell(Column::Git, &stats.engine_git_commit),
+                                    row_style.fg(if is_selected { Color::Black } else { Color::DarkGray }),
+                                ));
                             }
                             // Flashing PAUSED/BLOCKED in the space before the
                             // next visible column, truncated to whatever that
-                            // span is once the columns have been allocated. BLOCKED
-                            // (a fault) is red; PAUSED (a live gate doing its
-                            // job) uses the stopped colour.
+                            // span is once the columns have been allocated.
+                            // BLOCKED (a fault) is red; PAUSED (a live gate
+                            // doing its job) uses the stopped colour.
                             if let Some(badge) = badge {
-                                // RAM now sits immediately after TIME, so the
-                                // badge uses the unused gate columns between RAM
-                                // and SEMVER instead of painting over either.
                                 let (badge_x, badge_width) =
                                     columns.span_between(Column::Ram, Column::Semver);
                                 if badge_width > 0 {
@@ -3165,45 +3353,20 @@ impl Window for ModulesWindow {
                                     } else {
                                         colors.status_color("stopped")
                                     };
-                                    push_cell_at(
-                                        &mut spans,
-                                        &mut cursor,
+                                    cells.push((
                                         badge_x,
-                                        row_style,
                                         module_columns::fit(&badge, badge_width, Align::Right),
                                         row_style
                                             .fg(if is_selected { Color::Black } else { badge_color })
                                             .add_modifier(Modifier::BOLD),
-                                    );
+                                    ));
                                 }
                             }
-                            if columns.is_visible(Column::Semver) {
-                                push_cell_at(
-                                    &mut spans,
-                                    &mut cursor,
-                                    columns.x(Column::Semver),
-                                    row_style,
-                                    columns.cell(Column::Semver, &stats.engine_version),
-                                    row_style.fg(if is_selected {
-                                        Color::Black
-                                    } else {
-                                        Color::DarkGray
-                                    }),
-                                );
-                            }
-                            if columns.is_visible(Column::Git) {
-                                push_cell_at(
-                                    &mut spans,
-                                    &mut cursor,
-                                    columns.x(Column::Git),
-                                    row_style,
-                                    columns.cell(Column::Git, &stats.engine_git_commit),
-                                    row_style.fg(if is_selected {
-                                        Color::Black
-                                    } else {
-                                        Color::DarkGray
-                                    }),
-                                );
+                            cells.sort_by_key(|(x, _, _)| *x);
+                            let mut spans = Vec::new();
+                            let mut cursor = 0usize;
+                            for (x, text, style) in cells {
+                                push_cell_at(&mut spans, &mut cursor, x, row_style, text, style);
                             }
                             (Line::from(spans), None)
                         }
@@ -3550,6 +3713,62 @@ impl Window for ModulesWindow {
         self.scroll = clamp_selected(self.scroll, lines.len());
 
         use crossterm::event::{KeyCode, KeyModifiers};
+        // ── column mode ────────────────────────────────────────────────────
+        // Only available while the list is scrolled to the very top (the header
+        // row is the first content line). Left/Right or h/l select a column;
+        // Shift+Left/Right resize the selected column; Shift+H collapses it;
+        // Esc (or any other key) leaves column mode. Left/Right are NOT global
+        // bindings (`default_hotkeys` binds focus to Tab/BackTab only), so they
+        // reach this handler unclaimed.
+        if self.scroll == 0 {
+            let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+            let visible = self.visible_columns_in_order();
+            match key.code {
+                KeyCode::Left | KeyCode::Char('h') if !shift => {
+                    self.column_selected = match self.column_selected {
+                        None => visible.last().copied(),
+                        Some(c) => {
+                            let idx = visible.iter().position(|&v| v == c);
+                            idx.and_then(|i| visible.get(i.saturating_sub(1)).copied()).or(Some(c))
+                        }
+                    };
+                    return Some(Action::Noop);
+                }
+                KeyCode::Right | KeyCode::Char('l') if !shift => {
+                    self.column_selected = match self.column_selected {
+                        None => visible.first().copied(),
+                        Some(c) => {
+                            let idx = visible.iter().position(|&v| v == c);
+                            idx.and_then(|i| visible.get(i + 1).copied()).or(Some(c))
+                        }
+                    };
+                    return Some(Action::Noop);
+                }
+                _ => {}
+            }
+            if let Some(sel) = self.column_selected {
+                match key.code {
+                    KeyCode::Left if shift => {
+                        self.resize_column(sel, false);
+                        return Some(Action::Noop);
+                    }
+                    KeyCode::Right if shift => {
+                        self.resize_column(sel, true);
+                        return Some(Action::Noop);
+                    }
+                    KeyCode::Char('H') if shift => {
+                        self.toggle_collapse(sel);
+                        return Some(Action::Noop);
+                    }
+                    // Esc or any other key leaves column mode (normal row nav).
+                    _ => {
+                        self.column_selected = None;
+                        return Some(Action::Noop);
+                    }
+                }
+            }
+        }
+
         // The Shift guards matter: crossterm reports Shift+arrow as the plain
         // key with SHIFT set, and without the guard the navigation arms below
         // would swallow the very keys Shift+arrow is supposed to mean.
@@ -4701,7 +4920,11 @@ SECRET=s3
         let waiting: std::collections::HashSet<&str> =
             prompts.iter().map(|p| p.prompt.origin.as_str()).collect();
         let natural = super::natural_column_widths(stats, &waiting);
-        ColumnLayout::new(width.saturating_sub(3) as usize, natural)
+        ColumnLayout::new(
+            width.saturating_sub(3) as usize,
+            natural,
+            &super::ColumnOverrides::default(),
+        )
     }
 
     fn bg_at(buf: &ratatui::buffer::Buffer, x: usize, y: u16) -> Color {
@@ -6028,7 +6251,11 @@ mod engine_row_tests {
     fn layout_for(stats: &GlobalStats, width: u16) -> ColumnLayout {
         let prompts = std::collections::HashSet::new();
         let natural = super::natural_column_widths(stats, &prompts);
-        ColumnLayout::new(width.saturating_sub(3) as usize, natural)
+        ColumnLayout::new(
+            width.saturating_sub(3) as usize,
+            natural,
+            &super::ColumnOverrides::default(),
+        )
     }
 
     /// The byte index just past the TIME cell in a rendered line, accounting
@@ -6895,6 +7122,99 @@ mod engine_row_tests {
             state.handle_global_key(p),
             Some(crate::hotkeys::Action::TogglePipelinePause)
         );
+    }
+
+    // ── column manipulation (resize / collapse / reorder) ──────────────
+
+    fn left() -> KeyEvent {
+        KeyEvent::new(KeyCode::Left, KeyModifiers::empty())
+    }
+
+    fn right() -> KeyEvent {
+        KeyEvent::new(KeyCode::Right, KeyModifiers::empty())
+    }
+
+    fn shift_left() -> KeyEvent {
+        KeyEvent::new(KeyCode::Left, KeyModifiers::SHIFT)
+    }
+
+    fn shift_right() -> KeyEvent {
+        KeyEvent::new(KeyCode::Right, KeyModifiers::SHIFT)
+    }
+
+    fn shift_h() -> KeyEvent {
+        KeyEvent::new(KeyCode::Char('H'), KeyModifiers::SHIFT)
+    }
+
+    #[test]
+    fn column_mode_selects_the_last_and_first_visible_columns() {
+        let mut w = super::ModulesWindow::new();
+        let mut stats = stats_with_modules(1);
+        // Before any render there is no layout, so the fallback order is the
+        // configured `Column::ALL` order.
+        assert_eq!(w.column_selected, None);
+        w.handle_key(left(), &mut stats);
+        assert_eq!(w.column_selected, Some(Column::Git), "Left enters column mode at the last column");
+        w.handle_key(left(), &mut stats);
+        assert_eq!(w.column_selected, Some(Column::Semver), "Left walks toward the front");
+        w.handle_key(right(), &mut stats);
+        assert_eq!(w.column_selected, Some(Column::Git), "Right walks back");
+        // Esc leaves column mode; the next Left re-enters at the last column.
+        w.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::empty()), &mut stats);
+        assert_eq!(w.column_selected, None);
+        w.handle_key(left(), &mut stats);
+        assert_eq!(w.column_selected, Some(Column::Git));
+    }
+
+    #[test]
+    fn h_and_l_select_columns_like_the_arrows() {
+        let mut w = super::ModulesWindow::new();
+        let mut stats = stats_with_modules(1);
+        w.handle_key(key('h'), &mut stats);
+        assert_eq!(w.column_selected, Some(Column::Git));
+        w.handle_key(key('l'), &mut stats);
+        assert_eq!(w.column_selected, Some(Column::Git), "l at the last column holds position");
+    }
+
+    #[test]
+    fn shift_right_resizes_and_shift_h_toggles_collapse() {
+        let mut w = super::ModulesWindow::new();
+        let mut stats = stats_with_modules(1);
+        // Select the last column (GIT) and grow it by one cell.
+        w.handle_key(left(), &mut stats);
+        w.handle_key(shift_right(), &mut stats);
+        let min = crate::windows::module_columns::min_width(Column::Git);
+        assert_eq!(w.column_widths.get(&Column::Git), Some(&(min + 1)));
+
+        // Shift+H collapses it; a second press restores it.
+        w.handle_key(shift_h(), &mut stats);
+        assert!(w.collapsed.contains(&Column::Git), "Shift+H must collapse the column");
+        w.handle_key(shift_h(), &mut stats);
+        assert!(!w.collapsed.contains(&Column::Git), "a second Shift+H must restore it");
+    }
+
+    #[test]
+    fn shift_left_never_shrinks_below_the_header_minimum() {
+        let mut w = super::ModulesWindow::new();
+        let mut stats = stats_with_modules(1);
+        w.handle_key(left(), &mut stats); // select GIT
+        for _ in 0..100 {
+            w.handle_key(shift_left(), &mut stats);
+        }
+        let min = crate::windows::module_columns::min_width(Column::Git);
+        assert_eq!(w.column_widths.get(&Column::Git), Some(&min));
+    }
+
+    #[test]
+    fn reorder_columns_moves_a_column_to_the_drop_position() {
+        let mut w = super::ModulesWindow::new();
+        w.reorder_columns(Column::Git, Column::Module);
+        assert_eq!(w.column_order[0], Column::Git, "GIT must move to the front");
+        assert_eq!(w.column_order[1], Column::Module, "MODULE shifts right");
+        // Every column is still present exactly once.
+        let mut order = w.column_order.to_vec();
+        order.sort_by_key(|c| c.index());
+        assert_eq!(order, Column::ALL.to_vec(), "reorder must not drop or duplicate columns");
     }
 
     // ── Shift+arrows: moving a module through the pipeline ──────────────
