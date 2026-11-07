@@ -37,6 +37,10 @@ pub struct ModuleStatus {
     /// manifest). The engine starts it while a stream is live and stops it when
     /// all streams end.
     pub live_only: bool,
+    /// Whether the engine has a live child process for this module that has not
+    /// yet connected — i.e. it is mid-build (a `cargo run` compile) or still
+    /// starting up. Reported by `module_list`'s `building`.
+    pub building: bool,
     /// The module's own semver, reported by the engine (`module_list`'s
     /// `version`). Empty when the engine does not know it.
     pub version: String,
@@ -1105,16 +1109,23 @@ pub fn update_stats_from_query(stats: &mut GlobalStats, query_id: &str, result: 
                         let connected_at = row.get("connected_at").and_then(|v| v.as_i64());
                         let shutdown_at = row.get("shutdown_at").and_then(|v| v.as_i64());
                         let position = row.get("position").and_then(|v| v.as_str()).unwrap_or("unknown");
+                        // The engine reports a live child that hasn't connected
+                        // yet as "building" (a compile, or still starting up).
+                        let building = row.get("building").and_then(|v| v.as_bool()).unwrap_or(false);
 
                         // A session is: offline if it never connected, connected if
                         // it connected and has NOT cleanly shut down (the engine sets
                         // shutdown_at on every disconnect), and disconnected otherwise.
                         // NOTE: do NOT treat a long-lived connection as "crashed" —
                         // a live session has connected_at but no shutdown_at.
-                        let status = match (connected_at, shutdown_at) {
-                            (None, _) => "offline".to_string(),
-                            (Some(_), Some(_)) => "disconnected".to_string(),
-                            (Some(_), None) => "connected".to_string(),
+                        let status = if building && connected_at.is_none() {
+                            "building".to_string()
+                        } else {
+                            match (connected_at, shutdown_at) {
+                                (None, _) => "offline".to_string(),
+                                (Some(_), Some(_)) => "disconnected".to_string(),
+                                (Some(_), None) => "connected".to_string(),
+                            }
                         };
 
                         let credentials: Vec<CredentialField> = row
@@ -1157,6 +1168,7 @@ pub fn update_stats_from_query(stats: &mut GlobalStats, query_id: &str, result: 
                             ram_bytes,
                             autostart,
                             live_only,
+                            building,
                             version,
                             git_commit,
                             setup_url,
@@ -2208,6 +2220,7 @@ mod tests {
                 ram_bytes: None,
                 autostart: false,
                 live_only: false,
+                building: false,
                 version: String::new(),
                 git_commit: String::new(),
                 setup_url: String::new(),

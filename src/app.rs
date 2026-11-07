@@ -2623,6 +2623,7 @@ mod shared_snapshot_tests {
             ram_bytes: None,
             autostart: false,
             live_only: false,
+            building: false,
             version: String::new(),
             git_commit: String::new(),
             setup_url: String::new(),
