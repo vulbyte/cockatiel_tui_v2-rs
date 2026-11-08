@@ -32,6 +32,16 @@ pub enum Action {
     /// Write the module's live-only flag to `value`. Produced by the live-only
     /// confirmation dialog — never bound to a key directly.
     SetLiveOnly(String, bool),
+    /// Column manipulation (active when the module list is scrolled to the
+    /// header row). These carry no payload — the modules window owns the column
+    /// state — and are never dispatchable: the window's `handle_key` does the
+    /// work, these variants only surface the bindings in the hotkey config and
+    /// the hint bar.
+    ColumnSelectLeft,
+    ColumnSelectRight,
+    ColumnResizeLeft,
+    ColumnResizeRight,
+    ColumnCollapse,
     /// The `C` key: open the cost (points) editor for the selected module.
     EditModulePrice(String),
     /// The `R` key: open the minimum-rank (0-1) editor for the selected module.
@@ -268,6 +278,11 @@ fn parse_action(s: &str) -> Action {
         "DeleteModule" => Action::DeleteModule(String::new()),
         "ToggleAutostart" => Action::ToggleAutostart(String::new()),
         "ToggleLiveOnly" => Action::ToggleLiveOnly(String::new()),
+        "ColumnSelectLeft" => Action::ColumnSelectLeft,
+        "ColumnSelectRight" => Action::ColumnSelectRight,
+        "ColumnResizeLeft" => Action::ColumnResizeLeft,
+        "ColumnResizeRight" => Action::ColumnResizeRight,
+        "ColumnCollapse" => Action::ColumnCollapse,
         "EditModulePrice" => Action::EditModulePrice(String::new()),
         "EditModuleRank" => Action::EditModuleRank(String::new()),
         "EditModuleAuthority" => Action::EditModuleAuthority(String::new()),
@@ -382,6 +397,11 @@ pub fn action_label(action: &Action) -> &'static str {
         Action::ToggleAutostart(_) => "auto",
         Action::SetAutostart(_, _) => "autostart",
         Action::ToggleLiveOnly(_) => "live-only",
+        Action::ColumnSelectLeft => "col-left",
+        Action::ColumnSelectRight => "col-right",
+        Action::ColumnResizeLeft => "col-smaller",
+        Action::ColumnResizeRight => "col-bigger",
+        Action::ColumnCollapse => "col-collapse",
         Action::SetLiveOnly(_, _) => "set-live-only",
         Action::EditModulePrice(_) => "cost",
         Action::EditModuleRank(_) => "rank",
@@ -708,6 +728,16 @@ pub fn default_hotkeys() -> HotkeyConfig {
     module_actions.insert(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::empty()), Action::StopModule(String::new()));
     insert_shifted(&mut module_actions, 'D', Action::DeleteModule(String::new()));
     insert_shifted(&mut module_actions, 'A', Action::ToggleAutostart(String::new()));
+    // Column manipulation: active only when the list is scrolled to the header
+    // row. Left/Right (or h/l) select a column, Shift+Left/Right resize it,
+    // Shift+H collapses it. These are window-internal (the modules window's
+    // `handle_key` does the work); the bindings here surface them in the
+    // hotkey config and the hint bar.
+    module_actions.insert(KeyEvent::new(KeyCode::Left, KeyModifiers::empty()), Action::ColumnSelectLeft);
+    module_actions.insert(KeyEvent::new(KeyCode::Right, KeyModifiers::empty()), Action::ColumnSelectRight);
+    module_actions.insert(KeyEvent::new(KeyCode::Left, KeyModifiers::SHIFT), Action::ColumnResizeLeft);
+    module_actions.insert(KeyEvent::new(KeyCode::Right, KeyModifiers::SHIFT), Action::ColumnResizeRight);
+    insert_shifted(&mut module_actions, 'H', Action::ColumnCollapse);
     // `Shift+L` toggles live-only (start automatically only while a stream is
     // live). `L` is free in the modules window (the add-module browser uses it
     // only inside its own modal link/move step, which consumes every key).
@@ -1112,7 +1142,10 @@ mod tests {
         let concise = cfg.format_window("modules", &["edit", "start"]);
         assert!(concise.contains("edit:[E]"), "concise: {}", concise);
         assert!(concise.contains("start:[S]"), "concise: {}", concise);
-        assert!(!concise.contains("shift+"), "concise: {}", concise);
+        // Shifted LETTERS collapse to their capital (no `shift+`); arrow keys
+        // with Shift (the column-resize bindings) have no concise glyph, so
+        // they still spell out `shift+left`/`shift+right`.
+        assert!(!concise.contains("shift+E") && !concise.contains("shift+S"), "concise: {}", concise);
 
         cfg.concise_hotkeys = false;
         let explicit = cfg.format_window("modules", &["edit", "start"]);

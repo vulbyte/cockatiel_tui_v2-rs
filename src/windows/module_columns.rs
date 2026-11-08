@@ -263,10 +263,11 @@ impl ColumnLayout {
         for column in Column::ALL {
             let i = column.index();
             if overrides.collapsed.contains(&column) {
-                // A collapsed column is one `*` cell wide, never expands, and
-                // ignores its spec's minimum.
-                floor[i] = 1;
-                widths[i] = 1;
+                // A collapsed column is two cells wide — the first letter of
+                // its header plus `*` — never expands, and ignores its spec's
+                // minimum.
+                floor[i] = 2;
+                widths[i] = 2;
                 pinned[i] = true;
             } else if let Some(w) = overrides.widths.get(&column) {
                 // A manual override is a fixed floor: shift+left clamps at the
@@ -360,16 +361,18 @@ impl ColumnLayout {
             .map(|c| (c, self.x(c), self.width(c)))
     }
 
-    /// Fit one cell into its column. A collapsed column yields a blank cell.
+    /// Fit one cell into its column. A collapsed column abbreviates the value
+    /// to its first character instead of hiding it.
     pub fn cell(&self, column: Column, text: &str) -> String {
         if self.collapsed.contains(&column) {
-            return String::new();
+            return text.chars().next().map(|c| c.to_string()).unwrap_or_default();
         }
         fit(text, self.width(column), column.align())
     }
 
     /// The header row, ready to render as one line. A collapsed column shows
-    /// a single `*` instead of its label.
+    /// its first letter followed by `*` (e.g. `R*` for RAM) instead of the full
+    /// label.
     pub fn header_line(&self) -> String {
         if self.used == 0 {
             return String::new();
@@ -382,6 +385,7 @@ impl ColumnLayout {
             }
             first = false;
             if self.collapsed.contains(&column) {
+                out.push(column.header().chars().next().unwrap_or(' '));
                 out.push('*');
             } else {
                 out.push_str(&self.cell(column, column.header()));
@@ -696,26 +700,26 @@ mod tests {
     }
 
     #[test]
-    fn a_collapsed_column_renders_a_star_header_and_blank_cells() {
+    fn a_collapsed_column_renders_a_letter_star_header_and_abbreviates_cells() {
         let mut overrides = ColumnOverrides::default();
         overrides.collapsed.insert(Column::Ram);
         let layout = ColumnLayout::new(120, natural(16, 9), &overrides);
 
-        // The collapsed column survives as a one-cell `*` in the header.
+        // The collapsed column survives as a two-cell `R*` in the header.
         assert!(layout.is_visible(Column::Ram));
-        assert_eq!(layout.width(Column::Ram), 1);
+        assert_eq!(layout.width(Column::Ram), 2);
 
         let header = layout.header_line();
         let at = layout.x(Column::Ram);
         let before: String = header.chars().take(at).collect();
         assert_eq!(display_width(&before), at, "header must keep its column offsets");
         assert!(
-            header[before.len()..].starts_with('*'),
-            "collapsed column must render a `*` header: {header:?}"
+            header[before.len()..].starts_with("R*"),
+            "collapsed column must render a `R*` header: {header:?}"
         );
 
-        // Its cells are blank, not truncated content.
-        assert_eq!(layout.cell(Column::Ram, "512 MB"), "");
+        // Its cells abbreviate to the first character, not truncate or hide.
+        assert_eq!(layout.cell(Column::Ram, "512 MB"), "5");
     }
 
     #[test]

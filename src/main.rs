@@ -2932,10 +2932,15 @@ fn request_launch(
         .lock()
         .unwrap()
         .insert(name.to_string(), "starting".to_string());
+    // Pass the TUI-global terminal emulator so the engine can open a
+    // `terminal: true` module in the operator's chosen emulator. The module's
+    // own per-module setting still wins inside the engine.
+    let terminal_emulator =
+        crate::supervisor::read_terminal_emulator(&crate::supervisor::tui_dir().join("config.json"));
     send_engine_query(
         ws_command_tx,
         "module_start".to_string(),
-        serde_json::json!({ "name": name }).to_string(),
+        serde_json::json!({ "name": name, "terminal_emulator": terminal_emulator }).to_string(),
     );
     supervisor_log(state, format!("[supervisor] requested engine start for {name}"));
     true
@@ -7481,7 +7486,8 @@ mod module_stop_tests {
         match rx.try_recv() {
             Ok(WsCommand::SendQuery { query_id, sql }) => {
                 assert_eq!(query_id, "module_start");
-                assert_eq!(sql, serde_json::json!({ "name": "youtube-adapter" }).to_string());
+                let payload: serde_json::Value = serde_json::from_str(&sql).unwrap();
+                assert_eq!(payload["name"], "youtube-adapter");
             }
             other => panic!("expected a module_start query, got {other:?}"),
         }

@@ -299,15 +299,14 @@ fn format_ms(avg_ms: Option<f32>) -> String {
 }
 
 /// Format approximate resident memory for the right-aligned RAM column.
-/// Unknown (`None`) reads as `UNKN` in dim grey, so external/untracked modules
-/// never masquerade as using zero bytes and do not look like an error. Below
-/// 1 GiB is rounded to whole MB; at or above it is one decimal in GB. Both
-/// units are base 1024.
+/// Unknown (`None`) reads blank — an offline module simply has no figure, so it
+/// never masquerades as using zero bytes. Below 1 GiB is rounded to whole MB; at
+/// or above it is one decimal in GB. Both units are base 1024.
 fn format_ram(bytes: Option<u64>) -> String {
     const MIB: u64 = 1024 * 1024;
     const GIB: u64 = 1024 * 1024 * 1024;
     let Some(bytes) = bytes else {
-        return "UNKN".to_string();
+        return String::new();
     };
     if bytes < GIB {
         format!("{} MB", (bytes as f64 / MIB as f64).round() as u64)
@@ -532,6 +531,19 @@ fn authority_tag(authority: u32) -> &'static str {
         2 => "mod",
         1 => "sponsor",
         _ => "user",
+    }
+}
+
+/// The colour a role's tag renders in, so the authority ladder reads at a
+/// glance. The scale is 0=user, 1=sponsor, 2=mod, 3=admin, 4=owner; anything
+/// else falls back to the plain user grey.
+fn authority_color(authority: u32) -> Color {
+    match authority {
+        4 => Color::Red,
+        3 => Color::Magenta,
+        2 => Color::Blue,
+        1 => Color::Green,
+        _ => Color::DarkGray,
     }
 }
 
@@ -3087,6 +3099,13 @@ impl Window for ModulesWindow {
             Style::default().fg(Color::DarkGray).add_modifier(Modifier::BOLD),
         ))
         .render(Rect { x: inner.x, y: inner.y, width: list_width, height: 1 }, buf);
+        // A grip handle at the header's right edge tells mouse users the
+        // columns are draggable/resizable.
+        if (list_width as usize) > columns.used() {
+            let handle_x = inner.x + list_width.saturating_sub(1);
+            Line::from(Span::styled("⋮", Style::default().fg(Color::DarkGray)))
+                .render(Rect { x: handle_x, y: inner.y, width: 1, height: 1 }, buf);
+        }
         // While dragging a header, hint the drop target with an underline.
         if let Some(drop) = self.drop_target_column() {
             if columns.is_visible(drop) {
@@ -3425,7 +3444,7 @@ impl Window for ModulesWindow {
                                         row_style.fg(if is_selected {
                                             Color::Black
                                         } else {
-                                            Color::Magenta
+                                            authority_color(module.authority)
                                         }),
                                     ),
                                     Column::Rank => (
@@ -3760,11 +3779,14 @@ impl Window for ModulesWindow {
                         self.toggle_collapse(sel);
                         return Some(Action::Noop);
                     }
-                    // Esc or any other key leaves column mode (normal row nav).
-                    _ => {
+                    // Esc explicitly leaves column mode. Every other key keeps
+                    // the column highlighted and falls through to normal row
+                    // navigation, so the selection is never silently dropped.
+                    KeyCode::Esc => {
                         self.column_selected = None;
                         return Some(Action::Noop);
                     }
+                    _ => {}
                 }
             }
         }
@@ -4802,7 +4824,7 @@ SECRET=s3
     fn format_ram_rounds_mb_below_a_gib_and_uses_one_decimal_gb_above() {
         const MIB: u64 = 1024 * 1024;
         const GIB: u64 = 1024 * MIB;
-        assert_eq!(super::format_ram(None), "UNKN");
+        assert_eq!(super::format_ram(None), "");
         assert_eq!(super::format_ram(Some(0)), "0 MB");
         assert_eq!(super::format_ram(Some(MIB / 4)), "0 MB");
         assert_eq!(super::format_ram(Some(MIB * 3 / 2)), "2 MB");
@@ -4847,7 +4869,7 @@ SECRET=s3
         };
         assert_eq!(cell("self").trim(), "512 MB");
         assert_eq!(cell("local").trim(), "256 MB");
-        assert_eq!(cell("remote").trim(), "UNKN");
+        assert_eq!(cell("remote").trim(), "");
     }
 
     #[test]
@@ -4872,7 +4894,7 @@ SECRET=s3
         assert_eq!(cell(&stats).trim(), "300 MB");
 
         stats.engine_ram_bytes = None;
-        assert_eq!(cell(&stats).trim(), "UNKN");
+        assert_eq!(cell(&stats).trim(), "");
     }
 
     fn prompt_from(origin: &str) -> crate::app::PendingPrompt {
