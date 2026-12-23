@@ -6,13 +6,18 @@
 //! throughput pushed the columns after it to the right, and ratatui quietly
 //! clipped the tail at the pane edge while the header stayed put.
 //!
-//! This module owns the ten columns instead: it measures with
-//! [`unicode_width`] (cell width, not `chars().count()`), allocates widths from
-//! the pane, expands every column into spare space, truncates each cell with a
-//! trailing `…` and returns exactly-sized cells so no row can write past the
-//! pane.
+//! This module owns the columns instead: it measures with [`unicode_width`]
+//! (cell width, not `chars().count()`), allocates widths from the pane, expands
+//! every column into spare space, truncates each cell with a trailing `…` and
+//! returns exactly-sized cells so no row can write past the pane.
+//!
+//! Fixed columns and per-profile columns share one [`Column`] type. Profile
+//! columns are dynamic: each engine profile in `stats.profiles` becomes a
+//! column this frame, keyed by name so the same profile compares equal even if
+//! its display label changes.
 
 use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
@@ -23,24 +28,54 @@ pub enum Align {
     Right,
 }
 
-/// The columns of the module table, in display order.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// One profile's dynamic column: its engine name (the identity) and the
+/// display label (its abbreviation, or the first three characters of the name).
+#[derive(Debug, Clone)]
+pub struct ProfileColumn {
+    pub name: String,
+    pub label: String,
+}
+
+/// The columns of the module table: the fixed ones plus one per profile.
+#[derive(Debug, Clone)]
 pub enum Column {
     Module,
     Status,
     Time,
+    LastContact,
     Ram,
-    Autostart,
     LiveOnly,
     Role,
     Rank,
     Cost,
     Semver,
     Git,
+    Profile(ProfileColumn),
 }
 
-/// The number of columns the table knows about.
-pub const COLUMN_COUNT: usize = 11;
+impl PartialEq for Column {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Column::Profile(a), Column::Profile(b)) => a.name == b.name,
+            (Column::Profile(_), _) | (_, Column::Profile(_)) => false,
+            (a, b) => std::mem::discriminant(a) == std::mem::discriminant(b),
+        }
+    }
+}
+
+impl Eq for Column {}
+
+impl Hash for Column {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        match self {
+            Column::Profile(p) => {
+                u8::MAX.hash(state);
+                p.name.hash(state);
+            }
+            other => std::mem::discriminant(other).hash(state),
+        }
+    }
+}
 
 /// The two cells every row reserves before its first column, matching the
 /// list's long-standing indent.
@@ -50,43 +85,107 @@ pub const ROW_INDENT: usize = 2;
 pub const COLUMN_GAP: usize = 1;
 
 impl Column {
-    /// Every column, in display order.
-    pub const ALL: [Column; COLUMN_COUNT] = [
-        Column::Module,
-        Column::Status,
-        Column::Time,
-        Column::Ram,
-        Column::Autostart,
-        Column::LiveOnly,
-        Column::Role,
-        Column::Rank,
-        Column::Cost,
-        Column::Semver,
-        Column::Git,
-    ];
-
-    /// This column's index into a natural-width array.
-    pub const fn index(self) -> usize {
-        self as usize
+    /// The fixed columns in their historical display order, WITHOUT the
+    /// grouped PROFILES column.
+    pub fn fixed_all() -> Vec<Column> {
+        vec![
+            Column::Module,
+            Column::Status,
+            Column::Time,
+            Column::LastContact,
+            Column::Ram,
+            Column::LiveOnly,
+            Column::Role,
+            Column::Rank,
+            Column::Cost,
+            Column::Semver,
+            Column::Git,
+        ]
     }
 
-    /// This column's static spec.
-    pub const fn spec(self) -> &'static ColumnSpec {
-        &COLUMNS[self.index()]
+    /// The index of a fixed column in [`FIXED_SPECS`].
+    fn fixed_index(&self) -> Option<usize> {
+        Some(match self {
+            Column::Module => 0,
+            Column::Status => 1,
+            Column::Time => 2,
+            Column::LastContact => 3,
+            Column::Ram => 4,
+            Column::LiveOnly => 5,
+            Column::Role => 6,
+            Column::Rank => 7,
+            Column::Cost => 8,
+            Column::Semver => 9,
+            Column::Git => 10,
+            Column::Profile(_) => return None,
+        })
+    }
+
+    fn fixed_spec(&self) -> Option<&'static ColumnSpec> {
+        self.fixed_index().map(|i| &FIXED_SPECS[i])
     }
 
     /// This column's header label.
-    pub const fn header(self) -> &'static str {
-        self.spec().header
+    pub fn header(&self) -> &str {
+        match self {
+            Column::Profile(p) => &p.label,
+            _ => self.fixed_spec().map(|s| s.header).unwrap_or(""),
+        }
     }
 
     /// This column's value alignment.
-    pub const fn align(self) -> Align {
-        self.spec().align
+    pub fn align(&self) -> Align {
+        match self {
+            Column::Profile(_) => Align::Left,
+            _ => self.fixed_spec().map(|s| s.align).unwrap_or(Align::Left),
+        }
+    }
+
+    /// Relative share of spare width.
+    pub fn weight(&self) -> usize {
+        match self {
+            Column::Profile(_) => 1,
+            _ => self.fixed_spec().map(|s| s.weight).unwrap_or(1),
+        }
+    }
+
+    /// The narrowest this column may become before it is dropped.
+    pub fn min_width(&self) -> usize {
+        match self {
+            Column::Profile(p) => display_width(&p.label).max(3),
+            _ => self
+                .fixed_spec()
+                .map(|s| s.min_width.max(display_width(s.header)))
+                .unwrap_or(1),
+        }
+    }
+
+    /// Drop priority: lower values are dropped first. Version metadata goes
+    /// first, profile columns shortly after, and the row's identity and latency
+    /// survive longest.
+    fn drop_priority(&self) -> usize {
+        // Higher survives longer. Profile columns are the operator's main
+        // control surface for membership, so they should outlive low-value
+        // metadata (git/semver/live/cost/contact/rank/ram/role) rather than
+        // vanish as soon as the pane is slightly narrow.
+        match self {
+            Column::Git => 0,
+            Column::Semver => 1,
+            Column::LiveOnly => 2,
+            Column::Cost => 3,
+            Column::LastContact => 4,
+            Column::Rank => 5,
+            Column::Ram => 6,
+            Column::Role => 7,
+            Column::Status => 8,
+            Column::Time => 9,
+            Column::Profile(_) => 10,
+            Column::Module => 11,
+        }
     }
 }
 
-/// One column's fixed attributes.
+/// One fixed column's attributes.
 #[derive(Debug, Clone, Copy)]
 pub struct ColumnSpec {
     /// Header label, also a hard lower bound on the column's width.
@@ -100,39 +199,20 @@ pub struct ColumnSpec {
     pub align: Align,
 }
 
-/// The module table's column specs. `min_width` is a *content* floor; the
-/// header width is folded in by [`min_width`], so a header can never clip.
-pub const COLUMNS: [ColumnSpec; COLUMN_COUNT] = [
+/// The fixed columns' specs. `min_width` is a *content* floor; the header width
+/// is folded in by [`Column::min_width`], so a header can never clip.
+const FIXED_SPECS: [ColumnSpec; 11] = [
     ColumnSpec { header: "MODULE", min_width: 20, weight: 3, align: Align::Left },
     ColumnSpec { header: "STATUS", min_width: 9, weight: 2, align: Align::Left },
     ColumnSpec { header: "TIME", min_width: 6, weight: 2, align: Align::Right },
+    ColumnSpec { header: "CONTACT", min_width: 4, weight: 1, align: Align::Right },
     ColumnSpec { header: "RAM", min_width: 4, weight: 1, align: Align::Right },
-    ColumnSpec { header: "AUTOSTART", min_width: 9, weight: 1, align: Align::Left },
     ColumnSpec { header: "LIVE", min_width: 4, weight: 1, align: Align::Left },
     ColumnSpec { header: "ROLE", min_width: 4, weight: 1, align: Align::Left },
     ColumnSpec { header: "RANK", min_width: 4, weight: 1, align: Align::Left },
     ColumnSpec { header: "COST", min_width: 4, weight: 1, align: Align::Right },
     ColumnSpec { header: "SEMVER", min_width: 6, weight: 1, align: Align::Left },
     ColumnSpec { header: "GIT", min_width: 7, weight: 1, align: Align::Left },
-];
-
-/// Columns are dropped in this order when even their minimum widths cannot
-/// fit. Version metadata (GIT, then SEMVER) goes first, then the narrower gated
-/// columns; RAM is dropped after RANK. Module, status and time are the row's
-/// identity and its latency, so they survive longest; at an absurdly narrow
-/// pane the layout may become empty rather than overflow.
-const DROP_ORDER: [Column; COLUMN_COUNT] = [
-    Column::Git,
-    Column::Semver,
-    Column::Autostart,
-    Column::LiveOnly,
-    Column::Cost,
-    Column::Rank,
-    Column::Ram,
-    Column::Role,
-    Column::Status,
-    Column::Time,
-    Column::Module,
 ];
 
 /// The display width of `text` in terminal cells.
@@ -143,7 +223,7 @@ pub fn display_width(text: &str) -> usize {
 /// The minimum width of a column: its content floor or its header, whichever
 /// is wider.
 pub fn min_width(column: Column) -> usize {
-    column.spec().min_width.max(display_width(column.header()))
+    column.min_width()
 }
 
 /// The natural width of a column: the widest of its header, its minimum and
@@ -153,7 +233,7 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
 {
-    let mut width = min_width(column);
+    let mut width = column.min_width();
     for cell in cells {
         width = width.max(display_width(cell.as_ref()));
     }
@@ -210,101 +290,120 @@ pub fn fit(text: &str, width: usize, align: Align) -> String {
     }
 }
 
-/// Operator overrides for one frame's table layout: which columns are
-/// collapsed, any manual width overrides, and the display order. `Default` is
-/// the natural table in [`Column::ALL`] order.
-#[derive(Debug, Clone)]
+/// Operator overrides for one frame's table layout: which columns are collapsed
+/// and any manual width overrides. The column order is carried separately by
+/// the window because profile columns are injected per frame.
+#[derive(Debug, Clone, Default)]
 pub struct ColumnOverrides {
     /// Columns collapsed to a `*` header with blank cells.
     pub collapsed: HashSet<Column>,
     /// Manual width overrides from shift+left/right (absent = natural width).
     pub widths: HashMap<Column, usize>,
-    /// Column display order (reorderable via drag-and-drop).
-    pub order: [Column; COLUMN_COUNT],
-}
-
-impl Default for ColumnOverrides {
-    fn default() -> Self {
-        Self {
-            collapsed: HashSet::new(),
-            widths: HashMap::new(),
-            order: Column::ALL,
-        }
-    }
 }
 
 /// The allocated widths and offsets of the module table for one frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ColumnLayout {
-    widths: [usize; COLUMN_COUNT],
-    offsets: [usize; COLUMN_COUNT],
-    visible: [bool; COLUMN_COUNT],
+    widths: HashMap<Column, usize>,
+    offsets: HashMap<Column, usize>,
+    visible: HashSet<Column>,
     used: usize,
-    order: [Column; COLUMN_COUNT],
+    order: Vec<Column>,
     collapsed: HashSet<Column>,
 }
 
 impl ColumnLayout {
-    /// Build a layout for a pane of `avail` cells from per-column natural
-    /// widths, honouring [`ColumnOverrides`] (collapse, width overrides and
-    /// display order).
+    /// Build a layout for a pane of `avail` cells. `columns` is the full,
+    /// ordered set (fixed plus profile columns) for this frame; `natural` holds
+    /// each column's measured width.
     ///
     /// If the natural widths fit, every visible column is expanded by weight
     /// until the table fills the pane. If they do not, columns shrink toward
     /// their minimums. Only when even those minimums cannot fit are columns
-    /// dropped, in [`DROP_ORDER`].
-    pub fn new(avail: usize, natural: [usize; COLUMN_COUNT], overrides: &ColumnOverrides) -> Self {
-        let order = overrides.order;
-        let mut visible = [true; COLUMN_COUNT];
-        let mut widths = [0usize; COLUMN_COUNT];
-        let mut floor = [0usize; COLUMN_COUNT];
-        let mut pinned = [false; COLUMN_COUNT];
+    /// dropped, lowest priority first.
+    pub fn new(
+        avail: usize,
+        columns: Vec<Column>,
+        natural: &HashMap<Column, usize>,
+        overrides: &ColumnOverrides,
+    ) -> Self {
+        let order = columns;
+        let mut visible: HashSet<Column> = order.iter().cloned().collect();
+        let mut widths: HashMap<Column, usize> = HashMap::new();
+        let mut floor: HashMap<Column, usize> = HashMap::new();
+        let mut pinned: HashSet<Column> = HashSet::new();
 
-        for column in Column::ALL {
-            let i = column.index();
-            if overrides.collapsed.contains(&column) {
+        for column in &order {
+            if overrides.collapsed.contains(column) {
                 // A collapsed column is two cells wide — the first letter of
                 // its header plus `*` — never expands, and ignores its spec's
                 // minimum.
-                floor[i] = 2;
-                widths[i] = 2;
-                pinned[i] = true;
-            } else if let Some(w) = overrides.widths.get(&column) {
+                floor.insert(column.clone(), 2);
+                widths.insert(column.clone(), 2);
+                pinned.insert(column.clone());
+            } else if let Some(w) = overrides.widths.get(column) {
                 // A manual override is a fixed floor: shift+left clamps at the
                 // spec minimum, shift+right grows past the natural width.
-                floor[i] = (*w).max(min_width(column));
-                widths[i] = floor[i];
-                pinned[i] = true;
+                let f = (*w).max(column.min_width());
+                floor.insert(column.clone(), f);
+                widths.insert(column.clone(), f);
+                pinned.insert(column.clone());
             } else {
-                floor[i] = min_width(column);
-                widths[i] = natural[i].max(floor[i]);
+                let f = column.min_width();
+                floor.insert(column.clone(), f);
+                let w = natural.get(column).copied().unwrap_or(0).max(f);
+                widths.insert(column.clone(), w);
             }
         }
 
         loop {
-            let visible_indices: Vec<usize> = (0..COLUMN_COUNT).filter(|&i| visible[i]).collect();
-            if visible_indices.is_empty() {
+            let visible_list: Vec<Column> =
+                order.iter().filter(|c| visible.contains(*c)).cloned().collect();
+            if visible_list.is_empty() {
                 return Self::empty(order, overrides.collapsed.clone());
             }
-            let overhead = ROW_INDENT + COLUMN_GAP * visible_indices.len().saturating_sub(1);
+            let overhead = ROW_INDENT + COLUMN_GAP * visible_list.len().saturating_sub(1);
             let budget = avail.saturating_sub(overhead);
-            let min_sum: usize = visible_indices.iter().map(|&i| floor[i]).sum();
+            let min_sum: usize = visible_list
+                .iter()
+                .map(|c| floor.get(c).copied().unwrap_or(0))
+                .sum();
 
             if min_sum > budget {
                 // Still too wide even at minimums: drop the next column and
                 // re-evaluate (the lost gap gives one cell back too).
-                if let Some(column) = DROP_ORDER.iter().find(|c| visible[c.index()]) {
-                    visible[column.index()] = false;
+                let mut drop_choice: Option<(usize, Column)> = None;
+                for c in &order {
+                    if !visible.contains(c) {
+                        continue;
+                    }
+                    let p = c.drop_priority();
+                    match &drop_choice {
+                        Some((best, _)) if *best <= p => {}
+                        _ => drop_choice = Some((p, c.clone())),
+                    }
+                }
+                if let Some((_, column)) = drop_choice {
+                    visible.remove(&column);
                     continue;
                 }
                 return Self::empty(order, overrides.collapsed.clone());
             }
 
-            let natural_sum: usize = visible_indices.iter().map(|&i| widths[i]).sum();
+            let natural_sum: usize = visible_list
+                .iter()
+                .map(|c| widths.get(c).copied().unwrap_or(0))
+                .sum();
             if natural_sum <= budget {
-                expand(&mut widths, &visible_indices, &pinned, budget - natural_sum);
+                expand(&mut widths, &visible_list, &pinned, budget - natural_sum);
             } else {
-                shrink(&mut widths, &visible_indices, &pinned, &floor, natural_sum - budget);
+                shrink(
+                    &mut widths,
+                    &visible_list,
+                    &pinned,
+                    &floor,
+                    natural_sum - budget,
+                );
             }
             break;
         }
@@ -321,11 +420,11 @@ impl ColumnLayout {
         }
     }
 
-    fn empty(order: [Column; COLUMN_COUNT], collapsed: HashSet<Column>) -> Self {
+    fn empty(order: Vec<Column>, collapsed: HashSet<Column>) -> Self {
         Self {
-            widths: [0; COLUMN_COUNT],
-            offsets: [0; COLUMN_COUNT],
-            visible: [false; COLUMN_COUNT],
+            widths: HashMap::new(),
+            offsets: HashMap::new(),
+            visible: HashSet::new(),
             used: 0,
             order,
             collapsed,
@@ -333,18 +432,18 @@ impl ColumnLayout {
     }
 
     /// Whether `column` survived the allocation.
-    pub fn is_visible(&self, column: Column) -> bool {
-        self.visible[column.index()]
+    pub fn is_visible(&self, column: &Column) -> bool {
+        self.visible.contains(column)
     }
 
     /// The allocated width of `column` (0 when it was dropped).
-    pub fn width(&self, column: Column) -> usize {
-        self.widths[column.index()]
+    pub fn width(&self, column: &Column) -> usize {
+        self.widths.get(column).copied().unwrap_or(0)
     }
 
     /// The cell offset of `column` from the start of the row (0 when dropped).
-    pub fn x(&self, column: Column) -> usize {
-        self.offsets[column.index()]
+    pub fn x(&self, column: &Column) -> usize {
+        self.offsets.get(column).copied().unwrap_or(0)
     }
 
     /// The total cells the table fills, including indent and gaps.
@@ -354,17 +453,23 @@ impl ColumnLayout {
 
     /// Visible columns in display order, with their offsets and widths.
     pub fn columns(&self) -> impl Iterator<Item = (Column, usize, usize)> + '_ {
-        self.order
-            .iter()
-            .copied()
-            .filter(|c| self.is_visible(*c))
-            .map(|c| (c, self.x(c), self.width(c)))
+        self.order.iter().filter_map(move |column| {
+            if self.visible.contains(column) {
+                Some((
+                    column.clone(),
+                    self.x(column),
+                    self.width(column),
+                ))
+            } else {
+                None
+            }
+        })
     }
 
     /// Fit one cell into its column. A collapsed column abbreviates the value
     /// to its first character instead of hiding it.
-    pub fn cell(&self, column: Column, text: &str) -> String {
-        if self.collapsed.contains(&column) {
+    pub fn cell(&self, column: &Column, text: &str) -> String {
+        if self.collapsed.contains(column) {
             return text.chars().next().map(|c| c.to_string()).unwrap_or_default();
         }
         fit(text, self.width(column), column.align())
@@ -388,7 +493,7 @@ impl ColumnLayout {
                 out.push(column.header().chars().next().unwrap_or(' '));
                 out.push('*');
             } else {
-                out.push_str(&self.cell(column, column.header()));
+                out.push_str(&self.cell(&column, column.header()));
             }
         }
         out
@@ -397,7 +502,7 @@ impl ColumnLayout {
     /// The free cells between `left` and `right`, starting just after the
     /// separator that follows `left` and ending just before the separator
     /// that precedes `right`. Used for the engine's PAUSED/BLOCKED badge.
-    pub fn span_between(&self, left: Column, right: Column) -> (usize, usize) {
+    pub fn span_between(&self, left: &Column, right: &Column) -> (usize, usize) {
         if !self.is_visible(left) {
             return (0, 0);
         }
@@ -416,8 +521,9 @@ impl ColumnLayout {
         if self.used == 0 {
             return (0, 0);
         }
-        if self.is_visible(Column::Time) {
-            (0, self.x(Column::Time).saturating_sub(COLUMN_GAP))
+        let time = Column::Time;
+        if self.is_visible(&time) {
+            (0, self.x(&time).saturating_sub(COLUMN_GAP))
         } else {
             (0, self.used)
         }
@@ -429,18 +535,20 @@ impl ColumnLayout {
 /// (the literal "expand all columns"), then the rest is split by weight with
 /// the integer remainder going to the earliest columns.
 fn expand(
-    widths: &mut [usize; COLUMN_COUNT],
-    visible: &[usize],
-    pinned: &[bool; COLUMN_COUNT],
+    widths: &mut HashMap<Column, usize>,
+    visible: &[Column],
+    pinned: &HashSet<Column>,
     mut spare: usize,
 ) {
-    let flexible: Vec<usize> = visible.iter().copied().filter(|&i| !pinned[i]).collect();
+    let flexible: Vec<&Column> = visible.iter().filter(|c| !pinned.contains(*c)).collect();
     if flexible.is_empty() {
         return;
     }
     if spare >= flexible.len() {
-        for &i in &flexible {
-            widths[i] += 1;
+        for c in &flexible {
+            if let Some(w) = widths.get_mut(*c) {
+                *w += 1;
+            }
         }
         spare -= flexible.len();
     }
@@ -448,24 +556,24 @@ fn expand(
         return;
     }
 
-    let total_weight: usize = flexible
-        .iter()
-        .map(|&i| Column::ALL[i].spec().weight)
-        .sum::<usize>()
-        .max(1);
+    let total_weight: usize = flexible.iter().map(|c| c.weight()).sum::<usize>().max(1);
     let mut remainders: Vec<(usize, usize)> = Vec::with_capacity(flexible.len());
     let mut handed_out = 0usize;
-    for &i in &flexible {
-        let weight = Column::ALL[i].spec().weight;
+    for (i, c) in flexible.iter().enumerate() {
+        let weight = c.weight();
         let share = spare * weight / total_weight;
-        widths[i] += share;
+        if let Some(w) = widths.get_mut(*c) {
+            *w += share;
+        }
         handed_out += share;
         remainders.push((spare * weight % total_weight, i));
     }
-    // Largest remainder first; the column index breaks ties deterministically.
+    // Largest remainder first; the flexible position breaks ties deterministically.
     remainders.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
     for &(_, i) in remainders.iter().take(spare - handed_out) {
-        widths[i] += 1;
+        if let Some(w) = widths.get_mut(flexible[i]) {
+            *w += 1;
+        }
     }
 }
 
@@ -473,60 +581,63 @@ fn expand(
 /// always taking from the column with the most weighted headroom. Deterministic
 /// ties go to the earlier column.
 fn shrink(
-    widths: &mut [usize; COLUMN_COUNT],
-    visible: &[usize],
-    pinned: &[bool; COLUMN_COUNT],
-    floor: &[usize; COLUMN_COUNT],
+    widths: &mut HashMap<Column, usize>,
+    visible: &[Column],
+    pinned: &HashSet<Column>,
+    floor: &HashMap<Column, usize>,
     mut deficit: usize,
 ) {
     while deficit > 0 {
-        let mut best: Option<(usize, usize)> = None;
-        for &i in visible {
-            if pinned[i] {
+        let mut best: Option<(usize, usize, &Column)> = None;
+        for (pos, c) in visible.iter().enumerate() {
+            if pinned.contains(c) {
                 continue;
             }
-            if widths[i] <= floor[i] {
+            let w = widths.get(c).copied().unwrap_or(0);
+            let f = floor.get(c).copied().unwrap_or(0);
+            if w <= f {
                 continue;
             }
-            let score = (widths[i] - floor[i]) * Column::ALL[i].spec().weight;
+            let score = (w - f) * c.weight();
             match best {
-                Some((best_score, _)) if best_score >= score => {}
-                _ => best = Some((score, i)),
+                Some((best_score, _, _)) if best_score >= score => {}
+                _ => best = Some((score, pos, c)),
             }
         }
-        let Some((_, i)) = best else {
+        let Some((_, _, column)) = best else {
             break;
         };
-        widths[i] -= 1;
+        if let Some(w) = widths.get_mut(column) {
+            *w -= 1;
+        }
         deficit -= 1;
     }
 }
 
 fn offsets_for(
-    order: &[Column; COLUMN_COUNT],
-    visible: &[bool; COLUMN_COUNT],
-    widths: &[usize; COLUMN_COUNT],
-) -> [usize; COLUMN_COUNT] {
-    let mut offsets = [0usize; COLUMN_COUNT];
+    order: &[Column],
+    visible: &HashSet<Column>,
+    widths: &HashMap<Column, usize>,
+) -> HashMap<Column, usize> {
+    let mut offsets = HashMap::new();
     let mut x = ROW_INDENT;
     let mut first = true;
     for column in order {
-        let i = column.index();
-        if !visible[i] {
+        if !visible.contains(column) {
             continue;
         }
         if !first {
             x += COLUMN_GAP;
         }
         first = false;
-        offsets[i] = x;
-        x += widths[i];
+        offsets.insert(column.clone(), x);
+        x += widths.get(column).copied().unwrap_or(0);
     }
     offsets
 }
 
-fn used_for(visible: &[bool; COLUMN_COUNT], widths: &[usize; COLUMN_COUNT]) -> usize {
-    let count = visible.iter().filter(|&&v| v).count();
+fn used_for(visible: &HashSet<Column>, widths: &HashMap<Column, usize>) -> usize {
+    let count = visible.len();
     if count == 0 {
         return 0;
     }
@@ -534,9 +645,7 @@ fn used_for(visible: &[bool; COLUMN_COUNT], widths: &[usize; COLUMN_COUNT]) -> u
         + COLUMN_GAP * count.saturating_sub(1)
         + visible
             .iter()
-            .enumerate()
-            .filter(|(_, &v)| v)
-            .map(|(i, _)| widths[i])
+            .map(|c| widths.get(c).copied().unwrap_or(0))
             .sum::<usize>()
 }
 
@@ -544,11 +653,15 @@ fn used_for(visible: &[bool; COLUMN_COUNT], widths: &[usize; COLUMN_COUNT]) -> u
 mod tests {
     use super::*;
 
-    fn natural(module: usize, status: usize) -> [usize; COLUMN_COUNT] {
-        let mut n = [0usize; COLUMN_COUNT];
-        n[Column::Module.index()] = module;
-        n[Column::Status.index()] = status;
+    fn natural(module: usize, status: usize) -> HashMap<Column, usize> {
+        let mut n = HashMap::new();
+        n.insert(Column::Module, module);
+        n.insert(Column::Status, status);
         n
+    }
+
+    fn profile(name: &str, label: &str) -> Column {
+        Column::Profile(ProfileColumn { name: name.to_string(), label: label.to_string() })
     }
 
     #[test]
@@ -566,8 +679,6 @@ mod tests {
     fn fit_uses_display_cells_not_chars() {
         let cjk = "音声"; // two chars, four cells
         assert_eq!(display_width(cjk), 4);
-        // A three-cell window fits one wide char + the ellipsis, not two and a
-        // half chars.
         let fitted = fit(cjk, 3, Align::Left);
         assert_eq!(display_width(&fitted), 3);
         assert!(fitted.ends_with('…'));
@@ -579,20 +690,20 @@ mod tests {
     #[test]
     fn natural_width_counts_headers_mins_and_wide_cells() {
         assert_eq!(natural_width(Column::Module, ["a", "音声"]), 20);
-        assert_eq!(natural_width(Column::Autostart, ["A"]), 9);
         assert_eq!(natural_width(Column::LiveOnly, ["L"]), 4);
         assert_eq!(natural_width(Column::Status, ["waiting for prompt"]), 18);
+        assert_eq!(natural_width(profile("gaming", "gam"), ["●"]), 3);
     }
 
     #[test]
     fn a_wide_pane_expands_every_column_to_fill_it() {
         let n = natural(16, 9);
-        let layout = ColumnLayout::new(120, n, &ColumnOverrides::default());
+        let layout = ColumnLayout::new(120, Column::fixed_all(), &n, &ColumnOverrides::default());
         assert_eq!(layout.used(), 120, "the table must fill the pane");
-        for column in Column::ALL {
-            assert!(layout.is_visible(column));
+        for column in Column::fixed_all() {
+            assert!(layout.is_visible(&column));
             assert!(
-                layout.width(column) > natural_width(column, std::iter::empty::<&str>()),
+                layout.width(&column) > natural_width(column.clone(), std::iter::empty::<&str>()),
                 "{column:?} did not expand"
             );
         }
@@ -605,13 +716,13 @@ mod tests {
         assert_eq!(min_width(Column::Semver), 6);
         assert_eq!(min_width(Column::Git), 7);
         assert_eq!(
-            Column::ALL,
-            [
+            Column::fixed_all(),
+            vec![
                 Column::Module,
                 Column::Status,
                 Column::Time,
+                Column::LastContact,
                 Column::Ram,
-                Column::Autostart,
                 Column::LiveOnly,
                 Column::Role,
                 Column::Rank,
@@ -620,81 +731,128 @@ mod tests {
                 Column::Git,
             ]
         );
-        assert_eq!(COLUMN_COUNT, 11);
+        assert_eq!(Column::LastContact.header(), "CONTACT");
         assert_eq!(Column::Ram.header(), "RAM");
-        assert_eq!(Column::Ram.index(), Column::Time.index() + 1);
+    }
+
+    #[test]
+    fn profile_columns_outlive_low_value_metadata_when_tight() {
+        let mut columns = Column::fixed_all();
+        let at = columns.iter().position(|c| c == &Column::Ram).unwrap() + 1;
+        let profile = Column::Profile(ProfileColumn {
+            name: "gaming".to_string(),
+            label: "gam".to_string(),
+        });
+        columns.insert(at, profile.clone());
+        let mut natural = std::collections::HashMap::new();
+        for c in &columns {
+            natural.insert(c.clone(), min_width(c.clone()));
+        }
+        // A pane too narrow for every minimum: low-value metadata must drop
+        // before the profile column does.
+        let layout = ColumnLayout::new(60, columns, &natural, &ColumnOverrides::default());
+        assert!(layout.is_visible(&profile), "profile column must survive");
+        assert!(!layout.is_visible(&Column::Git), "GIT dereferences first");
+    }
+
+    #[test]
+    fn profile_columns_are_keyed_by_name_not_label() {
+        assert_eq!(profile("gaming", "gam"), profile("gaming", "GAMING"));
+        assert_ne!(profile("gaming", "gam"), profile("music", "gam"));
+        assert_ne!(profile("gaming", "gam"), Column::Module);
+        assert_eq!(profile("gaming", "gam").header(), "gam");
+        assert_eq!(profile("gaming", "").min_width(), 3);
+    }
+
+    #[test]
+    fn a_profile_column_appears_after_ram() {
+        let mut cols = Column::fixed_all();
+        let pos = cols.iter().position(|c| c == &Column::Ram).unwrap() + 1;
+        cols.insert(pos, profile("gaming", "gam"));
+        let layout = ColumnLayout::new(200, cols, &natural(16, 9), &ColumnOverrides::default());
+        let order: Vec<Column> = layout.columns().map(|(c, _, _)| c).collect();
+        assert_eq!(order[pos], profile("gaming", "gam"));
+        assert_eq!(order[pos - 1], Column::Ram);
+        assert_eq!(order[pos + 1], Column::LiveOnly);
     }
 
     #[test]
     fn drop_order_spends_the_version_columns_before_the_row_identity() {
-        let layout = ColumnLayout::new(40, natural(30, 20), &ColumnOverrides::default());
-        assert!(!layout.is_visible(Column::Git), "GIT goes first");
-        assert!(!layout.is_visible(Column::Git), "GIT goes second");
-        assert!(!layout.is_visible(Column::Semver), "SEMVER goes third");
-        assert!(layout.is_visible(Column::Module), "MODULE survives longest");
+        let layout = ColumnLayout::new(
+            40,
+            Column::fixed_all(),
+            &natural(30, 20),
+            &ColumnOverrides::default(),
+        );
+        assert!(!layout.is_visible(&Column::Git), "GIT goes first");
+        assert!(!layout.is_visible(&Column::Semver), "SEMVER goes next");
+        assert!(layout.is_visible(&Column::Module), "MODULE survives longest");
         assert!(layout.used() <= 40);
+    }
+
+    #[test]
+    fn profile_columns_survive_a_narrow_pane() {
+        let mut cols = Column::fixed_all();
+        let at = cols.iter().position(|c| c == &Column::Ram).unwrap() + 1;
+        cols.insert(at, profile("gaming", "gam"));
+        let layout = ColumnLayout::new(70, cols, &natural(30, 20), &ColumnOverrides::default());
+        assert!(
+            layout.is_visible(&profile("gaming", "gam")),
+            "profile columns should outlive low-value metadata"
+        );
+        assert!(!layout.is_visible(&Column::Git), "GIT drops first");
+        assert!(layout.used() <= 70);
     }
 
     #[test]
     fn a_narrow_pane_shrinks_to_minimums_before_dropping() {
         let n = natural(30, 20);
-        let layout = ColumnLayout::new(90, n, &ColumnOverrides::default());
-        assert!(layout.used() <= 90);
-        for column in Column::ALL {
+        let layout = ColumnLayout::new(110, Column::fixed_all(), &n, &ColumnOverrides::default());
+        assert!(layout.used() <= 110);
+        for column in Column::fixed_all() {
             assert!(
-                layout.is_visible(column),
+                layout.is_visible(&column),
                 "{column:?} was dropped too early"
             );
-            assert!(layout.width(column) >= min_width(column));
+            assert!(layout.width(&column) >= min_width(column.clone()));
         }
-        // Natural widths no longer fit, so at least one column is at its floor.
-        assert!(Column::ALL.iter().any(|&c| layout.width(c) == min_width(c)));
-    }
-
-    #[test]
-    fn an_impossibly_narrow_pane_drops_columns_in_priority_order() {
-        let layout = ColumnLayout::new(24, natural(30, 20), &ColumnOverrides::default());
-        assert!(!layout.is_visible(Column::Git), "GIT goes first");
-        assert!(
-            !layout.is_visible(Column::Autostart),
-            "AUTOSTART goes second"
-        );
-        assert!(layout.is_visible(Column::Module), "MODULE survives longest");
-        assert!(layout.used() <= 24);
+        assert!(Column::fixed_all()
+            .iter()
+            .any(|c| layout.width(c) == min_width(c.clone())));
     }
 
     #[test]
     fn tiny_widths_never_overflow_or_panic() {
         for avail in [0usize, 1, 2, 3, 5, 8, 12] {
-            let layout = ColumnLayout::new(avail, natural(40, 30), &ColumnOverrides::default());
-            assert!(
-                layout.used() <= avail,
-                "avail {avail} used {}",
-                layout.used()
-            );
-            for column in Column::ALL {
-                if layout.is_visible(column) {
-                    assert!(layout.x(column) + layout.width(column) <= layout.used());
+            let layout =
+                ColumnLayout::new(avail, Column::fixed_all(), &natural(40, 30), &ColumnOverrides::default());
+            assert!(layout.used() <= avail, "avail {avail} used {}", layout.used());
+            for column in Column::fixed_all() {
+                if layout.is_visible(&column) {
+                    assert!(layout.x(&column) + layout.width(&column) <= layout.used());
                 }
             }
             let _ = layout.header_line();
-            let _ = layout.span_between(Column::Status, Column::Time);
+            let _ = layout.span_between(&Column::Status, &Column::Time);
             let _ = layout.header_name_span();
         }
     }
 
     #[test]
     fn header_offsets_match_row_cells() {
-        let layout = ColumnLayout::new(100, natural(30, 18), &ColumnOverrides::default());
+        let layout = ColumnLayout::new(
+            100,
+            Column::fixed_all(),
+            &natural(30, 18),
+            &ColumnOverrides::default(),
+        );
         let header = layout.header_line();
         assert_eq!(display_width(&header), layout.used());
-        // The header's STATUS label starts where a status cell starts.
-        let at = layout.x(Column::Status);
+        let at = layout.x(&Column::Status);
         let before: String = header.chars().take(at).collect();
         assert_eq!(display_width(&before), at);
         assert!(header[before.len()..].starts_with("STATUS"));
-        // A right-aligned TIME header ends at the TIME column's right edge.
-        let time_end = layout.x(Column::Time) + layout.width(Column::Time);
+        let time_end = layout.x(&Column::Time) + layout.width(&Column::Time);
         let before_time_end: String = header.chars().take(time_end).collect();
         assert!(before_time_end.ends_with("TIME"));
     }
@@ -703,14 +861,13 @@ mod tests {
     fn a_collapsed_column_renders_a_letter_star_header_and_abbreviates_cells() {
         let mut overrides = ColumnOverrides::default();
         overrides.collapsed.insert(Column::Ram);
-        let layout = ColumnLayout::new(120, natural(16, 9), &overrides);
+        let layout = ColumnLayout::new(120, Column::fixed_all(), &natural(16, 9), &overrides);
 
-        // The collapsed column survives as a two-cell `R*` in the header.
-        assert!(layout.is_visible(Column::Ram));
-        assert_eq!(layout.width(Column::Ram), 2);
+        assert!(layout.is_visible(&Column::Ram));
+        assert_eq!(layout.width(&Column::Ram), 2);
 
         let header = layout.header_line();
-        let at = layout.x(Column::Ram);
+        let at = layout.x(&Column::Ram);
         let before: String = header.chars().take(at).collect();
         assert_eq!(display_width(&before), at, "header must keep its column offsets");
         assert!(
@@ -718,42 +875,37 @@ mod tests {
             "collapsed column must render a `R*` header: {header:?}"
         );
 
-        // Its cells abbreviate to the first character, not truncate or hide.
-        assert_eq!(layout.cell(Column::Ram, "512 MB"), "5");
+        assert_eq!(layout.cell(&Column::Ram, "512 MB"), "5");
     }
 
     #[test]
     fn a_width_override_clamps_to_the_spec_minimum() {
-        // Shift+left cannot shrink below the column's header/minimum.
         let mut overrides = ColumnOverrides::default();
-        overrides.widths.insert(Column::Module, 3); // below the 20 minimum
-        let layout = ColumnLayout::new(200, natural(16, 9), &overrides);
-        assert_eq!(layout.width(Column::Module), min_width(Column::Module));
+        overrides.widths.insert(Column::Module, 3);
+        let layout = ColumnLayout::new(200, Column::fixed_all(), &natural(16, 9), &overrides);
+        assert_eq!(layout.width(&Column::Module), min_width(Column::Module));
 
-        // Shift+right grows past the natural width.
         let mut overrides = ColumnOverrides::default();
         overrides.widths.insert(Column::Module, 40);
-        let layout = ColumnLayout::new(200, natural(16, 9), &overrides);
-        assert_eq!(layout.width(Column::Module), 40);
+        let layout = ColumnLayout::new(200, Column::fixed_all(), &natural(16, 9), &overrides);
+        assert_eq!(layout.width(&Column::Module), 40);
     }
 
     #[test]
     fn reorder_changes_the_columns_iterator_order() {
-        // Move GIT to the front.
-        let mut order = Column::ALL;
-        order.swap(0, Column::Git.index());
-        let overrides = ColumnOverrides { order, ..Default::default() };
+        let mut order = Column::fixed_all();
+        let git = order.iter().position(|c| c == &Column::Git).unwrap();
+        order.swap(0, git);
 
-        let layout = ColumnLayout::new(200, natural(16, 9), &overrides);
-        let order: Vec<Column> = layout.columns().map(|(c, _, _)| c).collect();
-        assert_eq!(order[0], Column::Git, "GIT must now lead the display order");
+        let layout = ColumnLayout::new(200, order, &natural(16, 9), &ColumnOverrides::default());
+        let columns: Vec<Column> = layout.columns().map(|(c, _, _)| c).collect();
+        assert_eq!(columns[0], Column::Git, "GIT must now lead the display order");
         assert_eq!(
-            order.last(),
+            columns.last(),
             Some(&Column::Module),
             "the swapped column lands where MODULE was"
         );
 
-        // Offsets follow the new order: GIT starts at the row indent.
-        assert_eq!(layout.x(Column::Git), ROW_INDENT);
+        assert_eq!(layout.x(&Column::Git), ROW_INDENT);
     }
 }

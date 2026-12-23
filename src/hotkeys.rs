@@ -32,8 +32,8 @@ pub enum Action {
     /// Write the module's live-only flag to `value`. Produced by the live-only
     /// confirmation dialog — never bound to a key directly.
     SetLiveOnly(String, bool),
-    /// Column manipulation (active when the module list is scrolled to the
-    /// header row). These carry no payload — the modules window owns the column
+    /// Column manipulation (active at any scroll position once a column is
+    /// selected). These carry no payload — the modules window owns the column
     /// state — and are never dispatchable: the window's `handle_key` does the
     /// work, these variants only surface the bindings in the hotkey config and
     /// the hint bar.
@@ -140,6 +140,28 @@ pub enum Action {
     /// window owns the browser state; the dispatcher only opens it at the
     /// configured modules directory.
     OpenModuleBrowser,
+    /// Open the module profiles manager in the modules window (`Shift+P`).
+    OpenProfiles,
+    /// Create a custom profile with the carried name and style. Produced by
+    /// the profiles manager — never bound to a key directly.
+    CreateProfile(String, String, String),
+    /// Delete the carried custom profile. Produced by the profiles manager.
+    DeleteProfile(String),
+    /// Rename the carried custom profile to the second name. Produced by the
+    /// profiles manager.
+    RenameProfile(String, String),
+    /// Set the engine's active profile (`auto` or a custom name). Produced by
+    /// the profiles manager.
+    SetProfileActive(String),
+    /// Set a profile's display abbreviation and/or colour. Produced by the
+    /// profiles style editor.
+    SetProfileStyle(String, String, String),
+    /// Replace a profile's module membership. Produced by the membership
+    /// editor.
+    SetProfileModules(String, Vec<String>),
+    /// Toggle the carried module's membership in the carried profile. Produced
+    /// by pressing Enter/Space on that profile's column while in column mode.
+    ToggleProfileMembership { profile: String, module: String },
     /// Adopt the module whose manifest lives in the carried directory, then
     /// launch it. `AdoptMode` says how a module that lives OUTSIDE the standard
     /// modules directory is brought in (the browser resolves the user's choice
@@ -154,6 +176,17 @@ pub enum Action {
     /// Re-fetch the held-for-audit list immediately (`audit_list`), without
     /// waiting for the next poll tick. Produced by the audit window.
     AuditRefresh,
+    /// Open the database manager dialog in the modules window (`Shift+M`) and
+    /// fetch `db_info`.
+    OpenDatabaseManager,
+    /// Re-fetch `db_info` for the open database manager.
+    DbManagerRefresh,
+    /// Preview deleting stats samples older than the carried day count
+    /// (`db_cleanup_preview`). Produced by the database manager.
+    DbCleanupPreview(u32),
+    /// Execute the stats cleanup for the carried day count (`db_cleanup`).
+    /// Produced by the database manager after its confirmation step.
+    DbCleanup(u32),
     Noop,
 }
 
@@ -218,8 +251,52 @@ pub struct HotkeyConfig {
 impl HotkeyConfig {
     /// The config-editor action bound to `key`, if any.
     pub fn editor_action(&self, key: &KeyEvent) -> Option<EditorAction> {
-        self.editor_actions.get(key).copied()
+        key_variants(key)
+            .into_iter()
+            .find_map(|k| self.editor_actions.get(&k).copied())
     }
+
+    pub fn global_action(&self, key: &KeyEvent) -> Option<&Action> {
+        key_variants(key)
+            .into_iter()
+            .find_map(|k| self.global.get(&k))
+    }
+
+    pub fn window_action(&self, window: &str, key: &KeyEvent) -> Option<&Action> {
+        let map = self.window_actions.get(window)?;
+        key_variants(key)
+            .into_iter()
+            .find_map(|k| map.get(&k))
+    }
+}
+
+/// Terminals differ in how they report shifted letters: legacy protocols send
+/// `Char('S')`, some enhanced protocols send `Char('s') + SHIFT`. Normalize
+/// those to the canonical uppercase forms (with and without SHIFT).
+///
+/// Unshifted lowercase NEVER maps to uppercase: lowercase `w`/`a`/`s`/`d` and
+/// `h`/`j`/`k`/`l` are navigation, so they must not trigger the Shift+letter
+/// module/global actions.
+fn key_variants(key: &KeyEvent) -> Vec<KeyEvent> {
+    let mut out = vec![*key];
+    if let KeyCode::Char(c) = key.code {
+        if c.is_alphabetic() {
+            let upper = c.to_uppercase().next().unwrap_or(c);
+            let lower = c.to_lowercase().next().unwrap_or(c);
+            if key.modifiers.contains(KeyModifiers::SHIFT) || c.is_uppercase() {
+                out.push(KeyEvent::new(KeyCode::Char(upper), KeyModifiers::empty()));
+                out.push(KeyEvent::new(KeyCode::Char(upper), KeyModifiers::SHIFT));
+                out.push(KeyEvent::new(KeyCode::Char(lower), KeyModifiers::SHIFT));
+            }
+        }
+    }
+    let mut dedup = Vec::with_capacity(out.len());
+    for k in out {
+        if !dedup.contains(&k) {
+            dedup.push(k);
+        }
+    }
+    dedup
 }
 
 fn parse_key(s: &str) -> Option<KeyEvent> {
@@ -315,9 +392,24 @@ fn parse_action(s: &str) -> Action {
         "OpenUsers" => Action::OpenUsers,
         "WindowToggle" => Action::WindowToggle,
         "OpenModuleBrowser" => Action::OpenModuleBrowser,
+        "OpenProfiles" => Action::OpenProfiles,
+        "CreateProfile" => Action::CreateProfile(String::new(), String::new(), String::new()),
+        "DeleteProfile" => Action::DeleteProfile(String::new()),
+        "RenameProfile" => Action::RenameProfile(String::new(), String::new()),
+        "SetProfileActive" => Action::SetProfileActive(String::new()),
+        "SetProfileStyle" => Action::SetProfileStyle(String::new(), String::new(), String::new()),
+        "SetProfileModules" => Action::SetProfileModules(String::new(), Vec::new()),
+        "ToggleProfileMembership" => Action::ToggleProfileMembership {
+            profile: String::new(),
+            module: String::new(),
+        },
         "AuditApprove" => Action::AuditApprove(String::new()),
         "AuditReject" => Action::AuditReject(String::new()),
         "AuditRefresh" => Action::AuditRefresh,
+        "OpenDatabaseManager" => Action::OpenDatabaseManager,
+        "DbManagerRefresh" => Action::DbManagerRefresh,
+        "DbCleanupPreview" => Action::DbCleanupPreview(0),
+        "DbCleanup" => Action::DbCleanup(0),
         _ => Action::Noop,
     }
 }
@@ -417,7 +509,7 @@ pub fn action_label(action: &Action) -> &'static str {
         Action::ClearModuleConfig(_) => "clear",
         Action::RunTests => "test",
         Action::SelectModule => "select",
-        // The users pop-out gets its own label (`users:[u]`); the per-window
+        // The users pop-out gets its own label (`users:[O]`); the per-window
         // `W` pop-out stays `popout`.
         Action::PopOut(name) if name == "users" => "users",
         Action::PopOut(_) => "popout",
@@ -436,10 +528,22 @@ pub fn action_label(action: &Action) -> &'static str {
         Action::WindowToggle => "window-toggle",
         Action::OpenUsers => "users",
         Action::OpenModuleBrowser => "new-module",
+        Action::OpenProfiles => "profiles",
+        Action::CreateProfile(_, _, _) => "profile-new",
+        Action::DeleteProfile(_) => "profile-del",
+        Action::RenameProfile(_, _) => "profile-rename",
+        Action::SetProfileActive(_) => "profile-active",
+        Action::SetProfileStyle(_, _, _) => "profile-style",
+        Action::SetProfileModules(_, _) => "profile-modules",
+        Action::ToggleProfileMembership { .. } => "toggle-membership",
         Action::AdoptModule(_, _) => "add",
         Action::AuditApprove(_) => "approve",
         Action::AuditReject(_) => "reject",
         Action::AuditRefresh => "audit-refresh",
+        Action::OpenDatabaseManager => "database",
+        Action::DbManagerRefresh => "db-refresh",
+        Action::DbCleanupPreview(_) => "db-preview",
+        Action::DbCleanup(_) => "db-cleanup",
         Action::Quit => "quit",
         Action::FocusNext => "window-next",
         Action::FocusPrev => "window-prev",
@@ -722,17 +826,18 @@ pub fn default_hotkeys() -> HotkeyConfig {
     // in how they report a capital. Lowercase `a`/`c`/`d`/`r`/`s`/`w` are now
     // free for navigation, so they must never trigger a module action.
     let mut module_actions = HashMap::new();
-    // Start/stop stay on the familiar pair, but start moves to the shifted `S`
-    // so lowercase `s` can scroll down.
+    // Every module action is Shift+<letter> so lowercase letters stay free for
+    // navigation. Start is `S`, stop is `X` (its old lowercase `x`); `Z` is the
+    // detach/remove-engine key, freeing `X` for stop.
     insert_shifted(&mut module_actions, 'S', Action::StartModule(String::new()));
-    module_actions.insert(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::empty()), Action::StopModule(String::new()));
+    insert_shifted(&mut module_actions, 'X', Action::StopModule(String::new()));
     insert_shifted(&mut module_actions, 'D', Action::DeleteModule(String::new()));
     insert_shifted(&mut module_actions, 'A', Action::ToggleAutostart(String::new()));
-    // Column manipulation: active only when the list is scrolled to the header
-    // row. Left/Right (or h/l) select a column, Shift+Left/Right resize it,
-    // Shift+H collapses it. These are window-internal (the modules window's
-    // `handle_key` does the work); the bindings here surface them in the
-    // hotkey config and the hint bar.
+    // Column manipulation: works at any scroll position. Left/Right (or
+    // h/l/a/d) select a column, Shift+Left/Right resize it, Shift+H collapses
+    // it. These are window-internal (the modules window's `handle_key` does
+    // the work); the bindings here surface them in the hotkey config and the
+    // hint bar.
     module_actions.insert(KeyEvent::new(KeyCode::Left, KeyModifiers::empty()), Action::ColumnSelectLeft);
     module_actions.insert(KeyEvent::new(KeyCode::Right, KeyModifiers::empty()), Action::ColumnSelectRight);
     module_actions.insert(KeyEvent::new(KeyCode::Left, KeyModifiers::SHIFT), Action::ColumnResizeLeft);
@@ -743,7 +848,7 @@ pub fn default_hotkeys() -> HotkeyConfig {
     // only inside its own modal link/move step, which consumes every key).
     insert_shifted(&mut module_actions, 'L', Action::ToggleLiveOnly(String::new()));
     // `C` opens the cost (points) editor and `R` the minimum-rank (0-1) editor.
-    // Duplicate stays on `y`, clear on `b`.
+    // Duplicate is `Y`, clear is `B`.
     insert_shifted(&mut module_actions, 'C', Action::EditModulePrice(String::new()));
     insert_shifted(&mut module_actions, 'R', Action::EditModuleRank(String::new()));
     // `G` opens the permissions popup (the authority gate).
@@ -757,19 +862,28 @@ pub fn default_hotkeys() -> HotkeyConfig {
     insert_shifted(&mut module_actions, 'E', Action::EditConfig(String::new()));
     // `W` pops the window out. Moved off lowercase `w`, which now scrolls up.
     insert_shifted(&mut module_actions, 'W', Action::PopOut(String::new()));
-    // Ctrl+R restarts the engine, `X` removes it from the TUI. `X` sits
-    // directly above `x` (stop): a mis-hit lands on `x`, which is refused on the
-    // engine row with a log line, so the worst case is a message, not a kill.
+    // Ctrl+R restarts the engine, `Z` removes it from the TUI. Detach moved
+    // from `X` to `Z` so `X` can be stop; `Z` sits next to `X` on the bottom
+    // row, and a mis-hit between the two is refused on the engine row with a
+    // log line, so the worst case is a message, not a kill.
     module_actions.insert(
         KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL),
         Action::RestartEngine,
     );
-    insert_shifted(&mut module_actions, 'X', Action::RemoveEngine);
-    module_actions.insert(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::empty()), Action::RunTests);
-    module_actions.insert(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::empty()), Action::OpenUsers);
-    // `n` opens the add-module folder browser ("new module"). Lowercase, in the
-    // module-action cluster, and unbound elsewhere in this window.
-    module_actions.insert(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::empty()), Action::OpenModuleBrowser);
+    insert_shifted(&mut module_actions, 'Z', Action::RemoveEngine);
+    // Run tests moved off `T` (global window toggle) to `V` ("verify").
+    insert_shifted(&mut module_actions, 'V', Action::RunTests);
+    // `O` opens the users panel ("open users") so `U` stays the global
+    // user-db config editor.
+    insert_shifted(&mut module_actions, 'O', Action::OpenUsers);
+    // `N` opens the add-module folder browser ("new module").
+    insert_shifted(&mut module_actions, 'N', Action::OpenModuleBrowser);
+    // `P` opens the module profiles manager. Shift+P is free in the modules
+    // map and global map; it reads as "profiles".
+    insert_shifted(&mut module_actions, 'P', Action::OpenProfiles);
+    // `M` opens the database manager (inspect targets, stats cleanup preview /
+    // execute). Shift+M is free in the modules and global maps.
+    insert_shifted(&mut module_actions, 'M', Action::OpenDatabaseManager);
 
     let mut chart_actions = HashMap::new();
     chart_actions.insert(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::empty()), Action::TimeWindow5m);
@@ -892,8 +1006,8 @@ mod tests {
             .values()
             .any(|a| matches!(a, Action::EditConfig(_))));
         // A default binding NOT in the file still survives the merge:
-        // `u` → OpenUsers (the users panel as a sub-window) is a default that
-        // the file omits.
+        // `O` → OpenUsers (the users panel as a sub-window) is a default that
+        // the file may omit.
         assert!(modules
             .values()
             .any(|a| matches!(a, Action::OpenUsers)));
@@ -918,21 +1032,21 @@ mod tests {
     }
 
     #[test]
-    fn u_binds_open_users_in_modules_window() {
+    fn o_binds_open_users_in_modules_window() {
         let cfg = load_hotkeys(
             &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("hotkey_config.json"),
         );
         let modules = cfg.window_actions.get("modules").expect("modules map");
-        let u = KeyEvent::new(KeyCode::Char('u'), KeyModifiers::empty());
-        // The `u` default survives the config-file merge. It now opens the
-        // users panel as a SUB-WINDOW (focus an existing top_users pane), not
-        // a detached pop-out.
-        assert_eq!(modules.get(&u), Some(&Action::OpenUsers));
+        let o = KeyEvent::new(KeyCode::Char('O'), KeyModifiers::SHIFT);
+        // `Shift+O` opens the users panel as a SUB-WINDOW (focus an existing
+        // top_users pane), not a detached pop-out. `Shift+U` stays the global
+        // user-db config editor.
+        assert_eq!(modules.get(&o), Some(&Action::OpenUsers));
         // And it renders the `users` label in the hotkey bar.
         assert_eq!(action_label(&Action::OpenUsers), "users");
         assert_eq!(action_label(&Action::PopOut("log".to_string())), "popout");
         let bar = cfg.format_window("modules", &["start", "stop", "del", "auto", "creds", "edit", "test", "select"]);
-        assert!(bar.contains("users:[u]"), "bar: {}", bar);
+        assert!(bar.contains("users:[O]"), "bar: {}", bar);
     }
 
     #[test]
@@ -958,6 +1072,77 @@ mod tests {
         // A label with no such global binding yields nothing (no dangling
         // "pause:[]" in a bar).
         assert_eq!(cfg.format_global_actions(&["nope"]), "");
+    }
+
+    #[test]
+    fn shifted_module_hotkeys_match_lowercase_with_shift_too() {
+        let cfg = default_hotkeys();
+        let lower_shift_s = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::SHIFT);
+        assert!(matches!(
+            cfg.window_action("modules", &lower_shift_s),
+            Some(Action::StartModule(_))
+        ));
+        let bare_upper_s = KeyEvent::new(KeyCode::Char('S'), KeyModifiers::empty());
+        assert!(matches!(
+            cfg.window_action("modules", &bare_upper_s),
+            Some(Action::StartModule(_))
+        ));
+        let upper_shift_x = KeyEvent::new(KeyCode::Char('X'), KeyModifiers::SHIFT);
+        assert!(matches!(
+            cfg.window_action("modules", &upper_shift_x),
+            Some(Action::StopModule(_))
+        ));
+    }
+
+    #[test]
+    fn lowercase_navigation_never_triggers_shifted_actions() {
+        let cfg = default_hotkeys();
+        for ch in ['w', 'a', 's', 'd', 'h', 'j', 'k', 'l'] {
+            let k = KeyEvent::new(KeyCode::Char(ch), KeyModifiers::empty());
+            assert_eq!(
+                cfg.global_action(&k),
+                None,
+                "lowercase '{}' must not trigger a global action",
+                ch
+            );
+            assert_eq!(
+                cfg.window_action("modules", &k),
+                None,
+                "lowercase '{}' must not trigger a module action",
+                ch
+            );
+        }
+        // Uppercase S and lowercase s+SHIFT still resolve to StartModule.
+        assert!(matches!(
+            cfg.window_action(
+                "modules",
+                &KeyEvent::new(KeyCode::Char('S'), KeyModifiers::empty())
+            ),
+            Some(Action::StartModule(_))
+        ));
+        assert!(matches!(
+            cfg.window_action(
+                "modules",
+                &KeyEvent::new(KeyCode::Char('S'), KeyModifiers::SHIFT)
+            ),
+            Some(Action::StartModule(_))
+        ));
+        assert!(matches!(
+            cfg.window_action(
+                "modules",
+                &KeyEvent::new(KeyCode::Char('s'), KeyModifiers::SHIFT)
+            ),
+            Some(Action::StartModule(_))
+        ));
+        // Raw uppercase Shift+W still pops out; lowercase w navigates.
+        assert_eq!(
+            cfg.global_action(&KeyEvent::new(KeyCode::Char('W'), KeyModifiers::empty())),
+            Some(&Action::PopOut(String::new()))
+        );
+        assert_eq!(
+            cfg.global_action(&KeyEvent::new(KeyCode::Char('W'), KeyModifiers::SHIFT)),
+            Some(&Action::PopOut(String::new()))
+        );
     }
 
     #[test]
@@ -1004,6 +1189,7 @@ mod tests {
             }
         };
         check('S', |a| matches!(a, Action::StartModule(_)));
+        check('X', |a| matches!(a, Action::StopModule(_)));
         check('D', |a| matches!(a, Action::DeleteModule(_)));
         check('A', |a| matches!(a, Action::ToggleAutostart(_)));
         check('L', |a| matches!(a, Action::ToggleLiveOnly(_)));
@@ -1013,7 +1199,11 @@ mod tests {
         check('K', |a| matches!(a, Action::EditCredentials(_)));
         check('E', |a| matches!(a, Action::EditConfig(_)));
         check('W', |a| matches!(a, Action::PopOut(_)));
-        check('X', |a| matches!(a, Action::RemoveEngine));
+        check('V', |a| matches!(a, Action::RunTests));
+        check('N', |a| matches!(a, Action::OpenModuleBrowser));
+        check('O', |a| matches!(a, Action::OpenUsers));
+        check('P', |a| matches!(a, Action::OpenProfiles));
+        check('Z', |a| matches!(a, Action::RemoveEngine));
         // Ctrl+R restarts the engine (moved off plain R, now EditModuleRank).
         assert_eq!(
             modules.get(&KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL)),
@@ -1036,8 +1226,24 @@ mod tests {
             Some(&Action::RestartEngine)
         );
         assert!(matches!(
-            d.get(&KeyEvent::new(KeyCode::Char('X'), KeyModifiers::SHIFT)),
+            d.get(&KeyEvent::new(KeyCode::Char('Z'), KeyModifiers::SHIFT)),
             Some(&Action::RemoveEngine)
+        ));
+        assert!(matches!(
+            d.get(&KeyEvent::new(KeyCode::Char('X'), KeyModifiers::SHIFT)),
+            Some(Action::StopModule(_))
+        ));
+        assert!(matches!(
+            d.get(&KeyEvent::new(KeyCode::Char('V'), KeyModifiers::SHIFT)),
+            Some(Action::RunTests)
+        ));
+        assert!(matches!(
+            d.get(&KeyEvent::new(KeyCode::Char('N'), KeyModifiers::SHIFT)),
+            Some(Action::OpenModuleBrowser)
+        ));
+        assert!(matches!(
+            d.get(&KeyEvent::new(KeyCode::Char('O'), KeyModifiers::SHIFT)),
+            Some(Action::OpenUsers)
         ));
         // The names round-trip, so the file entries are real bindings and not
         // silent `Noop`s.
@@ -1047,12 +1253,14 @@ mod tests {
         assert_eq!(parse_action("ToggleLiveOnly"), Action::ToggleLiveOnly(String::new()));
         assert_eq!(parse_action("EditUserDbConfig"), Action::EditUserDbConfig);
         assert_eq!(parse_action("EditTuiConfig"), Action::EditTuiConfig);
+        assert_eq!(parse_action("OpenProfiles"), Action::OpenProfiles);
         assert_eq!(parse_action("RestartEngine"), Action::RestartEngine);
         assert_eq!(parse_action("RemoveEngine"), Action::RemoveEngine);
         assert_eq!(parse_action("PopOut"), Action::PopOut(String::new()));
         // The labels the hint bar prints.
         assert_eq!(action_label(&Action::RestartEngine), "restart");
         assert_eq!(action_label(&Action::RemoveEngine), "detach");
+        assert_eq!(action_label(&Action::OpenProfiles), "profiles");
         assert_eq!(action_label(&Action::EditModuleAuthority(String::new())), "auth");
         assert_eq!(action_label(&Action::SetModuleAuthority(String::new(), 2)), "set-auth");
         assert_eq!(action_label(&Action::ToggleAutostart(String::new())), "auto");
@@ -1067,7 +1275,7 @@ mod tests {
     #[test]
     fn the_shifted_keys_collide_with_nothing() {
         let cfg = keymap();
-        for ch in ['E', 'R', 'X', 'S', 'D', 'A', 'L', 'C', 'G', 'K', 'W'] {
+        for ch in ['E', 'R', 'X', 'Z', 'V', 'N', 'O', 'P', 'S', 'D', 'A', 'L', 'C', 'G', 'K', 'W'] {
             for mods in [KeyModifiers::SHIFT, KeyModifiers::empty()] {
                 let k = KeyEvent::new(KeyCode::Char(ch), mods);
                 // `W` is the one intentional global shifted key: it pops out the
@@ -1097,10 +1305,21 @@ mod tests {
             let k = KeyEvent::new(KeyCode::Char(ch), KeyModifiers::empty());
             assert_eq!(modules.get(&k), None, "lowercase '{}' must not be a module action", ch);
         }
-        // The keys that stay lowercase are still what they were.
-        assert!(matches!(modules.get(&KeyEvent::new(KeyCode::Char('x'), KeyModifiers::empty())), Some(Action::StopModule(_))), "x");
+        // Every former lowercase module action is now shifted and its lowercase
+        // form is free.
+        for ch in ['x', 't', 'n', 'u'] {
+            assert_eq!(
+                modules.get(&KeyEvent::new(KeyCode::Char(ch), KeyModifiers::empty())),
+                None,
+                "lowercase '{}' must be free",
+                ch
+            );
+        }
+        assert!(matches!(modules.get(&KeyEvent::new(KeyCode::Char('X'), KeyModifiers::SHIFT)), Some(Action::StopModule(_))), "X");
         assert!(matches!(modules.get(&KeyEvent::new(KeyCode::Char('B'), KeyModifiers::SHIFT)), Some(Action::ClearModuleConfig(_))), "B");
-        assert!(matches!(modules.get(&KeyEvent::new(KeyCode::Char('t'), KeyModifiers::empty())), Some(Action::RunTests)), "t");
+        assert!(matches!(modules.get(&KeyEvent::new(KeyCode::Char('V'), KeyModifiers::SHIFT)), Some(Action::RunTests)), "V");
+        assert!(matches!(modules.get(&KeyEvent::new(KeyCode::Char('N'), KeyModifiers::SHIFT)), Some(Action::OpenModuleBrowser)), "N");
+        assert!(matches!(modules.get(&KeyEvent::new(KeyCode::Char('O'), KeyModifiers::SHIFT)), Some(Action::OpenUsers)), "O");
         assert!(matches!(modules.get(&KeyEvent::new(KeyCode::Char('Y'), KeyModifiers::SHIFT)), Some(Action::DuplicateModule(_))), "Y");
         // `p` stays global and `q` still quits.
         assert_eq!(cfg.global.get(&KeyEvent::new(KeyCode::Char('p'), KeyModifiers::empty())), Some(&Action::TogglePipelinePause));

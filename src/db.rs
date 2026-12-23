@@ -33,6 +33,27 @@ pub struct ModuleStatus {
     pub ram_bytes: Option<u64>,
     /// Whether the module is set to start automatically (from its manifest).
     pub autostart: bool,
+    /// Names of the profiles that contain this module (`module_list`'s
+    /// `profiles`).
+    pub profiles: Vec<String>,
+    /// Per-profile display style (`module_list`'s `profile_styles`): profile
+    /// name → (abbreviation, `#rrggbb` colour). Repeated identically on every
+    /// row; empty when an older engine omits it.
+    pub profile_styles: HashMap<String, (String, String)>,
+    /// The engine's effective active profile (`module_list`'s `active_profile`).
+    pub active_profile: String,
+    /// Whether this module belongs to the effective active profile
+    /// (`module_list`'s `in_active_profile`).
+    pub in_active_profile: bool,
+    /// Whether this module is a platform adapter (`module_list`'s `is_adapter`).
+    /// Adapters are always-on and cannot be included/excluded in profiles.
+    pub is_adapter: bool,
+    /// Whether profiles cannot manage this module (adapter, control surface, or
+    /// interactive terminal module). Rendered as `X` in profile columns.
+    pub profile_locked: bool,
+    /// Whether this module is a control surface (`module_list`'s `is_control`),
+    /// grouped under [CONTROL] instead of the pipeline stages.
+    pub is_control: bool,
     /// Whether the module is started only while a stream is live (from its
     /// manifest). The engine starts it while a stream is live and stops it when
     /// all streams end.
@@ -65,6 +86,20 @@ pub struct ModuleStatus {
     /// the module does not advertise one; an invalid value falls back to the
     /// built-in platform colour.
     pub color: String,
+}
+
+/// One module profile reported by the engine's `profile_list` query.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProfileStatus {
+    pub name: String,
+    /// `not_live` / `currently_live` are reserved and auto-selected; every
+    /// other profile is operator-defined.
+    pub reserved: bool,
+    /// The profile's custom display abbreviation (`profile_list`'s `abbr`).
+    pub abbr: String,
+    /// The profile's display colour as `#rrggbb` (`profile_list`'s `color`).
+    pub color: String,
+    pub modules: Vec<String>,
 }
 
 /// One authority gate tier reported by the engine's `engine_info` query. The
@@ -105,8 +140,8 @@ pub struct UserSummary {
     pub is_admin: bool,
     pub is_owner: bool,
     pub score: i32,
-    pub commendations: i32,
-    pub reprimands: i32,
+    pub merits: i32,
+    pub demerits: i32,
     /// Channels as "platform:channel_id (handle)" display strings.
     pub channels: Vec<String>,
     pub flags: String,
@@ -388,8 +423,8 @@ pub struct ActivityBucket {
     pub messages: i64,
     pub commands: i64,
     pub score: i64,
-    pub commendations: i64,
-    pub reprimands: i64,
+    pub merits: i64,
+    pub demerits: i64,
     pub donations: i64,
 }
 
@@ -467,7 +502,33 @@ pub struct GlobalStats {
     pub total_commands: u32,
     pub platform_counts: HashMap<String, u32>,
     pub platform_errors: HashMap<String, u32>,
+    /// Moderator-rejected audit holds, tracked separately from real failures so
+    /// they stay visible without inflating `platform_errors`.
+    pub audit_rejections: HashMap<String, u32>,
     pub chart_data: Vec<TimeBucket>,
+    /// Every metric the engine's `stats_metrics` query reports, with its
+    /// sources and total sample count. Drives the metrics graph selector.
+    pub metrics: Vec<MetricInfo>,
+    /// The most recent `stats_chart` series for the selected metric/source.
+    pub metrics_chart: Option<MetricsChart>,
+    /// Whether the chart window is showing the metrics graph instead of the
+    /// message chart. Operator state, preserved across stats polls.
+    pub metrics_mode: bool,
+    /// Index into [`GlobalStats::metrics`] for the selected metric.
+    pub metrics_selected: usize,
+    /// The selected source within the current metric (`""` = first/aggregate).
+    pub metrics_source: String,
+    /// The span shown by the metrics graph (separate from `chart_time`).
+    pub metrics_window: ChartTime,
+    /// Bumped by the metrics viewer's `r` key so the poll-set diff fires the
+    /// `stats_chart` query again even when the selection is unchanged.
+    pub metrics_refresh: u32,
+    /// Database targets from `db_info`, inspected by the database manager.
+    pub db_targets: Vec<DbTargetInfo>,
+    /// The last `db_cleanup_preview` answer (stats cleanup).
+    pub db_preview: Option<DbCleanupPreview>,
+    /// True once a `db_info` answer has been parsed this session.
+    pub db_info_seen: bool,
     /// The selected chart span. Set by the operator/config, never overwritten
     /// by a stats response.
     pub chart_time: ChartTime,
@@ -501,6 +562,23 @@ pub struct GlobalStats {
     /// actions would still be advertised.
     pub engine_removed: bool,
     pub module_entries: Vec<ModuleStatus>,
+    /// Every module profile reported by `profile_list`, reserved first. The
+    /// modules window's profiles dialog manages these.
+    pub profiles: Vec<ProfileStatus>,
+    /// The engine's effective active profile name (`profile_list`'s
+    /// `effective_active`).
+    pub active_profile: String,
+    /// Per-module last-contact time (epoch ms), keyed by module name. Parsed
+    /// from `module_list`'s `last_seen` and refreshed by the engine's 1s
+    /// `engine_tick`. `None` means the module has never been contacted.
+    pub module_last_seen: HashMap<String, Option<i64>>,
+    /// The engine's clock from the latest `engine_tick` (epoch ms). Elapsed
+    /// contact time is `last_tick_ms - last_seen_ms`, so it moves every tick
+    /// without the TUI reading the local clock.
+    pub last_tick_ms: Option<i64>,
+    /// TUI config: keep the Last-contact timers advancing while the modules
+    /// window is unfocused. When false, an unfocused window shows `…` instead.
+    pub refresh_while_unfocused: bool,
     /// How many modules the engine expects (union of its config ordering
     /// lists), how many of those have a live session, and whether every
     /// expected module is up. Carried on each `module_list` row; the poll that
@@ -608,6 +686,71 @@ pub struct TimeBucket {
     pub counts: HashMap<String, u32>,
 }
 
+/// One row of the engine's `stats_metrics` answer.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct MetricInfo {
+    pub metric: String,
+    pub sources: Vec<String>,
+    pub samples: u32,
+    /// The newest sample value, as reported by `stats_metrics`.
+    pub latest: f64,
+    /// Epoch-ms timestamp of that newest sample (0 = unknown).
+    pub latest_ms: i64,
+}
+
+/// One bucket of a `stats_chart` series. `t_ms` is the bucket's epoch-ms
+/// timestamp; the average/min/max are over the samples in that bucket.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct MetricPoint {
+    pub bucket: u32,
+    pub t_ms: i64,
+    pub avg: f32,
+    pub max: f32,
+    pub min: f32,
+    pub n: u32,
+}
+
+/// A full `stats_chart` answer for a metric/source/window selection.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct MetricsChart {
+    pub metric: String,
+    pub source: String,
+    pub window_secs: u32,
+    pub buckets: u32,
+    pub bucket_ms: i64,
+    pub start_ms: i64,
+    pub series: Vec<MetricPoint>,
+}
+
+/// The stats-database detail carried on a `db_info` target.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DbStatsDetail {
+    pub samples: u32,
+    pub oldest_ms: i64,
+    pub newest_ms: i64,
+    pub metrics: u32,
+    pub retention_ms: i64,
+}
+
+/// One database target from `db_info`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DbTargetInfo {
+    pub id: String,
+    pub label: String,
+    pub path: String,
+    pub exists: bool,
+    pub size_bytes: u64,
+    pub detail: Option<DbStatsDetail>,
+}
+
+/// The result of a `db_cleanup_preview` query: how many rows would be removed.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DbCleanupPreview {
+    pub target: String,
+    pub older_than_days: u32,
+    pub count: u32,
+}
+
 impl Default for GlobalStats {
     fn default() -> Self {
         Self {
@@ -616,7 +759,18 @@ impl Default for GlobalStats {
             total_commands: 0,
             platform_counts: HashMap::new(),
             platform_errors: HashMap::new(),
+            audit_rejections: HashMap::new(),
             chart_data: Vec::new(),
+            metrics: Vec::new(),
+            metrics_chart: None,
+            metrics_mode: false,
+            metrics_selected: 0,
+            metrics_source: String::new(),
+            metrics_window: ChartTime::default(),
+            metrics_refresh: 0,
+            db_targets: Vec::new(),
+            db_preview: None,
+            db_info_seen: false,
             chart_time: ChartTime::default(),
             chart_start_ms: 0,
             chart_end_ms: 0,
@@ -630,6 +784,11 @@ impl Default for GlobalStats {
             engine_ram_bytes: None,
             engine_removed: false,
             module_entries: Vec::new(),
+            profiles: Vec::new(),
+            active_profile: "auto".to_string(),
+            module_last_seen: HashMap::new(),
+            last_tick_ms: None,
+            refresh_while_unfocused: true,
             modules_configured: 0,
             modules_live: 0,
             modules_ready: true,
@@ -689,15 +848,51 @@ impl GlobalStats {
     /// still running under the TUI. Dropping them would make a locally-launched
     /// module that dies while the engine is gone crash SILENTLY (the monitor
     /// reads that map to decide whether a death was a crash).
+    /// Apply one engine heartbeat: advance the engine clock and record every
+    /// module's last-contact time, keyed by name. Modules absent from the tick
+    /// keep their previous value.
+    pub fn apply_engine_tick(&mut self, now_ms: i64, modules: &[ModuleLastSeen]) {
+        self.last_tick_ms = Some(now_ms);
+        for module in modules {
+            self.module_last_seen
+                .insert(module.module_name.clone(), Some(module.last_seen_ms));
+        }
+    }
+
+    /// The last time `name` was contacted (epoch ms), or `None` if it never
+    /// was or the engine has not reported it yet.
+    pub fn last_seen_for(&self, name: &str) -> Option<i64> {
+        self.module_last_seen.get(name).copied().flatten()
+    }
+
+    /// The metric currently selected in the metrics graph, if any.
+    pub fn selected_metric(&self) -> Option<&MetricInfo> {
+        self.metrics.get(self.metrics_selected)
+    }
+
+    /// The source to chart for `metric`. An empty `metrics_source` (or one not
+    /// offered by the metric) resolves to the metric's first source.
+    pub fn metric_source_for(&self, metric: &MetricInfo) -> String {
+        if !self.metrics_source.is_empty()
+            && metric.sources.iter().any(|s| s == &self.metrics_source)
+        {
+            self.metrics_source.clone()
+        } else {
+            metric.sources.first().cloned().unwrap_or_default()
+        }
+    }
+
     pub fn forget_engine(&mut self) {
         let blink = self.pause_flash_tick;
         // The selected chart span belongs to the OPERATOR, not the engine: the
         // same choice must survive a remove/re-attach. Everything else the
         // chart showed goes with the engine.
         let chart_time = self.chart_time;
+        let refresh_while_unfocused = self.refresh_while_unfocused;
         *self = GlobalStats {
             engine_removed: true,
             chart_time,
+            refresh_while_unfocused,
             // Back to the safe default rather than to whatever the last poll
             // said. With no engine we know nothing, `paused` defaults to true
             // for exactly that reason (see the field doc), and the badge is
@@ -771,6 +966,60 @@ pub fn update_stats_from_query(stats: &mut GlobalStats, query_id: &str, result: 
                 Some(serde_json::Value::Bool(b)) => Some(*b),
                 _ => None,
             };
+        }
+        return;
+    }
+    // profile_list is a JSON object: the active/effective profile and every
+    // profile with its module membership.
+    if query_id == "profile_list" && result.success {
+        if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&result.result_blob) {
+            stats.active_profile = v
+                .get("effective_active")
+                .and_then(|x| x.as_str())
+                .or_else(|| v.get("active").and_then(|x| x.as_str()))
+                .unwrap_or("auto")
+                .to_string();
+            stats.profiles = v
+                .get("profiles")
+                .and_then(|x| x.as_array())
+                .map(|rows| {
+                    rows.iter()
+                        .filter_map(|row| {
+                            let name = row.get("name")?.as_str()?.to_string();
+                            let reserved = row
+                                .get("reserved")
+                                .and_then(|b| b.as_bool())
+                                .unwrap_or(false);
+                            let modules = row
+                                .get("modules")
+                                .and_then(|m| m.as_array())
+                                .map(|a| {
+                                    a.iter()
+                                        .filter_map(|s| s.as_str().map(str::to_string))
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            let abbr = row
+                                .get("abbr")
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            let color = row
+                                .get("color")
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            Some(ProfileStatus {
+                                name,
+                                reserved,
+                                abbr,
+                                color,
+                                modules,
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
         }
         return;
     }
@@ -1040,6 +1289,17 @@ pub fn update_stats_from_query(stats: &mut GlobalStats, query_id: &str, result: 
                     }
                 }
             }
+            stats.audit_rejections.clear();
+            if let Some(arr) = v.get("audit_rejections").and_then(|x| x.as_array()) {
+                for row in arr {
+                    if let (Some(platform), Some(count)) = (
+                        row.get("platform").and_then(|x| x.as_str()),
+                        row.get("n").and_then(|x| x.as_u64()).map(|x| x as u32),
+                    ) {
+                        stats.audit_rejections.insert(platform.to_string(), count);
+                    }
+                }
+            }
             // The engine's chart domain, returned beside `chart_data`. A
             // response without them (older engine) keeps the last known domain.
             stats.chart_start_ms = v
@@ -1077,10 +1337,166 @@ pub fn update_stats_from_query(stats: &mut GlobalStats, query_id: &str, result: 
         }
         return;
     }
+    // stats_metrics is a JSON array of {metric, sources, samples}.
+    if query_id == "stats_metrics" && result.success {
+        if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&result.result_blob) {
+            if let Some(arr) = v.as_array() {
+                stats.metrics = arr
+                    .iter()
+                    .filter_map(|row| {
+                        let metric = row.get("metric")?.as_str()?.to_string();
+                        let sources = row
+                            .get("sources")
+                            .and_then(|s| s.as_array())
+                            .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+                            .unwrap_or_default();
+                        let samples = row
+                            .get("samples")
+                            .and_then(|n| n.as_u64())
+                            .map(|n| n.min(u32::MAX as u64) as u32)
+                            .unwrap_or(0);
+                        let latest = row
+                            .get("latest")
+                            .and_then(|n| n.as_f64())
+                            .unwrap_or(0.0);
+                        let latest_ms = row
+                            .get("latest_ms")
+                            .and_then(|n| n.as_i64())
+                            .unwrap_or(0);
+                        Some(MetricInfo { metric, sources, samples, latest, latest_ms })
+                    })
+                    .collect();
+                if stats.metrics_selected >= stats.metrics.len() {
+                    stats.metrics_selected = stats.metrics.len().saturating_sub(1);
+                }
+            }
+        }
+        return;
+    }
+    // stats_chart is a JSON object with the aggregated series.
+    if query_id == "stats_chart" && result.success {
+        if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&result.result_blob) {
+            let series = v
+                .get("series")
+                .and_then(|s| s.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .map(|row| {
+                            MetricPoint {
+                                bucket: row
+                                    .get("bucket")
+                                    .and_then(|n| n.as_u64())
+                                    .map(|n| n.min(u32::MAX as u64) as u32)
+                                    .unwrap_or(0),
+                                t_ms: row.get("t_ms").and_then(|n| n.as_i64()).unwrap_or(0),
+                                avg: row.get("avg").and_then(|n| n.as_f64()).unwrap_or(0.0) as f32,
+                                max: row.get("max").and_then(|n| n.as_f64()).unwrap_or(0.0) as f32,
+                                min: row.get("min").and_then(|n| n.as_f64()).unwrap_or(0.0) as f32,
+                                n: row
+                                    .get("n")
+                                    .and_then(|n| n.as_u64())
+                                    .map(|n| n.min(u32::MAX as u64) as u32)
+                                    .unwrap_or(0),
+                            }
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            stats.metrics_chart = Some(MetricsChart {
+                metric: v.get("metric").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                source: v.get("source").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                window_secs: v
+                    .get("window_secs")
+                    .and_then(|n| n.as_u64())
+                    .map(|n| n.min(u32::MAX as u64) as u32)
+                    .unwrap_or(0),
+                buckets: v
+                    .get("buckets")
+                    .and_then(|n| n.as_u64())
+                    .map(|n| n.min(u32::MAX as u64) as u32)
+                    .unwrap_or(0),
+                bucket_ms: v.get("bucket_ms").and_then(|n| n.as_i64()).unwrap_or(0),
+                start_ms: v.get("start_ms").and_then(|n| n.as_i64()).unwrap_or(0),
+                series,
+            });
+        }
+        return;
+    }
+    // db_info lists the managed database targets.
+    if query_id == "db_info" && result.success {
+        if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&result.result_blob) {
+            stats.db_targets = v
+                .get("targets")
+                .and_then(|t| t.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|row| {
+                            let id = row.get("id")?.as_str()?.to_string();
+                            let detail = row.get("info").map(|info| DbStatsDetail {
+                                samples: info
+                                    .get("samples")
+                                    .and_then(|n| n.as_u64())
+                                    .map(|n| n.min(u32::MAX as u64) as u32)
+                                    .unwrap_or(0),
+                                oldest_ms: info.get("oldest_ms").and_then(|n| n.as_i64()).unwrap_or(0),
+                                newest_ms: info.get("newest_ms").and_then(|n| n.as_i64()).unwrap_or(0),
+                                metrics: info
+                                    .get("metrics")
+                                    .and_then(|n| n.as_u64())
+                                    .map(|n| n.min(u32::MAX as u64) as u32)
+                                    .unwrap_or(0),
+                                retention_ms: info
+                                    .get("retention_ms")
+                                    .and_then(|n| n.as_i64())
+                                    .unwrap_or(0),
+                            });
+                            Some(DbTargetInfo {
+                                id,
+                                label: row.get("label").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                                path: row.get("path").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                                exists: row.get("exists").and_then(|x| x.as_bool()).unwrap_or(false),
+                                size_bytes: row.get("size_bytes").and_then(|n| n.as_u64()).unwrap_or(0),
+                                detail,
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            stats.db_info_seen = true;
+        }
+        return;
+    }
+    // db_cleanup_preview is a JSON object: how many rows a cleanup would delete.
+    if query_id == "db_cleanup_preview" && result.success {
+        if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&result.result_blob) {
+            stats.db_preview = Some(DbCleanupPreview {
+                target: v.get("target").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                older_than_days: v
+                    .get("older_than_days")
+                    .and_then(|n| n.as_u64())
+                    .map(|n| n.min(u32::MAX as u64) as u32)
+                    .unwrap_or(0),
+                count: v
+                    .get("count")
+                    .and_then(|n| n.as_u64())
+                    .map(|n| n.min(u32::MAX as u64) as u32)
+                    .unwrap_or(0),
+            });
+        }
+        return;
+    }
+    // A successful cleanup invalidates the preview count.
+    if query_id == "db_cleanup" {
+        if result.success {
+            stats.db_preview = None;
+        }
+        return;
+    }
     if let Some(rows) = parse_query_result(result) {
         if query_id == "module_list" {
                 stats.module_list_seen = true;
                 stats.module_entries.clear();
+                stats.module_last_seen.clear();
                 // The aggregate is repeated on every row (the engine keeps
                 // `module_list` an array for its other consumers); an empty
                 // list means nothing is configured, which is ready by
@@ -1146,6 +1562,58 @@ pub fn update_stats_from_query(stats: &mut GlobalStats, query_id: &str, result: 
                         let avg_ms = row.get("avg_ms").and_then(|v| v.as_f64()).map(|f| f as f32);
                         let ram_bytes = row.get("ram_bytes").and_then(|v| v.as_u64());
                         let autostart = row.get("autostart").and_then(|v| v.as_bool()).unwrap_or(false);
+                        let profiles = row
+                            .get("profiles")
+                            .and_then(|v| v.as_array())
+                            .map(|a| {
+                                a.iter()
+                                    .filter_map(|x| x.as_str().map(str::to_string))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let profile_styles = row
+                            .get("profile_styles")
+                            .and_then(|v| v.as_object())
+                            .map(|obj| {
+                                obj.iter()
+                                    .filter_map(|(name, style)| {
+                                        let style = style.as_object()?;
+                                        let abbr = style
+                                            .get("abbr")
+                                            .and_then(|x| x.as_str())
+                                            .unwrap_or("")
+                                            .to_string();
+                                        let color = style
+                                            .get("color")
+                                            .and_then(|x| x.as_str())
+                                            .unwrap_or("")
+                                            .to_string();
+                                        Some((name.clone(), (abbr, color)))
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let active_profile = row
+                            .get("active_profile")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("auto")
+                            .to_string();
+                        let in_active_profile = row
+                            .get("in_active_profile")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        let is_adapter = row
+                            .get("is_adapter")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        let profile_locked = row
+                            .get("profile_locked")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(is_adapter);
+                        let is_control = row
+                            .get("is_control")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
                         let live_only = row.get("live_only").and_then(|v| v.as_bool()).unwrap_or(false);
                         let version = row.get("version").and_then(|v| v.as_str()).unwrap_or("").to_string();
                         let git_commit = row.get("git_commit").and_then(|v| v.as_str()).unwrap_or("").to_string();
@@ -1154,7 +1622,9 @@ pub fn update_stats_from_query(stats: &mut GlobalStats, query_id: &str, result: 
                         let price = row.get("price").and_then(|v| v.as_u64()).map(|x| x as u32).unwrap_or(0);
                         let min_rank = row.get("min_rank").and_then(|v| v.as_f64()).map(|x| x as f32).unwrap_or(0.0);
                         let color = row.get("color").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                        let last_seen_ms = row.get("last_seen").and_then(|v| v.as_i64());
 
+                        stats.module_last_seen.insert(name.to_string(), last_seen_ms);
                         stats.module_entries.push(ModuleStatus {
                             name: name.to_string(),
                             description,
@@ -1167,6 +1637,13 @@ pub fn update_stats_from_query(stats: &mut GlobalStats, query_id: &str, result: 
                             avg_ms,
                             ram_bytes,
                             autostart,
+                            profiles,
+                            profile_styles,
+                            active_profile,
+                            in_active_profile,
+                            is_adapter,
+                            profile_locked,
+                            is_control,
                             live_only,
                             building,
                             version,
@@ -1195,9 +1672,34 @@ pub fn core_queries(chart_time: ChartTime, columns: u32) -> Vec<(&'static str, S
     vec![
         ("stats", stats_payload),
         ("module_list", "SELECT 1".to_string()), // virtual query, engine returns module list
+        ("profile_list", "SELECT 1".to_string()), // virtual: profiles + active profile
         ("db_status", "SELECT 1".to_string()),   // virtual: timeline/userdb backup status + pipeline_paused
         ("stream_live", "SELECT 1".to_string()), // virtual: aggregate stream liveness + manual override
     ]
+}
+
+/// The `stats_chart` query for one metric/source/window selection. Sent only
+/// while the chart window is in metrics mode, so its (heavier) aggregation does
+/// not run for operators who never open the graph.
+pub fn metrics_chart_query(
+    metric: &str,
+    source: &str,
+    window_secs: u64,
+    buckets: u32,
+    refresh: u32,
+) -> (&'static str, String) {
+    let mut payload = serde_json::json!({
+        "metric": metric,
+        "window_secs": window_secs,
+        "buckets": buckets,
+    });
+    if !source.is_empty() {
+        payload["source"] = serde_json::json!(source);
+    }
+    if refresh > 0 {
+        payload["refresh"] = serde_json::json!(refresh);
+    }
+    ("stats_chart", payload.to_string())
 }
 
 /// Queries polled ONLY while their owning window is open. Each maps to the
@@ -1301,8 +1803,8 @@ fn parse_user(v: &serde_json::Value) -> Option<UserSummary> {
         is_admin: v.get("is_admin").and_then(|x| x.as_bool()).unwrap_or(false),
         is_owner: v.get("is_owner").and_then(|x| x.as_bool()).unwrap_or(false),
         score: v.get("score").and_then(|x| x.as_i64()).map(|x| x as i32).unwrap_or(0),
-        commendations: v.get("commendations").and_then(|x| x.as_i64()).map(|x| x as i32).unwrap_or(0),
-        reprimands: v.get("reprimands").and_then(|x| x.as_i64()).map(|x| x as i32).unwrap_or(0),
+        merits: v.get("merits").and_then(|x| x.as_i64()).map(|x| x as i32).unwrap_or(0),
+        demerits: v.get("demerits").and_then(|x| x.as_i64()).map(|x| x as i32).unwrap_or(0),
         channels,
         flags: v.get("flags").and_then(|x| x.as_str()).unwrap_or("{}").to_string(),
         total_score: v.get("total_score").and_then(|x| x.as_i64()).map(|x| x as i32).unwrap_or(0),
@@ -1364,8 +1866,8 @@ fn parse_activity_series(v: &serde_json::Value) -> Option<ActivitySeries> {
                     messages: b.get("messages").and_then(|x| x.as_i64()).unwrap_or(0),
                     commands: b.get("commands").and_then(|x| x.as_i64()).unwrap_or(0),
                     score: b.get("score").and_then(|x| x.as_i64()).unwrap_or(0),
-                    commendations: b.get("commendations").and_then(|x| x.as_i64()).unwrap_or(0),
-                    reprimands: b.get("reprimands").and_then(|x| x.as_i64()).unwrap_or(0),
+                    merits: b.get("merits").and_then(|x| x.as_i64()).unwrap_or(0),
+                    demerits: b.get("demerits").and_then(|x| x.as_i64()).unwrap_or(0),
                     donations: b.get("donations").and_then(|x| x.as_i64()).unwrap_or(0),
                 })
                 .collect()
@@ -1476,14 +1978,14 @@ mod tests {
                 {
                     "uuid7": "u1", "username": "alice",
                     "is_sponsor": true, "is_moderator": false, "is_admin": true, "is_owner": false,
-                    "score": 60, "commendations": 10, "reprimands": 2,
+                    "score": 60, "merits": 10, "demerits": 2,
                     "channels": [{"platform": "twitch", "channel_id": "c1", "handle": "alice"}],
                     "flags": "{}", "created_at": 1, "updated_at": 2, "rank": 0.93,
                 },
                 {
                     "uuid7": "u2", "username": "bob",
                     "is_sponsor": false, "is_moderator": false, "is_admin": false, "is_owner": false,
-                    "score": -20, "commendations": 0, "reprimands": 5,
+                    "score": -20, "merits": 0, "demerits": 5,
                     "channels": [], "flags": "{}", "created_at": 1, "updated_at": 2, "rank": 0.02,
                 }
             ]
@@ -1549,7 +2051,7 @@ mod tests {
                 "user": {
                     "uuid7": "u1", "username": "alice",
                     "is_sponsor": false, "is_moderator": false, "is_admin": false, "is_owner": false,
-                    "score": 12, "commendations": 3, "reprimands": 1,
+                    "score": 12, "merits": 3, "demerits": 1,
                     "channels": [], "flags": "{}", "created_at": 1, "updated_at": 2,
                 }
             }),
@@ -1841,6 +2343,71 @@ mod tests {
         );
         assert_eq!(stats.modules_live, 3);
         assert!(stats.modules_ready);
+    }
+
+    #[test]
+    fn module_list_parses_profile_membership() {
+        let mut stats = GlobalStats::default();
+        let envelope = serde_json::json!([{
+            "name": "clip",
+            "profiles": ["not_live", "gaming"],
+            "profile_styles": {
+                "not_live": {"abbr": "off", "color": "#64748b"},
+                "gaming": {"abbr": "GME", "color": "#22c55e"}
+            },
+            "active_profile": "gaming",
+            "in_active_profile": true
+        }]);
+        update_stats_from_query(
+            &mut stats,
+            "module_list",
+            &userdb_result("module_list", true, "", &envelope),
+        );
+        assert_eq!(stats.module_entries.len(), 1);
+        assert_eq!(
+            stats.module_entries[0].profiles,
+            vec!["not_live".to_string(), "gaming".to_string()]
+        );
+        assert_eq!(
+            stats.module_entries[0].profile_styles.get("gaming"),
+            Some(&("GME".to_string(), "#22c55e".to_string()))
+        );
+        assert_eq!(
+            stats.module_entries[0].profile_styles.get("not_live"),
+            Some(&("off".to_string(), "#64748b".to_string()))
+        );
+        assert_eq!(stats.module_entries[0].active_profile, "gaming");
+        assert!(stats.module_entries[0].in_active_profile);
+    }
+
+    #[test]
+    fn profile_list_parses_the_profiles_and_effective_active() {
+        let mut stats = GlobalStats::default();
+        let blob = serde_json::json!({
+            "active": "gaming",
+            "effective_active": "currently_live",
+            "profiles": [
+                {"name": "not_live", "reserved": true, "abbr": "off", "color": "#64748b", "modules": ["a"]},
+                {"name": "currently_live", "reserved": true, "abbr": "live", "color": "#22c55e", "modules": ["a", "b"]},
+                {"name": "gaming", "reserved": false, "abbr": "GME", "color": "#8b5cf6", "modules": ["b"]}
+            ]
+        });
+        update_stats_from_query(
+            &mut stats,
+            "profile_list",
+            &userdb_result("profile_list", true, "", &blob),
+        );
+        assert_eq!(stats.active_profile, "currently_live");
+        assert_eq!(stats.profiles.len(), 3);
+        assert_eq!(stats.profiles[0].name, "not_live");
+        assert!(stats.profiles[0].reserved);
+        assert_eq!(stats.profiles[0].abbr, "off");
+        assert_eq!(stats.profiles[0].color, "#64748b");
+        assert_eq!(stats.profiles[2].name, "gaming");
+        assert!(!stats.profiles[2].reserved);
+        assert_eq!(stats.profiles[2].abbr, "GME");
+        assert_eq!(stats.profiles[2].color, "#8b5cf6");
+        assert_eq!(stats.profiles[2].modules, vec!["b".to_string()]);
     }
 
     #[test]
@@ -2219,6 +2786,13 @@ mod tests {
                 avg_ms: None,
                 ram_bytes: None,
                 autostart: false,
+                profiles: Vec::new(),
+                profile_styles: Default::default(),
+                active_profile: "auto".to_string(),
+                in_active_profile: false,
+                is_adapter: false,
+                profile_locked: false,
+                is_control: false,
                 live_only: false,
                 building: false,
                 version: String::new(),
@@ -2449,6 +3023,42 @@ mod tests {
     }
 
     #[test]
+    fn module_list_reads_the_last_seen_time() {
+        let mut stats = GlobalStats::default();
+        let envelope = serde_json::json!([
+            {"name": "twitch-adapter", "last_seen": 1_700_000_000_000i64},
+            {"name": "remote-adapter", "last_seen": null},
+            {"name": "legacy-adapter"}
+        ]);
+        update_stats_from_query(
+            &mut stats,
+            "module_list",
+            &userdb_result("module_list", true, "", &envelope),
+        );
+        assert_eq!(stats.last_seen_for("twitch-adapter"), Some(1_700_000_000_000));
+        assert_eq!(stats.last_seen_for("remote-adapter"), None);
+        assert_eq!(stats.last_seen_for("legacy-adapter"), None);
+    }
+
+    #[test]
+    fn an_engine_tick_advances_the_clock_and_updates_each_module() {
+        let mut stats = GlobalStats::default();
+        stats.module_last_seen.insert("twitch".into(), Some(1_000));
+        stats.module_last_seen.insert("clip".into(), Some(900));
+        let tick = EngineTick {
+            now_ms: 10_000,
+            modules: vec![
+                ModuleLastSeen { module_name: "twitch".into(), last_seen_ms: 9_500 },
+                ModuleLastSeen { module_name: "clip".into(), last_seen_ms: 8_000 },
+            ],
+        };
+        stats.apply_engine_tick(tick.now_ms, &tick.modules);
+        assert_eq!(stats.last_tick_ms, Some(10_000));
+        assert_eq!(stats.last_seen_for("twitch"), Some(9_500));
+        assert_eq!(stats.last_seen_for("clip"), Some(8_000));
+    }
+
+    #[test]
     fn module_list_reads_the_module_colour() {
         let mut stats = GlobalStats::default();
         let envelope = serde_json::json!([
@@ -2462,5 +3072,124 @@ mod tests {
         );
         assert_eq!(stats.module_entries[0].color, "#ff00aa");
         assert_eq!(stats.module_entries[1].color, "", "absent colour is empty");
+    }
+
+    #[test]
+    fn stats_metrics_parses_names_sources_and_totals() {
+        let mut stats = GlobalStats::default();
+        let payload = serde_json::json!([
+            {"metric": "cpu", "sources": ["engine", "web-chat"], "samples": 42,
+             "latest": 12.5, "latest_ms": 1_700_000_000_000_i64},
+            {"metric": "ram", "sources": ["engine"], "samples": 7}
+        ]);
+        update_stats_from_query(
+            &mut stats,
+            "stats_metrics",
+            &userdb_result("stats_metrics", true, "", &payload),
+        );
+        assert_eq!(stats.metrics.len(), 2);
+        assert_eq!(stats.metrics[0].metric, "cpu");
+        assert_eq!(stats.metrics[0].sources, vec!["engine", "web-chat"]);
+        assert_eq!(stats.metrics[0].samples, 42);
+        assert_eq!(stats.metrics[0].latest, 12.5);
+        assert_eq!(stats.metrics[0].latest_ms, 1_700_000_000_000);
+        assert_eq!(stats.metrics[1].metric, "ram");
+        assert_eq!(stats.metrics[1].latest, 0.0, "absent latest defaults to 0");
+    }
+
+    #[test]
+    fn stats_chart_parses_the_series() {
+        let mut stats = GlobalStats::default();
+        let payload = serde_json::json!({
+            "metric": "cpu",
+            "source": "engine",
+            "window_secs": 3600,
+            "buckets": 60,
+            "bucket_ms": 60_000,
+            "start_ms": 1_000,
+            "series": [
+                {"bucket": 0, "t_ms": 1_000, "avg": 1.5, "max": 2.0, "min": 1.0, "n": 3},
+                {"bucket": 1, "t_ms": 61_000, "avg": 4.0, "max": 5.0, "min": 3.0, "n": 2}
+            ]
+        });
+        update_stats_from_query(
+            &mut stats,
+            "stats_chart",
+            &userdb_result("stats_chart", true, "", &payload),
+        );
+        let chart = stats.metrics_chart.expect("chart parsed");
+        assert_eq!(chart.metric, "cpu");
+        assert_eq!(chart.source, "engine");
+        assert_eq!(chart.window_secs, 3600);
+        assert_eq!(chart.series.len(), 2);
+        assert_eq!(chart.series[1].avg, 4.0);
+        assert_eq!(chart.series[1].t_ms, 61_000);
+    }
+
+    #[test]
+    fn db_info_parses_targets_and_stats_detail() {
+        let mut stats = GlobalStats::default();
+        let payload = serde_json::json!({
+            "targets": [
+                {"id": "stats", "label": "stats", "path": "/tmp/stats.db", "exists": true,
+                 "size_bytes": 2048,
+                 "info": {"samples": 9, "oldest_ms": 100, "newest_ms": 200,
+                          "metrics": 3, "retention_ms": 604800000}},
+                {"id": "timeline", "label": "timeline", "path": "/tmp/timeline.db", "exists": false,
+                 "size_bytes": 0}
+            ]
+        });
+        update_stats_from_query(
+            &mut stats,
+            "db_info",
+            &userdb_result("db_info", true, "", &payload),
+        );
+        assert!(stats.db_info_seen);
+        assert_eq!(stats.db_targets.len(), 2);
+        assert_eq!(stats.db_targets[0].id, "stats");
+        assert_eq!(stats.db_targets[0].size_bytes, 2048);
+        let detail = stats.db_targets[0].detail.as_ref().expect("stats detail");
+        assert_eq!(detail.samples, 9);
+        assert_eq!(detail.metrics, 3);
+        assert_eq!(detail.retention_ms, 604_800_000);
+        assert!(stats.db_targets[1].detail.is_none());
+    }
+
+    #[test]
+    fn db_cleanup_preview_parses_and_cleanup_clears_it() {
+        let mut stats = GlobalStats::default();
+        let preview = serde_json::json!({
+            "target": "stats", "older_than_days": 30, "count": 12
+        });
+        update_stats_from_query(
+            &mut stats,
+            "db_cleanup_preview",
+            &userdb_result("db_cleanup_preview", true, "", &preview),
+        );
+        let p = stats.db_preview.as_ref().expect("preview");
+        assert_eq!(p.older_than_days, 30);
+        assert_eq!(p.count, 12);
+
+        update_stats_from_query(
+            &mut stats,
+            "db_cleanup",
+            &userdb_result("db_cleanup", true, "", &serde_json::json!({"target": "stats", "ok": true})),
+        );
+        assert!(stats.db_preview.is_none(), "a cleanup invalidates the preview");
+    }
+
+    #[test]
+    fn metrics_chart_query_omits_an_empty_source() {
+        let (id, sql) = metrics_chart_query("cpu", "", 3600, 80, 0);
+        assert_eq!(id, "stats_chart");
+        let v: serde_json::Value = serde_json::from_str(&sql).unwrap();
+        assert_eq!(v["metric"], "cpu");
+        assert_eq!(v["window_secs"], 3600);
+        assert_eq!(v["buckets"], 80);
+        assert!(v.get("source").is_none(), "empty source must be omitted");
+
+        let (_id, sql) = metrics_chart_query("cpu", "engine", 3600, 80, 0);
+        let v: serde_json::Value = serde_json::from_str(&sql).unwrap();
+        assert_eq!(v["source"], "engine");
     }
 }

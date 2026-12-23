@@ -67,6 +67,9 @@ impl UsersWindow {
     }
 
     fn rank_color(&self, tier: &str) -> Color {
+        if let Some(c) = crate::rank_chart::chart().role_color(tier) {
+            return c;
+        }
         match tier {
             "coal" => Color::DarkGray,
             "copper" => Color::Rgb(184, 115, 51),
@@ -392,8 +395,8 @@ mod tests {
             is_admin: false,
             is_owner: false,
             score,
-            commendations: 0,
-            reprimands: 0,
+            merits: 0,
+            demerits: 0,
             channels: Vec::new(),
             flags: "{}".to_string(),
             total_score: score,

@@ -177,6 +177,11 @@ pub const DEFAULT_MODULE_RESCAN_SECS: u32 = 5;
 /// every key always work. Defaults to true.
 pub const CONCISE_HOTKEYS_KEY: &str = "concise_hotkeys";
 
+/// The TUI's `config.json` key: keep the module-manager's Last-contact timers
+/// advancing while that window is unfocused. When false, an unfocused window
+/// shows `…` instead of the elapsed time. Defaults to true.
+pub const REFRESH_WHILE_UNFOCUSED_KEY: &str = "refresh_while_unfocused";
+
 /// The TUI's `config.json` key holding the whole colour scheme. Its scalar
 /// members are backfilled blank so the file advertises them; a blank value
 /// means "use the built-in default" (see [`crate::colors::load_colors`]).
@@ -586,6 +591,26 @@ pub fn read_concise_hotkeys(path: &Path) -> bool {
         .unwrap_or(true)
 }
 
+/// The TUI's `refresh_while_unfocused` setting. Missing/non-boolean falls back
+/// to true, so the live timers are the default.
+pub fn read_refresh_while_unfocused(path: &Path) -> bool {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|content| serde_json::from_str::<serde_json::Value>(&content).ok())
+        .and_then(|config| config.get(REFRESH_WHILE_UNFOCUSED_KEY).and_then(|v| v.as_bool()))
+        .unwrap_or(true)
+}
+
+/// The resolved TUI config path (honours the dev-config override).
+pub fn tui_config_path() -> PathBuf {
+    cockatiel_client::devcfg::resolve(tui_dir().join("config.json"))
+}
+
+/// The live `refresh_while_unfocused` setting from the TUI's own config.
+pub fn refresh_while_unfocused() -> bool {
+    read_refresh_while_unfocused(&tui_config_path())
+}
+
 /// Make sure the TUI's `config.json` exists and carries every default key.
 ///
 /// This is THE writer for that file, so a fresh install (an empty directory, or
@@ -650,6 +675,10 @@ pub fn ensure_tui_config(path: &Path) {
     }
     if !map.contains_key(CONCISE_HOTKEYS_KEY) {
         map.insert(CONCISE_HOTKEYS_KEY.to_string(), serde_json::Value::Bool(true));
+        changed = true;
+    }
+    if !map.contains_key(REFRESH_WHILE_UNFOCUSED_KEY) {
+        map.insert(REFRESH_WHILE_UNFOCUSED_KEY.to_string(), serde_json::Value::Bool(true));
         changed = true;
     }
     if !map.contains_key(MODULE_RESCAN_SECS_KEY) {
@@ -1044,7 +1073,7 @@ pub fn tui_dir() -> PathBuf {
 /// The shared rank chart. Injected as `COCKATIEL_RANK_CHART` into engine +
 /// module processes so every consumer reads the same tier names.
 pub fn rank_chart_path() -> PathBuf {
-    crate::paths::user_data_dir().join("rank_chart.json")
+    crate::paths::current().rank_chart.clone()
 }
 
 /// Copy legacy config into `~/.cockatiel` before anything reads it. Existing
@@ -4429,6 +4458,28 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
+    #[test]
+    fn refresh_while_unfocused_backfills_true_and_reads_an_explicit_false() {
+        let tmp = std::env::temp_dir().join(format!("cockatiel-refresh-unfocused-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let path = tmp.join("config.json");
+
+        ensure_tui_config(&path);
+        let written: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(written[REFRESH_WHILE_UNFOCUSED_KEY], serde_json::json!(true));
+        assert!(read_refresh_while_unfocused(&path));
+
+        std::fs::write(&path, r#"{"refresh_while_unfocused": false}"#).unwrap();
+        assert!(!read_refresh_while_unfocused(&path));
+        // A missing or non-boolean value keeps the shipped default.
+        std::fs::write(&path, r#"{"refresh_while_unfocused": "no"}"#).unwrap();
+        assert!(read_refresh_while_unfocused(&path));
+        assert!(read_refresh_while_unfocused(&tmp.join("missing.json")));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
     /// The writer advertises the whole `colorscheme` shape — the scalar keys
     /// blank (blank = built-in default) and the three maps empty (absence =
     /// defaults) — without dumping the default map CONTENTS in, and never
@@ -5113,6 +5164,13 @@ mod tests {
             avg_ms: None,
             ram_bytes: None,
             autostart: false,
+            profiles: Vec::new(),
+            profile_styles: std::collections::HashMap::new(),
+            active_profile: "auto".to_string(),
+            in_active_profile: false,
+            is_adapter: false,
+            profile_locked: false,
+            is_control: false,
             live_only: false,
             building: false,
             version: String::new(),

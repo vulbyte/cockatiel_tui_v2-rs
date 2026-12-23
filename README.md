@@ -36,6 +36,73 @@ Cockatiel chat engine. This is the **new** TUI, built as its own module.
 | Toggle TTS announcements | `Ctrl+u` |
 | Quit | `q` (double-`Esc` also works) |
 
+### Module manager (window defaults)
+
+Every module action uses `Shift+<letter>` so lowercase letters stay free for
+navigation.
+
+| Action | Key |
+|---|---|
+| Start module | `Shift+S` |
+| Stop module | `Shift+X` |
+| Delete module | `Shift+D` |
+| Toggle autostart | `Shift+A` |
+| Toggle live-only | `Shift+L` |
+| Edit price / cost | `Shift+C` |
+| Edit minimum rank | `Shift+R` |
+| Edit authority | `Shift+G` |
+| Edit credentials | `Shift+K` |
+| Edit config | `Shift+E` |
+| Pop out | `Shift+W` |
+| Duplicate module | `Shift+Y` |
+| Clear module config | `Shift+B` |
+| Run tests | `Shift+V` |
+| Open module browser | `Shift+N` |
+| Manage profiles | `Shift+P` |
+| Profiles dialog: select | `j`/`k` or `↑`/`↓` |
+| Profiles dialog: activate (reserved → `auto`) / members | `Enter` (or `a`/Space) / `m` (or `→`) |
+| Profiles dialog: create / style / rename / delete | `n` / `s` / `r` / `d` |
+| Open database manager | `Shift+M` |
+| Database manager: preview / execute / refresh stats cleanup | `p` / `e` then `y` / `r` |
+| Open users | `Shift+O` |
+| Select module | `Enter` |
+| Restart engine | `Ctrl+r` |
+| Remove engine (detach) | `Shift+Z` |
+| Row navigation | `j`/`k` or `w`/`s` or `↑`/`↓` |
+| Column select (any scroll) | `h`/`l` or `a`/`d` or `←`/`→` |
+| Column resize | `Shift+Left` / `Shift+Right` |
+| Collapse column | `Shift+H` |
+| Toggle profile membership | `Enter`/`Space` on a profile column |
+
+### Chart window (window defaults)
+
+| Action | Key |
+|---|---|
+| Toggle message chart / metrics graph | `m` |
+| Metrics: previous / next metric | `k` / `j` |
+| Metrics: previous / next source | `h` / `l` |
+| Metrics: previous / next window | `[` / `]` |
+| Window presets / custom window | `1`–`4` / `5` |
+| Pop out | `Shift+W` |
+
+### Metrics viewer (`metrics` view)
+
+A dedicated pane listing every reported metric (latest value, age, source and
+sample counts) with a chart of the selected metric. It reuses the chart
+window's metric selection, so switching metric here also moves the chart
+window's metrics graph.
+
+| Action | Key |
+|---|---|
+| Previous / next metric | `k`/`w` / `j` (or `↑` / `↓`) |
+| First / last metric | `g` / `G` |
+| Previous / next window | `←` / `→` |
+| Window presets (5m / 1h / 6h / 24h) | `1`–`4` |
+| Previous / next source | `h`/`a` / `l`/`d` |
+| Cycle sort (name / latest / samples) | `s` |
+| Refresh the charted series | `r` |
+| Pop out | `Shift+W` |
+
 ## Layout persistence
 
 The tree is stored as `layout.json` next to the TUI's `config.json`. It records

@@ -133,6 +133,107 @@ fn truncate(s: &str, n: usize) -> String {
     }
 }
 
+/// Split `s` into `(text, highlighted)` spans. Text between `[` and `]`
+/// (brackets included) is highlighted. Unbalanced brackets degrade gracefully:
+/// an unclosed `[` highlights the remainder, a stray `]` is literal text.
+fn split_markers(s: &str) -> Vec<(String, bool)> {
+    let mut spans = Vec::new();
+    let mut buf = String::new();
+    let mut in_mark = false;
+    for ch in s.chars() {
+        if ch == '[' && !in_mark {
+            if !buf.is_empty() {
+                spans.push((std::mem::take(&mut buf), false));
+            }
+            in_mark = true;
+            buf.push(ch);
+        } else if ch == ']' && in_mark {
+            buf.push(ch);
+            spans.push((std::mem::take(&mut buf), true));
+            in_mark = false;
+        } else {
+            buf.push(ch);
+        }
+    }
+    if !buf.is_empty() {
+        spans.push((buf, in_mark));
+    }
+    spans
+}
+
+/// Wrap styled spans into lines at most `width` display cells wide. Merges
+/// adjacent spans of the same highlight state. `width` is clamped to >= 1 so a
+/// zero-width pane cannot loop or panic.
+fn wrap_spans(spans: &[(String, bool)], width: usize) -> Vec<Vec<(String, bool)>> {
+    let width = width.max(1);
+    let mut lines: Vec<Vec<(String, bool)>> = vec![Vec::new()];
+    let mut col = 0usize;
+    for (text, hi) in spans {
+        for ch in text.chars() {
+            if col >= width {
+                lines.push(Vec::new());
+                col = 0;
+            }
+            let line = lines.last_mut().expect("just pushed");
+            match line.last_mut() {
+                Some((t, h)) if h == hi => t.push(ch),
+                _ => line.push((ch.to_string(), *hi)),
+            }
+            col += 1;
+        }
+    }
+    lines
+}
+
+/// Build the full-width detail lines for one held message: the complete reason
+/// (brightened marker spans) followed by the complete raw message, each wrapped.
+fn detail_lines(entry: &AuditEntry, width: usize) -> Vec<Line<'static>> {
+    let label = Style::default().fg(Color::DarkGray).add_modifier(Modifier::BOLD);
+    let mut out = vec![Line::from(Span::styled(" reason", label))];
+    for line in wrap_spans(&split_markers(&entry.reason), width) {
+        out.push(Line::from(
+            line.into_iter()
+                .map(|(t, hi)| {
+                    let style = if hi {
+                        Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().fg(Color::Magenta)
+                    };
+                    Span::styled(t, style)
+                })
+                .collect::<Vec<_>>(),
+        ));
+    }
+    out.push(Line::from(Span::styled(" message", label)));
+    for line in wrap_spans(&[(entry.raw_message.clone(), false)], width) {
+        out.push(Line::from(
+            line.into_iter()
+                .map(|(t, _)| Span::styled(t, Style::default().fg(Color::White)))
+                .collect::<Vec<_>>(),
+        ));
+    }
+    out
+}
+
+/// Render the detail lines under a top divider, clipping to the available rows.
+fn render_detail(area: Rect, buf: &mut Buffer, lines: &[Line<'static>]) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let divider = "─".repeat(area.width as usize);
+    Line::from(Span::styled(divider, Style::default().fg(Color::DarkGray)))
+        .render(Rect { x: area.x, y: area.y, width: area.width, height: 1 }, buf);
+    let body = Rect {
+        x: area.x,
+        y: area.y + 1,
+        width: area.width,
+        height: area.height - 1,
+    };
+    for (i, line) in lines.iter().take(body.height as usize).enumerate() {
+        line.clone().render(Rect { x: body.x, y: body.y + i as u16, width: body.width, height: 1 }, buf);
+    }
+}
+
 /// A held message's age as a short string (`12s`, `5m`, `3h`). Empty when the
 /// engine did not persist a timestamp.
 fn relative_age(persisted_at: Option<i64>) -> String {
@@ -198,13 +299,33 @@ impl Window for AuditWindow {
 
         if inner.height > 0 {
             header.render(Rect { x: inner.x, y: inner.y, width: inner.width, height: 1 }, buf);
-            let rows_area = Rect {
+            let content = Rect {
                 x: bar.content.x,
                 y: inner.y + 1,
                 width: bar.content.width,
                 height: bar.content.height.saturating_sub(1),
             };
-            self.render_rows(rows_area, buf, stats);
+
+            // Reserve the lower part of the content for the selected entry's
+            // full reason/message, leaving at least half (when possible) for
+            // the compact list.
+            let detail = stats
+                .audit_entries
+                .get(self.selected)
+                .map(|e| detail_lines(e, content.width as usize))
+                .unwrap_or_default();
+            let max_detail = (content.height / 2).max(3).min(content.height.saturating_sub(1));
+            let detail_height = ((detail.len() as u16).saturating_add(1)).min(max_detail);
+            let list_height = content.height.saturating_sub(detail_height);
+
+            self.render_rows(Rect { height: list_height, ..content }, buf, stats);
+            if detail_height > 0 {
+                render_detail(
+                    Rect { y: content.y + list_height, height: detail_height, ..content },
+                    buf,
+                    &detail,
+                );
+            }
         }
 
         block.render(area, buf);
@@ -337,6 +458,80 @@ mod tests {
         assert_eq!(w.handle_key(key('a'), &mut stats), Some(Action::AuditApprove(String::new())));
         assert!(w.selected_audit_uuid(&stats).is_none());
         assert!(!w.selection_is_module(&stats));
+    }
+
+    #[test]
+    fn split_markers_marks_bracketed_spans() {
+        let spans = split_markers("you are [an idiot] and a [loser]");
+        assert_eq!(
+            spans,
+            vec![
+                ("you are ".to_string(), false),
+                ("[an idiot]".to_string(), true),
+                (" and a ".to_string(), false),
+                ("[loser]".to_string(), true),
+            ]
+        );
+    }
+
+    #[test]
+    fn split_markers_handles_unbalanced_brackets() {
+        assert_eq!(
+            split_markers("a [b"),
+            vec![("a ".to_string(), false), ("[b".to_string(), true)]
+        );
+        assert_eq!(
+            split_markers("a ]b"),
+            vec![("a ]b".to_string(), false)]
+        );
+        assert_eq!(split_markers("[x]]y"), vec![
+            ("[x]".to_string(), true),
+            ("]y".to_string(), false),
+        ]);
+    }
+
+    #[test]
+    fn wrap_spans_wraps_and_merges() {
+        let spans = vec![
+            ("ab".to_string(), false),
+            ("[cd]".to_string(), true),
+            ("ef".to_string(), false),
+        ];
+        let lines = wrap_spans(&spans, 3);
+        assert_eq!(lines, vec![
+            vec![("ab".to_string(), false), ("[".to_string(), true)],
+            vec![("cd]".to_string(), true)],
+            vec![("ef".to_string(), false)],
+        ]);
+    }
+
+    #[test]
+    fn wrap_spans_clamps_zero_width() {
+        let lines = wrap_spans(&[("abc".to_string(), false)], 0);
+        assert_eq!(lines.len(), 3);
+        assert!(lines.iter().all(|l| l.iter().map(|(t, _)| t.chars().count()).sum::<usize>() == 1));
+    }
+
+    #[test]
+    fn render_details_shows_the_full_reason_and_message() {
+        let mut w = AuditWindow::new();
+        let mut e = entry("uuid-1", "twitch", "well that was a long raw message indeed");
+        e.reason = "content-flag: insult (0.85) — \"you are [an idiot] and a [loser]\"".to_string();
+        let stats = stats_with(vec![e]);
+        let colors = default_colors();
+        let hotkeys = default_hotkeys();
+        let mut buf = Buffer::empty(Rect::new(0, 0, 100, 20));
+        w.render(Rect::new(0, 0, 100, 20), &mut buf, true, &stats, &colors, &hotkeys, &[]);
+
+        let mut all = String::new();
+        for y in 0..20u16 {
+            for x in 0..100u16 {
+                all.push_str(buf[(x, y)].symbol());
+            }
+            all.push('\n');
+        }
+        assert!(all.contains("[an idiot] and a [loser]"), "detail reason missing:\n{}", all);
+        assert!(all.contains("well that was a long raw message"), "detail message missing:\n{}", all);
     }
 
     #[test]

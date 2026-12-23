@@ -35,7 +35,14 @@ pub enum WsCommand {
     /// when the set of OPEN windows changes, so heavy per-window queries only
     /// run while their window is visible.
     SetPollSet(Vec<(String, String)>),
-    SendPromptResponse { prompt_id: String, accepted: bool, reason: String },
+    SendPromptResponse {
+        prompt_id: String,
+        accepted: bool,
+        reason: String,
+        /// Answers for a FORM prompt, keyed by `PromptField.key`. Empty for
+        /// non-form prompts.
+        values: std::collections::HashMap<String, String>,
+    },
     SendLog { source: String, message: String },
     /// Close the engine socket NOW and never reconnect. Sent when the TUI
     /// removes the engine (`Action::RemoveEngine`): the engine is not coming
@@ -71,6 +78,10 @@ pub struct WsClient {
     /// the switch is raised from the main loop — the same shape as
     /// `AppState::engine_detached`, which holds the other end.
     pub stopped: Arc<AtomicBool>,
+    /// Profile writes awaiting their own answer. While nonzero, incoming
+    /// module_list/profile_list responses may predate those writes and must not
+    /// overwrite the optimistic membership.
+    pending_profile_mutations: usize,
 }
 
 /// How many consecutive failures a DETACHED (pop-out) window tolerates before
@@ -80,6 +91,11 @@ pub const DETACHED_GIVE_UP_AFTER: u32 = 5;
 
 /// Delay before reconnecting after `attempt` consecutive failures: 3s, 6s, 12s,
 /// 24s, then capped at 30s. Pure so the curve is testable.
+/// True for profile writes whose answers may race with polled profile/module lists.
+fn is_profile_mutation(query_id: &str) -> bool {
+    query_id.starts_with("profile_") && query_id != "profile_list"
+}
+
 pub fn reconnect_backoff_secs(attempt: u32) -> u32 {
     if attempt == 0 {
         return 3;
@@ -110,6 +126,7 @@ impl WsClient {
             poll_set: db::core_queries(db::ChartTime::default(), 240).into_iter().map(|(k, v)| (k.to_string(), v)).collect(),
             parent_mode: false,
             stopped: Arc::new(AtomicBool::new(false)),
+            pending_profile_mutations: 0,
         }
     }
 
@@ -131,6 +148,7 @@ impl WsClient {
             poll_set: db::core_queries(db::ChartTime::default(), 240).into_iter().map(|(k, v)| (k.to_string(), v)).collect(),
             parent_mode: true,
             stopped: Arc::new(AtomicBool::new(false)),
+            pending_profile_mutations: 0,
         }
     }
 
@@ -209,6 +227,7 @@ impl WsClient {
     }
 
     async fn connect_and_run(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+        self.pending_profile_mutations = 0;
         // WSS when the supervisor set COCKATIEL_TLS_CERT (engine only accepts WSS).
         //
         // A DETACHED child is the exception: it talks to its PARENT TUI, whose WS
@@ -427,8 +446,24 @@ impl WsClient {
                                     Some(ModulePayload::Prompt(prompt)) => {
                                         let _ = self.event_tx.send(WsEvent::Prompt(prompt));
                                     }
+                                    // The engine's 1s heartbeat: refresh every
+                                    // module's elapsed last-contact and wake the
+                                    // UI so the column redraws.
+                                    Some(ModulePayload::EngineTick(tick)) => {
+                                        self.stats.apply_engine_tick(tick.now_ms, &tick.modules);
+                                        self.push_stats();
+                                    }
                                     Some(ModulePayload::DatabaseQueryResult(result)) => {
                                         let query_id = result.query_id.clone();
+                                        let stale_profile_list = self.pending_profile_mutations > 0
+                                            && (query_id == "module_list" || query_id == "profile_list");
+                                        if is_profile_mutation(&query_id) {
+                                            self.pending_profile_mutations =
+                                                self.pending_profile_mutations.saturating_sub(1);
+                                        }
+                                        if stale_profile_list {
+                                            continue;
+                                        }
                                         db::update_stats_from_query(&mut self.stats, &query_id, &result);
                                         let _ = self.event_tx.send(WsEvent::QueryResult {
                                             query_id,
@@ -447,6 +482,9 @@ impl WsClient {
                         let Some(cmd) = cmd else { break };
                         match cmd {
                             WsCommand::SendQuery { query_id, sql } => {
+                                if is_profile_mutation(&query_id) {
+                                    self.pending_profile_mutations += 1;
+                                }
                                 let container = ContainerForEngine {
                                     version: 3,
                                     auth_token: auth_token.clone(),
@@ -506,6 +544,15 @@ impl WsClient {
                                         let query_id = result.query_id.clone();
                                         let is_userdb = query_id.starts_with("userdb_");
                                         let is_test = query_id == "test_run";
+                                        let stale_profile_list = self.pending_profile_mutations > 0
+                                            && (query_id == "module_list" || query_id == "profile_list");
+                                        if is_profile_mutation(&query_id) {
+                                            self.pending_profile_mutations =
+                                                self.pending_profile_mutations.saturating_sub(1);
+                                        }
+                                        if stale_profile_list {
+                                            continue;
+                                        }
                                         db::update_stats_from_query(&mut self.stats, &query_id, &result);
                                         if is_userdb {
                                             // Surface user-db responses in the log window.
@@ -548,6 +595,13 @@ impl WsClient {
                                             message: err.log,
                                             event_type: 3,
                                         });
+                                    }
+                                    // The engine's 1s heartbeat: refresh every
+                                    // module's elapsed last-contact and wake the
+                                    // UI so the column redraws.
+                                    Some(ModulePayload::EngineTick(tick)) => {
+                                        self.stats.apply_engine_tick(tick.now_ms, &tick.modules);
+                                        self.push_stats();
                                     }
                                     Some(ModulePayload::ModuleControlResult(result)) => {
                                         let _ = self.event_tx.send(WsEvent::Log {
@@ -600,6 +654,9 @@ impl WsClient {
                         let Some(cmd) = cmd else { break };
                         match cmd {
                             WsCommand::SendQuery { query_id, sql } => {
+                                if is_profile_mutation(&query_id) {
+                                    self.pending_profile_mutations += 1;
+                                }
                                 let container = ContainerForEngine {
                                     version: 3,
                                     auth_token: auth_token.clone(),
@@ -622,7 +679,7 @@ impl WsClient {
                                 // queries are always included by the caller).
                                 self.poll_set = set;
                             }
-                            WsCommand::SendPromptResponse { prompt_id, accepted, reason } => {
+                            WsCommand::SendPromptResponse { prompt_id, accepted, reason, values } => {
                                 let container = ContainerForEngine {
                                     version: 3,
                                     auth_token: auth_token.clone(),
@@ -632,6 +689,7 @@ impl WsClient {
                                         prompt_id_uuid7: prompt_id,
                                         accepted,
                                         reason,
+                                        values,
                                     })),
                                 };
                                 let mut buf = Vec::new();

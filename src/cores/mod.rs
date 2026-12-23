@@ -96,6 +96,11 @@ fn build_registry() -> ViewRegistry {
                 make: || Box::new(crate::windows::ChartWindow::new()),
             }),
             Box::new(SimpleModule {
+                id: "metrics",
+                title: "metrics",
+                make: || Box::new(crate::windows::MetricsWindow::new()),
+            }),
+            Box::new(SimpleModule {
                 id: "prompts",
                 title: "prompts",
                 make: || Box::new(crate::windows::PromptsWindow::new()),

@@ -54,6 +54,10 @@ struct TuiConfigColorFile {
 pub struct ColorConfig {
     pub borders: HashMap<String, Color>,
     pub status: HashMap<String, Color>,
+    /// ONLY the explicit `colorscheme.status` / legacy status overrides, kept
+    /// separate so the chart palette can beat a built-in default while an
+    /// operator override still beats the chart.
+    pub status_overrides: HashMap<String, Color>,
     /// The effective platform palette: built-in defaults merged with any
     /// explicit overrides.
     pub platforms: HashMap<String, Color>,
@@ -151,6 +155,7 @@ fn apply_maps(
     for (k, v) in status {
         if let Some(c) = parse_opt(v) {
             colors.status.insert(k.clone(), c);
+            colors.status_overrides.insert(k.clone(), c);
         }
     }
     for (k, v) in platforms {
@@ -328,6 +333,7 @@ pub fn default_colors() -> ColorConfig {
     ColorConfig {
         borders,
         status,
+        status_overrides: HashMap::new(),
         platforms,
         // No operator overrides in the built-in palette.
         platform_overrides: HashMap::new(),
@@ -415,6 +421,13 @@ impl ColorConfig {
     }
 
     pub fn status_color(&self, status: &str) -> Color {
+        // Precedence: operator override > chart palette > built-in default.
+        if let Some(c) = self.status_overrides.get(status) {
+            return *c;
+        }
+        if let Some(c) = crate::rank_chart::chart().status_color(status) {
+            return c;
+        }
         if let Some(c) = self.status.get(status) {
             *c
         } else {
@@ -423,6 +436,15 @@ impl ColorConfig {
     }
 
     pub fn platform_color(&self, platform: &str) -> Color {
+        // Precedence: operator override > chart palette > built-in default.
+        if let Some(c) = self.platform_overrides.get(platform) {
+            return *c;
+        }
+        if let Some(c) = crate::rank_chart::chart().platform_color(platform) {
+            // Platforms are drawn into the chart area, so keep the same
+            // terminal-safe (nearest xterm-256) rule as the defaults.
+            return terminal_safe(c);
+        }
         if let Some(c) = self.platforms.get(platform) {
             *c
         } else {
@@ -431,7 +453,8 @@ impl ColorConfig {
     }
 
     /// Resolve a platform's chart colour with the precedence
-    /// **operator override > module-provided colour > built-in default**.
+    /// **operator override > module-provided colour > chart palette > built-in
+    /// default**.
     ///
     /// `module_color` is the module's own hex string; empty or malformed values
     /// are ignored so they cannot accidentally override a sane default.
@@ -696,4 +719,5 @@ mod tests {
         assert_eq!(colors.status_color("building"), Color::Blue);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
 }

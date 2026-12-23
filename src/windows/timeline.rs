@@ -476,13 +476,13 @@ impl Window for TimelineWindow {
                 });
                 Some(Action::Noop)
             }
-            KeyCode::Char('d') => {
+            KeyCode::Char('d') | KeyCode::Right => {
                 self.showing_audit = true;
                 self.selected = 0;
                 self.scroll = 0;
                 Some(timeline_delete_audit_query())
             }
-            KeyCode::Char('l') => {
+            KeyCode::Char('l') | KeyCode::Char('h') | KeyCode::Char('a') | KeyCode::Left => {
                 self.showing_audit = false;
                 self.selected = 0;
                 self.scroll = 0;

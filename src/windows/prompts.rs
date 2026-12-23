@@ -1,6 +1,7 @@
 use std::time::Instant;
 
 use cockatiel_client::PromptKind;
+use cockatiel_client::proto::PromptFieldKind;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
@@ -149,7 +150,70 @@ impl PromptsWindow {
         }
 
         let mut answer: Vec<Line<'static>> = Vec::new();
-        if kind == PromptKind::Boolean {
+        if !p.fields.is_empty() {
+            answer.push(section_header("FORM", colors));
+            for (i, field) in p.fields.iter().enumerate() {
+                let focused = i == pending.form_focus;
+                let kind = PromptFieldKind::try_from(field.kind)
+                    .unwrap_or(PromptFieldKind::PromptFieldText);
+                let raw = pending.form_values.get(i).cloned().unwrap_or_default();
+                let shown = match kind {
+                    PromptFieldKind::PromptFieldSecret => {
+                        if raw.is_empty() {
+                            "(type secret)".to_string()
+                        } else {
+                            "•".repeat(raw.chars().count())
+                        }
+                    }
+                    PromptFieldKind::PromptFieldBoolean => {
+                        if raw == "true" {
+                            "[x] yes".to_string()
+                        } else {
+                            "[ ] no".to_string()
+                        }
+                    }
+                    PromptFieldKind::PromptFieldSelect => {
+                        if raw.is_empty() {
+                            "(choose)".to_string()
+                        } else {
+                            raw.clone()
+                        }
+                    }
+                    PromptFieldKind::PromptFieldText => {
+                        if raw.is_empty() {
+                            "(type here)".to_string()
+                        } else {
+                            raw.clone()
+                        }
+                    }
+                };
+                let marker = if focused { "> " } else { "  " };
+                let label = if field.label.is_empty() {
+                    field.key.clone()
+                } else {
+                    field.label.clone()
+                };
+                let required = if field.required { " *" } else { "" };
+                let value_style = if focused {
+                    Style::default()
+                        .fg(colors.primary)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    white
+                };
+                for line in wrap_text(
+                    &format!("{}{}: {}{}", marker, label, shown, required),
+                    wrap_w,
+                ) {
+                    answer.push(Line::from(Span::styled(line, value_style)));
+                }
+                if !field.help.is_empty() {
+                    for line in wrap_text(&format!("    {}", field.help), wrap_w) {
+                        answer.push(Line::from(Span::styled(line, dim)));
+                    }
+                }
+            }
+        } else if kind == PromptKind::Boolean {
             answer.push(section_header("ANSWER", colors));
             let yes_text = format!("[y] {}", yes);
             let no_text = format!("[n] {}", no);
@@ -467,11 +531,21 @@ impl Window for PromptsWindow {
             None
         };
         let selected_kind = idx.map(|i| prompts[i].prompt.kind());
+        let is_form = idx
+            .map(|i| !prompts[i].prompt.fields.is_empty())
+            .unwrap_or(false);
         let has_link = idx
             .map(|i| !prompts[i].prompt.link.is_empty())
             .unwrap_or(false);
         let short = area.height < 8;
-        let mut hint = match (selected_kind, short) {
+        let mut hint = if is_form {
+            if short {
+                "Tab/↑↓ field  enter  esc".to_string()
+            } else {
+                "Tab/↑↓ field  enter submit  esc cancel".to_string()
+            }
+        } else {
+            match (selected_kind, short) {
             (None, _) => "nav:[<|>]  double-esc: quit".to_string(),
             (Some(PromptKind::Boolean), false) => {
                 "y/n answer  esc deny  queue:[<|>]".to_string()
@@ -485,6 +559,7 @@ impl Window for PromptsWindow {
                 "type/paste (masked)  enter submit  esc cancel  queue:[<|>]".to_string()
             }
             (Some(PromptKind::Credential), true) => "type(masked)  enter  esc".to_string(),
+            }
         };
         if has_link {
             hint.push_str(if short {
@@ -590,6 +665,8 @@ mod tests {
             prompt,
             deadline: Instant::now() + Duration::from_secs(60),
             text_input: String::new(),
+            form_values: Vec::new(),
+            form_focus: 0,
         }
     }
 
@@ -817,6 +894,47 @@ mod tests {
         let text = screen(&buf);
         assert!(text.contains("ctrl+o open"), "{}", text);
         assert!(text.contains("ctrl+y copy"), "{}", text);
+    }
+
+    #[test]
+    fn form_prompt_renders_fields_masking_secrets_and_form_hint() {
+        use cockatiel_client::proto::PromptField;
+        let mut p = base("Configure module", PromptType::String);
+        p.fields = vec![
+            PromptField {
+                key: "api".into(),
+                label: "API key".into(),
+                kind: PromptFieldKind::PromptFieldSecret as i32,
+                required: true,
+                ..Default::default()
+            },
+            PromptField {
+                key: "enabled".into(),
+                label: "Enabled".into(),
+                kind: PromptFieldKind::PromptFieldBoolean as i32,
+                ..Default::default()
+            },
+            PromptField {
+                key: "mode".into(),
+                label: "Mode".into(),
+                kind: PromptFieldKind::PromptFieldSelect as i32,
+                options: vec!["a".into(), "b".into()],
+                ..Default::default()
+            },
+        ];
+        let mut pend = pending(p);
+        pend.form_values = vec!["supersecret".into(), "true".into(), "b".into()];
+        let mut win = PromptsWindow::new();
+        let buf = render(&mut win, &[pend], 80, 24);
+        let text = screen(&buf);
+        assert!(text.contains("FORM"), "{text}");
+        assert!(text.contains("API key"), "{text}");
+        assert!(!text.contains("supersecret"), "secret must be masked: {text}");
+        assert!(text.contains('•'), "{text}");
+        assert!(text.contains("[x] yes"), "{text}");
+        assert!(text.contains("Mode: b"), "{text}");
+        assert!(text.contains("enter submit"), "{text}");
+        assert!(text.contains("esc cancel"), "{text}");
     }
 
     #[test]

@@ -11,10 +11,10 @@ use ratatui::widgets::{Block, Borders, Paragraph, Widget};
 use crate::app::{PendingPrompt, Window};
 
 use crate::colors::ColorConfig;
-use crate::db::{AuthorityTier, GlobalStats, ModuleStatus};
+use crate::db::{AuthorityTier, GlobalStats, ModuleStatus, ProfileStatus};
 use crate::hotkeys::{Action, AdoptMode, HotkeyConfig};
 use crate::windows::module_columns::{
-    self, Align, Column, ColumnLayout, ColumnOverrides, COLUMN_COUNT,
+    self, Align, Column, ColumnLayout, ColumnOverrides, ProfileColumn,
 };
 
 /// The engine row's status badge for this frame, if any.
@@ -77,6 +77,7 @@ pub const ENGINE_ROW: usize = 1;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Group {
     Engine,
+    Control,
     Adapters,
     PreProcess,
     InProcess,
@@ -134,7 +135,8 @@ pub fn group_for_position(position: &str) -> Group {
 }
 
 /// The non-engine groups, in pipeline order.
-const PIPELINE_GROUPS: [Group; 4] = [
+const PIPELINE_GROUPS: [Group; 5] = [
+    Group::Control,
     Group::Adapters,
     Group::PreProcess,
     Group::InProcess,
@@ -196,7 +198,14 @@ pub fn grouped_rows(stats: &GlobalStats) -> Vec<GroupedRow> {
             .module_entries
             .iter()
             .enumerate()
-            .filter(|(_, m)| group_for_position(&m.position) == group)
+            .filter(|(_, m)| {
+                let effective = if m.is_control {
+                    Group::Control
+                } else {
+                    group_for_position(&m.position)
+                };
+                effective == group
+            })
             .map(|(i, _)| i)
             .collect();
         // Modules are listed ALPHABETICALLY by name within their stage, so the
@@ -214,6 +223,11 @@ pub fn grouped_rows(stats: &GlobalStats) -> Vec<GroupedRow> {
                 .cmp(&nb.to_ascii_lowercase())
                 .then_with(|| na.cmp(nb))
         });
+        // [CONTROL] only appears when control surfaces exist; unlike the
+        // pipeline stages, an empty control group adds no header.
+        if group == Group::Control && members.is_empty() {
+            continue;
+        }
         rows.push(GroupedRow {
             group,
             kind: EntryKind::Header,
@@ -276,6 +290,7 @@ fn grouped_selected_line(lines: &[GroupedLine], selected: usize) -> usize {
 fn header_label(group: Group) -> String {
     let name = match group {
         Group::Engine => "ENGINE",
+        Group::Control => "CONTROL",
         Group::Adapters => "ADAPTERS",
         Group::PreProcess => "PRE-PROCESS",
         Group::InProcess => "IN-PROCESS",
@@ -295,6 +310,41 @@ fn format_ms(avg_ms: Option<f32>) -> String {
         None => String::new(),
         Some(v) if v < 1.0 => "<1ms".to_string(),
         Some(v) => format!("{v:.1}ms"),
+    }
+}
+
+/// Compact elapsed time since a module was last contacted: `Ns`, `Nm`, `Nh`,
+/// `Nd`. Missing data (no tick yet, or the engine never reported the module)
+/// reads as `—`.
+fn format_last_contact(last_tick_ms: Option<i64>, last_seen_ms: Option<i64>) -> String {
+    let (Some(now), Some(seen)) = (last_tick_ms, last_seen_ms) else {
+        return "—".to_string();
+    };
+    let secs = (now - seen).max(0) / 1000;
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3_600 {
+        format!("{}m", secs / 60)
+    } else if secs < 86_400 {
+        format!("{}h", secs / 3_600)
+    } else {
+        format!("{}d", secs / 86_400)
+    }
+}
+
+/// The Last-contact cell for this frame. When the operator turned off
+/// `refresh_while_unfocused` and this window is not focused, the value is
+/// masked with `…`; the engine keeps ticking underneath either way.
+fn last_contact_cell(
+    refresh_while_unfocused: bool,
+    focused: bool,
+    last_tick_ms: Option<i64>,
+    last_seen_ms: Option<i64>,
+) -> String {
+    if !refresh_while_unfocused && !focused {
+        "…".to_string()
+    } else {
+        format_last_contact(last_tick_ms, last_seen_ms)
     }
 }
 
@@ -364,13 +414,23 @@ fn format_rank(min_rank: f32) -> String {
 /// colour. The thresholds are deliberately coarse — they mark the round-trip
 /// cost bands the operator cares about, not a subtle gradient.
 fn ms_color(avg_ms: Option<f32>) -> Color {
-    match avg_ms {
+    let fallback = match avg_ms {
         None => Color::DarkGray,
         Some(v) if v < 6.0 => Color::Blue,
         Some(v) if v < 15.0 => Color::Green,
         Some(v) if v < 100.0 => Color::Yellow,
         Some(_) => Color::Red,
-    }
+    };
+    let band = match avg_ms {
+        None => return fallback,
+        Some(v) if v < 6.0 => "fast",
+        Some(v) if v < 15.0 => "good",
+        Some(v) if v < 100.0 => "warn",
+        Some(_) => "slow",
+    };
+    crate::rank_chart::chart()
+        .time_color(band)
+        .unwrap_or(fallback)
 }
 
 /// The sum of the rolling averages of the modules in `group` — what the group
@@ -393,17 +453,106 @@ fn engine_total_ms(stats: &GlobalStats) -> f32 {
         + group_total_ms(stats, Group::PostProcess)
 }
 
+/// Parse a `#rrggbb` string into an RGB terminal colour, or `None` when the
+/// value is not exactly six hex digits.
+fn parse_hex_color(value: &str) -> Option<Color> {
+    let hex = value.strip_prefix('#')?;
+    if hex.len() != 6 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+    Some(Color::Rgb(r, g, b))
+}
+
+/// A freshly generated `#rrggbb` colour for a new profile, derived from a
+/// UUIDv7 so it does not need a separate RNG dependency.
+fn random_hex_color() -> String {
+    let bytes = uuid::Uuid::now_v7().into_bytes();
+    format!("#{:02x}{:02x}{:02x}", bytes[0], bytes[1], bytes[2])
+}
+
+/// One dynamic column per engine profile, in profile order. The label is the
+/// profile's abbreviation, falling back to the first three characters of its
+/// name.
+fn profile_columns(stats: &GlobalStats) -> Vec<Column> {
+    if !stats.profiles.is_empty() {
+        return stats
+            .profiles
+            .iter()
+            .map(|profile| {
+                let label = if profile.abbr.trim().is_empty() {
+                    profile.name.chars().take(3).collect()
+                } else {
+                    profile.abbr.clone()
+                };
+                Column::Profile(ProfileColumn {
+                    name: profile.name.clone(),
+                    label,
+                })
+            })
+            .collect();
+    }
+    // Fallback before `profile_list` lands: every `module_list` row carries the
+    // same `profile_styles` map (name -> {abbr, color}) for ALL profiles, so the
+    // per-profile columns still appear from that data.
+    let mut names: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for module in &stats.module_entries {
+        names.extend(module.profile_styles.keys().cloned());
+    }
+    if !stats.active_profile.is_empty() {
+        names.insert(stats.active_profile.clone());
+    }
+    let rank = |n: &str| match n {
+        "not_live" => 0usize,
+        "currently_live" => 1,
+        _ => 2,
+    };
+    let mut names: Vec<String> = names.into_iter().collect();
+    names.sort_by(|a, b| rank(a).cmp(&rank(b)).then(a.cmp(b)));
+    names
+        .into_iter()
+        .map(|name| {
+            let label = stats
+                .module_entries
+                .iter()
+                .find_map(|m| m.profile_styles.get(&name).map(|(a, _)| a.clone()))
+                .filter(|l| !l.trim().is_empty())
+                .unwrap_or_else(|| name.chars().take(3).collect());
+            Column::Profile(ProfileColumn { name, label })
+        })
+        .collect()
+}
+
+/// The full ordered column set for this frame: the operator's fixed-column
+/// order with one profile column per engine profile inserted right after RAM,
+/// their historical spot.
+fn ordered_columns(column_order: &[Column], stats: &GlobalStats) -> Vec<Column> {
+    let mut columns = column_order.to_vec();
+    let insert_at = columns
+        .iter()
+        .position(|c| c == &Column::Ram)
+        .map(|i| i + 1)
+        .unwrap_or(columns.len());
+    for (i, column) in profile_columns(stats).into_iter().enumerate() {
+        columns.insert(insert_at + i, column);
+    }
+    columns
+}
+
 /// The natural width of each module-table column for this frame, measured from
 /// every module row, the engine row and the group headers. Computing it once
 /// per frame keeps the columns from moving as the list scrolls.
 fn natural_column_widths(
     stats: &GlobalStats,
     prompts_waiting: &std::collections::HashSet<&str>,
-) -> [usize; COLUMN_COUNT] {
-    let mut natural = [0usize; COLUMN_COUNT];
+) -> HashMap<Column, usize> {
+    let mut natural: HashMap<Column, usize> = HashMap::new();
     let mut grow = |column: Column, text: &str| {
-        let i = column.index();
-        natural[i] = natural[i].max(module_columns::display_width(text));
+        let width = module_columns::display_width(text);
+        let entry = natural.entry(column).or_insert(0);
+        *entry = (*entry).max(width);
     };
 
     for module in &stats.module_entries {
@@ -419,12 +568,13 @@ fn natural_column_widths(
         grow(Column::Rank, &rank);
         let price = format_price(module.price);
         grow(Column::Cost, &price);
-        grow(Column::Autostart, if module.autostart { "A" } else { "" });
         grow(Column::LiveOnly, if module.live_only { "L" } else { "" });
         grow(Column::Semver, &module.version);
         grow(Column::Git, &module.git_commit);
         let ms = format_ms(module.avg_ms);
         grow(Column::Time, &ms);
+        let contact = format_last_contact(stats.last_tick_ms, stats.last_seen_for(&module.name));
+        grow(Column::LastContact, &contact);
         grow(Column::Ram, &format_ram(module.ram_bytes));
     }
 
@@ -447,6 +597,11 @@ fn natural_column_widths(
         grow(Column::Module, &name);
         let sum = format_ms(Some(group_total_ms(stats, group)));
         grow(Column::Time, &sum);
+    }
+
+    for column in profile_columns(stats) {
+        let width = module_columns::natural_width(column.clone(), ["●"]);
+        natural.insert(column, width);
     }
 
     natural
@@ -474,10 +629,17 @@ fn push_cell_at(
 /// Style a fitted SEMVER cell with subtle pastel major/minor/patch colours.
 /// Dots, padding and any overflow marker keep the base style.
 fn semver_spans(text: &str, base: Style) -> Vec<Span<'static>> {
+    let chart = crate::rank_chart::chart();
     let colours = [
-        Color::Rgb(255, 168, 168),
-        Color::Rgb(168, 230, 168),
-        Color::Rgb(168, 192, 255),
+        chart
+            .semver_color(0)
+            .unwrap_or(Color::Rgb(255, 168, 168)),
+        chart
+            .semver_color(1)
+            .unwrap_or(Color::Rgb(168, 230, 168)),
+        chart
+            .semver_color(2)
+            .unwrap_or(Color::Rgb(168, 192, 255)),
     ];
     let mut out = Vec::new();
     let mut buf = String::new();
@@ -538,13 +700,14 @@ fn authority_tag(authority: u32) -> &'static str {
 /// glance. The scale is 0=user, 1=sponsor, 2=mod, 3=admin, 4=owner; anything
 /// else falls back to the plain user grey.
 fn authority_color(authority: u32) -> Color {
-    match authority {
+    let tag = authority_tag(authority);
+    crate::rank_chart::chart().role_color(tag).unwrap_or(match authority {
         4 => Color::Red,
         3 => Color::Magenta,
         2 => Color::Blue,
         1 => Color::Green,
         _ => Color::DarkGray,
-    }
+    })
 }
 
 /// Clamp a stored selection into a list of `total` rows.
@@ -728,22 +891,22 @@ fn hint_labels(row: GroupedRow, engine_removed: bool) -> &'static [&'static str]
         // (`select`/`popout`/`users`). The pause toggle is global and is
         // appended by the caller. Offering start/stop/del on a header would
         // promise an action the press refuses (see `is_module_scoped`).
-        EntryKind::Header => &["select", "popout", "users"],
+        EntryKind::Header => &["profiles", "select", "popout", "users"],
         // The engine: open its own config, start/stop it, and — while there IS
         // one — restart or remove it. `select`/`popout`/`users` act on the
         // WINDOW, so they mean the same thing on every row. `start`/`stop` are
-        // the SAME keys the modules use (s/x): on the engine row the dispatcher
+        // the SAME keys the modules use (S/X): on the engine row the dispatcher
         // turns them into launch/kill of the engine process rather than of a
         // module. The rest — del/auto/copy/creds/clear/test — is module-only
         // and is refused on the engine row (see `is_module_scoped`), so
         // advertising it would promise an action the key press refuses.
-        EntryKind::Engine if engine_removed => &["edit", "select", "popout", "users"],
+        EntryKind::Engine if engine_removed => &["edit", "profiles", "select", "popout", "users"],
         EntryKind::Engine => &[
-            "edit", "start", "stop", "restart", "detach", "select", "popout", "users",
+            "edit", "start", "stop", "restart", "detach", "profiles", "select", "popout", "users",
         ],
         EntryKind::Module(_) => &[
             "start", "stop", "del", "cost", "rank", "auto", "live-only", "copy", "creds", "edit",
-            "clear", "test", "select", "popout", "users",
+            "clear", "test", "profiles", "select", "popout", "users",
         ],
     }
 }
@@ -809,6 +972,11 @@ const ENGINE_CONFIG_KEYS: &[EngineConfigKey] = &[
         key: "shutdown_on_request",
         reload: Reload::HotReload,
         why: "read live on every shutdown request, no restart needed",
+    },
+    EngineConfigKey {
+        key: "command_token",
+        reload: Reload::HotReload,
+        why: "read live via get_config on every ingest, command registration, standalone command and help",
     },
     EngineConfigKey {
         // `TcpListener::bind(format!("{}:{}", bind_ip, config.port))` runs once
@@ -955,7 +1123,7 @@ pub struct ModulesWindow {
 
     /// Column display order (reorderable via drag-and-drop).
 
-    pub column_order: [Column; COLUMN_COUNT],
+    pub column_order: Vec<Column>,
 
     /// The column being dragged by the header, plus the mouse column position.
 
@@ -990,12 +1158,147 @@ enum ModuleDialog {
         tiers: Vec<AuthorityTier>,
         selected: usize,
     },
+    /// `Shift+P`: manage module profiles. Carries a snapshot of the engine's
+    /// profiles (updated on the next poll) and every discovered module name.
+    Profiles {
+        profiles: Vec<ProfileStatus>,
+        active: String,
+        module_names: Vec<String>,
+        selected: usize,
+    },
+    /// Create or rename a profile: type a name, Enter submits.
+    ProfileName {
+        mode: ProfileNameMode,
+        input: String,
+        profiles: Vec<ProfileStatus>,
+        active: String,
+        module_names: Vec<String>,
+        selected: usize,
+    },
+    /// Edit a profile's display abbreviation and colour. `create` marks the
+    /// post-name step of the creator flow, whose save sends `profile_create`.
+    ProfileStyle {
+        profile: String,
+        abbr: String,
+        color: String,
+        focus: usize,
+        create: bool,
+        profiles: Vec<ProfileStatus>,
+        active: String,
+        module_names: Vec<String>,
+        selected: usize,
+    },
+    /// Confirm deleting a custom profile.
+    ProfileDelete {
+        profile: String,
+        profiles: Vec<ProfileStatus>,
+        active: String,
+        module_names: Vec<String>,
+        selected: usize,
+    },
+    /// Edit one profile's module membership: Space toggles, Enter saves.
+    ProfileMembership {
+        profile: String,
+        profiles: Vec<ProfileStatus>,
+        active: String,
+        module_names: Vec<String>,
+        checked: Vec<bool>,
+        selected: usize,
+    },
+    /// `Shift+M`: inspect the managed databases and clean up stats samples.
+    /// Carries the editable "older than N days" input and the two-step execute
+    /// confirmation flag.
+    Database { days_input: String, confirm: bool },
+    /// A plain informational popup (e.g. "adapters cannot be disabled"). Any key
+    /// dismisses it.
+    Notice { message: String },
+}
+
+/// Whether a [`ModuleDialog::ProfileName`] is creating a new profile or renaming
+/// an existing one.
+#[derive(Debug, Clone)]
+enum ProfileNameMode {
+    Create,
+    Rename(String),
+}
+
+/// The visible slice of a long list, centred on `selected` and clamped to
+/// `max` rows.
+fn visible_range(len: usize, selected: usize, max: usize) -> (usize, usize) {
+    if len <= max {
+        return (0, len);
+    }
+    let mut start = selected.saturating_sub(max / 2);
+    if start + max > len {
+        start = len - max;
+    }
+    (start, start + max)
 }
 
 /// Draw the modules window's modal dialog centered over `area`: the `A`
 /// autostart confirmation, the `C`/`R` cost/rank editors, or the `G`
 /// permissions popup. A no-op when `dialog` is `None`.
-fn render_dialog(dialog: &Option<ModuleDialog>, area: Rect, buf: &mut Buffer, colors: &ColorConfig) {
+/// Human-readable byte size (binary units).
+fn human_bytes(n: u64) -> String {
+    const UNITS: &[&str] = &["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut value = n as f32;
+    let mut unit = 0;
+    while value >= 1024.0 && unit + 1 < UNITS.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{} {}", n, UNITS[0])
+    } else {
+        format!("{:.1} {}", value, UNITS[unit])
+    }
+}
+
+/// A duration in milliseconds as a compact human string (e.g. `3d 4h`).
+fn human_duration_ms(ms: i64) -> String {
+    if ms <= 0 {
+        return "none".to_string();
+    }
+    let total_secs = (ms / 1000) as u64;
+    let days = total_secs / 86_400;
+    let hours = (total_secs % 86_400) / 3_600;
+    let mins = (total_secs % 3_600) / 60;
+    if days > 0 {
+        format!("{}d {}h", days, hours)
+    } else if hours > 0 {
+        format!("{}h {}m", hours, mins)
+    } else if mins > 0 {
+        format!("{}m", mins)
+    } else {
+        format!("{}s", total_secs)
+    }
+}
+
+/// An epoch-ms timestamp rendered as how long ago it was.
+fn human_age_ms(ts_ms: i64) -> String {
+    if ts_ms <= 0 {
+        return "none".to_string();
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let age = now.saturating_sub(ts_ms);
+    if age <= 0 {
+        "now".to_string()
+    } else {
+        format!("{} ago", human_duration_ms(age))
+    }
+}
+
+
+fn render_dialog(
+    dialog: &Option<ModuleDialog>,
+    area: Rect,
+    buf: &mut Buffer,
+    colors: &ColorConfig,
+    stats: &GlobalStats,
+) {
     let Some(dialog) = dialog else { return };
     let bold = Style::default().fg(Color::White).add_modifier(Modifier::BOLD);
     let (title, lines): (&str, Vec<(String, Style)>) = match dialog {
@@ -1101,6 +1404,263 @@ fn render_dialog(dialog: &Option<ModuleDialog>, area: Rect, buf: &mut Buffer, co
             ));
             (" permissions ", lines)
         }
+        ModuleDialog::Profiles {
+            profiles,
+            active,
+            selected,
+            ..
+        } => {
+            let mut lines = vec![
+                (format!(" Active profile: {active}"), bold),
+                (String::new(), Style::default()),
+            ];
+            if profiles.is_empty() {
+                lines.push((
+                    " No profiles reported yet.".to_string(),
+                    Style::default().fg(Color::Gray),
+                ));
+            }
+            let (start, end) = visible_range(profiles.len(), *selected, 10);
+            for (idx, profile) in profiles.iter().enumerate().take(end).skip(start) {
+                let cursor = if idx == *selected { ">" } else { " " };
+                let marker = if profile.name == *active { "*" } else { " " };
+                let kind = if profile.reserved { "reserved" } else { "custom" };
+                let abbr: String = if profile.abbr.is_empty() {
+                    profile.name.chars().take(3).collect()
+                } else {
+                    profile.abbr.clone()
+                };
+                let style = if idx == *selected {
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(
+                        parse_hex_color(&profile.color).unwrap_or(Color::White),
+                    )
+                };
+                lines.push((
+                    format!(
+                        " {cursor} {marker} {:<18} {:<4} {:<9} [{kind}] {} mod(s)",
+                        profile.name,
+                        abbr,
+                        profile.color,
+                        profile.modules.len()
+                    ),
+                    style,
+                ));
+            }
+            lines.push((String::new(), Style::default()));
+            lines.push((
+                " j/k select  enter activate (reserved=auto)  m members  n new  s style  r rename  d delete  a activate  esc close"
+                    .to_string(),
+                Style::default().fg(Color::DarkGray),
+            ));
+            (" profiles ", lines)
+        }
+        ModuleDialog::ProfileName { mode, input, .. } => {
+            let prompt = match mode {
+                ProfileNameMode::Create => " New profile name:".to_string(),
+                ProfileNameMode::Rename(from) => format!(" Rename {from} to:"),
+            };
+            (
+                " profile name ",
+                vec![
+                    (prompt, bold),
+                    (String::new(), Style::default()),
+                    (format!(" > {input}"), Style::default().fg(Color::White)),
+                    (String::new(), Style::default()),
+                    (
+                        " Enter to save   esc to cancel".to_string(),
+                        Style::default().fg(Color::DarkGray),
+                    ),
+                ],
+            )
+        }
+        ModuleDialog::ProfileStyle {
+            profile,
+            abbr,
+            color,
+            focus,
+            create,
+            ..
+        } => {
+            let title = if *create {
+                format!(" New profile {profile}:")
+            } else {
+                format!(" Style for {profile}:")
+            };
+            let field = |label: &str, value: &str, focused: bool| {
+                let cursor = if focused { ">" } else { " " };
+                (
+                    format!(" {cursor} {label:<6} {value}"),
+                    if focused {
+                        Style::default()
+                            .fg(Color::Cyan)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().fg(Color::White)
+                    },
+                )
+            };
+            let mut lines = vec![
+                (title, bold),
+                (String::new(), Style::default()),
+                field("abbr", abbr, *focus == 0),
+                field("color", color, *focus == 1),
+            ];
+            if let Some(swatch) = parse_hex_color(color) {
+                lines.push((
+                    format!("   preview {color}"),
+                    Style::default().fg(swatch),
+                ));
+            }
+            lines.push((String::new(), Style::default()));
+            lines.push((
+                " tab switch   enter save   esc cancel".to_string(),
+                Style::default().fg(Color::DarkGray),
+            ));
+            (" profile style ", lines)
+        }
+        ModuleDialog::ProfileDelete { profile, .. } => (
+            " delete profile ",
+            vec![
+                (format!(" Delete profile {profile}?"), bold),
+                (String::new(), Style::default()),
+                (
+                    " Its module membership is discarded.".to_string(),
+                    Style::default().fg(Color::Gray),
+                ),
+                (String::new(), Style::default()),
+                (
+                    " [y] delete    [n/esc] cancel".to_string(),
+                    Style::default().fg(Color::Cyan),
+                ),
+            ],
+        ),
+        ModuleDialog::ProfileMembership {
+            profile,
+            module_names,
+            checked,
+            selected,
+            ..
+        } => {
+            let mut lines = vec![
+                (format!(" Membership for {profile}:"), bold),
+                (String::new(), Style::default()),
+            ];
+            if module_names.is_empty() {
+                lines.push((
+                    " No modules discovered.".to_string(),
+                    Style::default().fg(Color::Gray),
+                ));
+            }
+            let (start, end) = visible_range(module_names.len(), *selected, 12);
+            for (idx, name) in module_names.iter().enumerate().take(end).skip(start) {
+                let cursor = if idx == *selected { ">" } else { " " };
+                let mark = if checked.get(idx).copied().unwrap_or(false) {
+                    "x"
+                } else {
+                    " "
+                };
+                let style = if idx == *selected {
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(Color::White)
+                };
+                lines.push((format!(" {cursor} [{mark}] {name}"), style));
+            }
+            lines.push((String::new(), Style::default()));
+            lines.push((
+                " Space toggle   enter save   esc cancel".to_string(),
+                Style::default().fg(Color::DarkGray),
+            ));
+            (" profile members ", lines)
+        }
+        ModuleDialog::Database { days_input, confirm } => {
+            let mut lines = vec![(String::new(), Style::default())];
+            if !stats.db_info_seen {
+                lines.push((
+                    " Loading database info...".to_string(),
+                    Style::default().fg(Color::Gray),
+                ));
+            } else if stats.db_targets.is_empty() {
+                lines.push((
+                    " No database targets reported.".to_string(),
+                    Style::default().fg(Color::Gray),
+                ));
+            }
+            for target in &stats.db_targets {
+                let exists = if target.exists { "exists" } else { "missing" };
+                lines.push((
+                    format!(
+                        " {:<9} {:<8} {:>9}  {}",
+                        target.label,
+                        exists,
+                        human_bytes(target.size_bytes),
+                        target.path
+                    ),
+                    Style::default().fg(if target.exists { Color::White } else { Color::Red }),
+                ));
+                if let Some(detail) = &target.detail {
+                    lines.push((
+                        format!(
+                            "           samples {}  metrics {}  oldest {}  newest {}  retention {}",
+                            detail.samples,
+                            detail.metrics,
+                            human_age_ms(detail.oldest_ms),
+                            human_age_ms(detail.newest_ms),
+                            human_duration_ms(detail.retention_ms),
+                        ),
+                        Style::default().fg(Color::DarkGray),
+                    ));
+                }
+            }
+            lines.push((String::new(), Style::default()));
+            lines.push((
+                format!(" stats cleanup: older than [{}] days", days_input),
+                bold,
+            ));
+            if let Some(preview) = &stats.db_preview {
+                lines.push((
+                    format!(
+                        " preview: {} sample(s) older than {} day(s)",
+                        preview.count, preview.older_than_days
+                    ),
+                    Style::default().fg(Color::Yellow),
+                ));
+            } else {
+                lines.push((
+                    " p preview   (timeline/archive are inspect-only)".to_string(),
+                    Style::default().fg(Color::Gray),
+                ));
+            }
+            if *confirm {
+                lines.push((
+                    " DELETE those samples now?  [y] confirm   [n/esc] cancel".to_string(),
+                    Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                ));
+            }
+            lines.push((String::new(), Style::default()));
+            lines.push((
+                " 0-9 edit days  backspace  p preview  e execute  r refresh  esc close".to_string(),
+                Style::default().fg(Color::DarkGray),
+            ));
+            (" database manager ", lines)
+        }
+        ModuleDialog::Notice { message } => (
+            " notice ",
+            vec![
+                (message.clone(), bold),
+                (String::new(), Style::default()),
+                (
+                    " press any key / esc to dismiss".to_string(),
+                    Style::default().fg(Color::DarkGray),
+                ),
+            ],
+        ),
     };
 
     let w = 66u16.min(area.width.saturating_sub(2)).max(24);
@@ -1560,7 +2120,7 @@ impl ModulesWindow {
             column_selected: None,
             collapsed: HashSet::new(),
             column_widths: HashMap::new(),
-            column_order: Column::ALL,
+            column_order: Column::fixed_all(),
             dragging_column: None,
             last_columns: None,
             header_rect: None,
@@ -1957,6 +2517,18 @@ fn row_label(row: &EditorRow) -> String {
     }
 }
 
+/// How a masked secret value is shown: non-selected rows stay fully censored,
+/// while the selected row reveals only the tail (up to 4 chars) so the operator
+/// can verify typed input without exposing the whole secret.
+fn secret_row_display(value: &str, selected: bool) -> String {
+    if !selected {
+        return "*****".to_string();
+    }
+    let chars: Vec<char> = value.chars().collect();
+    let tail: String = chars[chars.len().saturating_sub(4)..].iter().collect();
+    format!("*****{}", tail)
+}
+
 /// Draw one display line of an editor row.
 ///
 /// `line_no` is the value line to draw (`0` for the row's own line, `n` for a
@@ -2039,13 +2611,17 @@ fn render_editor_row(
             }
         }
     } else if masked {
-        // `.env` secrets: always censored.
+        // `.env` secrets: censored, with only the selected row's tail visible
+        // so the operator can confirm what they typed.
         spans.push(if !label.is_empty() {
             Span::styled(format!("{} : ", label), content_style)
         } else {
             Span::raw("")
         });
-        spans.push(Span::styled("*****", content_style));
+        spans.push(Span::styled(
+            Self::secret_row_display(&row.value, is_selected),
+            content_style,
+        ));
     } else {
         // `config.json`: a visible value, split across `line_no`.
         if !continuation && !label.is_empty() {
@@ -2592,7 +3168,7 @@ impl ModulesWindow {
             KeyCode::Char('k') | KeyCode::Char('w') | KeyCode::Up => {
                 b.selected = b.selected.saturating_sub(1);
             }
-            KeyCode::Backspace | KeyCode::Left | KeyCode::Char('a') => {
+            KeyCode::Backspace | KeyCode::Left | KeyCode::Char('h') | KeyCode::Char('a') => {
                 let parent = b.cwd.parent().map(|p| p.to_path_buf());
                 if let Some(parent) = parent {
                     b.cwd = parent;
@@ -2605,7 +3181,7 @@ impl ModulesWindow {
                 self.browser = None;
                 return Some(Action::Noop);
             }
-            KeyCode::Enter => {
+            KeyCode::Enter | KeyCode::Right | KeyCode::Char('d') => {
                 if let Some(entry) = b.entries.get(b.selected).cloned() {
                     match entry.kind {
                         BrowserKind::Parent => {
@@ -2668,7 +3244,7 @@ impl ModulesWindow {
         }
         // Hint line.
         if y < inner.y + inner.height {
-            let help = " j/k move \u{00b7} Enter open/select \u{00b7} Backspace up \u{00b7} Esc cancel ";
+            let help = " j/k move \u{00b7} Enter/l/d open \u{00b7} Backspace/h/a up \u{00b7} Esc cancel ";
             Line::from(Span::styled(help, Style::default().fg(Color::DarkGray)))
                 .render(Rect { x: inner.x, y, width: inner.width, height: 1 }, buf);
             y += 1;
@@ -2837,11 +3413,12 @@ impl ModulesWindow {
 /// Column-manipulation helpers: selection, resize, collapse and drag reorder.
 impl ModulesWindow {
     /// The visible columns in display order, from the last rendered layout (or
-    /// the full configured order before the first render).
-    fn visible_columns_in_order(&self) -> Vec<Column> {
+    /// the full configured order, with profile columns injected, before the
+    /// first render).
+    fn visible_columns_in_order(&self, stats: &GlobalStats) -> Vec<Column> {
         match &self.last_columns {
             Some(layout) => layout.columns().map(|(c, _, _)| c).collect(),
-            None => self.column_order.to_vec(),
+            None => ordered_columns(&self.column_order, stats),
         }
     }
 
@@ -2849,12 +3426,12 @@ impl ModulesWindow {
     /// manual width override. Shrinking clamps at the spec minimum (which folds
     /// in the header width), so a header can never be clipped away.
     fn resize_column(&mut self, column: Column, grow: bool) {
-        let min = module_columns::min_width(column);
+        let min = module_columns::min_width(column.clone());
         let current = self
             .column_widths
             .get(&column)
             .copied()
-            .or_else(|| self.last_columns.as_ref().map(|l| l.width(column)))
+            .or_else(|| self.last_columns.as_ref().map(|l| l.width(&column)))
             .unwrap_or(min);
         let next = if grow {
             current.saturating_add(1)
@@ -2866,7 +3443,7 @@ impl ModulesWindow {
 
     /// Collapse a column to a `*`, or restore it.
     fn toggle_collapse(&mut self, column: Column) {
-        if !self.collapsed.insert(column) {
+        if !self.collapsed.insert(column.clone()) {
             self.collapsed.remove(&column);
         }
     }
@@ -2884,27 +3461,27 @@ impl ModulesWindow {
 
     /// The drop target for an in-flight drag (the column under the mouse).
     fn drop_target_column(&self) -> Option<Column> {
-        let (_, mouse_x) = self.dragging_column?;
+        let (_, mouse_x) = self.dragging_column.clone()?;
         self.column_at(mouse_x)
     }
 
     /// Move `from` to `to`'s position in the display order, shifting the rest.
+    /// Only fixed columns are reorderable; a profile column is derived per
+    /// frame, so dragging one is ignored.
     fn reorder_columns(&mut self, from: Column, to: Column) {
-        let from_idx = match self.column_order.iter().position(|&c| c == from) {
-            Some(i) => i,
-            None => return,
-        };
-        let to_idx = match self.column_order.iter().position(|&c| c == to) {
-            Some(i) => i,
-            None => return,
-        };
-        let moved = self.column_order[from_idx];
-        if from_idx < to_idx {
-            self.column_order.copy_within(from_idx + 1..=to_idx, from_idx);
-        } else {
-            self.column_order.copy_within(to_idx..from_idx, to_idx + 1);
+        if matches!(from, Column::Profile(_)) || matches!(to, Column::Profile(_)) {
+            return;
         }
-        self.column_order[to_idx] = moved;
+        let from_idx = match self.column_order.iter().position(|c| c == &from) {
+            Some(i) => i,
+            None => return,
+        };
+        let to_idx = match self.column_order.iter().position(|c| c == &to) {
+            Some(i) => i,
+            None => return,
+        };
+        let moved = self.column_order.remove(from_idx);
+        self.column_order.insert(to_idx, moved);
     }
 }
 
@@ -2972,7 +3549,7 @@ impl Window for ModulesWindow {
                 }
             }
             MouseEventKind::Drag(MouseButton::Left) => {
-                if let Some((column, _)) = self.dragging_column {
+                if let Some((column, _)) = self.dragging_column.clone() {
                     self.dragging_column = Some((column, mouse.column));
                     return Some(Action::Noop);
                 }
@@ -3037,7 +3614,7 @@ impl Window for ModulesWindow {
         // Cannot be out of range: the clamp keeps `selected` inside the list
         // and the list always contains the engine header + engine row.
         let selected_row = rows[selected];
-        let mut hotkey_text = "nav:[j|k|w|s|arrows]".to_string();
+        let mut hotkey_text = "nav:[j|k|w|s|h|l|a|d|arrows]".to_string();
         hotkey_text.push(' ');
         // `edit` advertises `E` (see `EDIT_PRIMARY_KEY`); the other shifted
         // actions are advertised by the window map itself.
@@ -3076,13 +3653,13 @@ impl Window for ModulesWindow {
         // everything left of it. The strip is only drawn when the pane is wide
         // enough to leave at least one table cell beside it.
         let list_width = inner.width.saturating_sub(1);
+        let ordered = ordered_columns(&self.column_order, stats);
         let natural = natural_column_widths(stats, &prompts_waiting);
         let overrides = ColumnOverrides {
             collapsed: self.collapsed.clone(),
             widths: self.column_widths.clone(),
-            order: self.column_order,
         };
-        let columns = ColumnLayout::new(list_width as usize, natural, &overrides);
+        let columns = ColumnLayout::new(list_width as usize, ordered, &natural, &overrides);
         debug_assert!(columns.used() <= list_width as usize);
         // Remember the layout and the header's absolute rect so the mouse can
         // hit-test columns and drive drag-and-drop reordering next frame.
@@ -3108,11 +3685,11 @@ impl Window for ModulesWindow {
         }
         // While dragging a header, hint the drop target with an underline.
         if let Some(drop) = self.drop_target_column() {
-            if columns.is_visible(drop) {
+            if columns.is_visible(&drop) {
                 let text = if self.collapsed.contains(&drop) {
                     "*".to_string()
                 } else {
-                    columns.cell(drop, drop.header())
+                    columns.cell(&drop, drop.header())
                 };
                 Line::from(Span::styled(
                     text,
@@ -3122,9 +3699,9 @@ impl Window for ModulesWindow {
                 ))
                 .render(
                     Rect {
-                        x: inner.x + columns.x(drop) as u16,
+                        x: inner.x + columns.x(&drop) as u16,
                         y: inner.y,
-                        width: columns.width(drop) as u16,
+                        width: columns.width(&drop) as u16,
                         height: 1,
                     },
                     buf,
@@ -3132,12 +3709,12 @@ impl Window for ModulesWindow {
             }
         }
         // Highlight the focused column's header cell (column mode).
-        if let Some(sel) = self.column_selected {
-            if columns.is_visible(sel) {
+        if let Some(sel) = self.column_selected.clone() {
+            if columns.is_visible(&sel) {
                 let text = if self.collapsed.contains(&sel) {
                     "*".to_string()
                 } else {
-                    columns.cell(sel, sel.header())
+                    columns.cell(&sel, sel.header())
                 };
                 Line::from(Span::styled(
                     text,
@@ -3145,9 +3722,9 @@ impl Window for ModulesWindow {
                 ))
                 .render(
                     Rect {
-                        x: inner.x + columns.x(sel) as u16,
+                        x: inner.x + columns.x(&sel) as u16,
                         y: inner.y,
-                        width: columns.width(sel) as u16,
+                        width: columns.width(&sel) as u16,
                         height: 1,
                     },
                     buf,
@@ -3258,7 +3835,7 @@ impl Window for ModulesWindow {
                                 module_columns::fit(&header_name, name_width, Align::Left),
                                 header_style,
                             );
-                            if columns.is_visible(Column::Time) {
+                            if columns.is_visible(&Column::Time) {
                                 let time_style = if is_selected {
                                     row_style
                                 } else {
@@ -3267,9 +3844,9 @@ impl Window for ModulesWindow {
                                 push_cell_at(
                                     &mut spans,
                                     &mut cursor,
-                                    columns.x(Column::Time),
+                                    columns.x(&Column::Time),
                                     row_style,
-                                    columns.cell(Column::Time, &ms_text),
+                                    columns.cell(&Column::Time, &ms_text),
                                     time_style,
                                 );
                             }
@@ -3316,45 +3893,45 @@ impl Window for ModulesWindow {
                             // x so the engine row stays correct under any column
                             // reorder (`push_cell_at` only moves forward).
                             let mut cells: Vec<(usize, String, Style)> = Vec::new();
-                            if columns.is_visible(Column::Module) {
+                            if columns.is_visible(&Column::Module) {
                                 cells.push((
-                                    columns.x(Column::Module),
-                                    columns.cell(Column::Module, "cockatiel-engine"),
+                                    columns.x(&Column::Module),
+                                    columns.cell(&Column::Module, "cockatiel-engine"),
                                     row_style.fg(if is_selected { Color::Black } else { Color::White }),
                                 ));
                             }
-                            if columns.is_visible(Column::Status) {
+                            if columns.is_visible(&Column::Status) {
                                 cells.push((
-                                    columns.x(Column::Status),
-                                    columns.cell(Column::Status, status_text),
+                                    columns.x(&Column::Status),
+                                    columns.cell(&Column::Status, status_text),
                                     row_style.fg(if is_selected { Color::Black } else { engine_status_color }),
                                 ));
                             }
-                            if columns.is_visible(Column::Time) {
+                            if columns.is_visible(&Column::Time) {
                                 cells.push((
-                                    columns.x(Column::Time),
-                                    columns.cell(Column::Time, &total_text),
+                                    columns.x(&Column::Time),
+                                    columns.cell(&Column::Time, &total_text),
                                     row_style.fg(if is_selected { Color::Black } else { ms_color(Some(total_ms)) }),
                                 ));
                             }
-                            if columns.is_visible(Column::Ram) {
+                            if columns.is_visible(&Column::Ram) {
                                 cells.push((
-                                    columns.x(Column::Ram),
-                                    columns.cell(Column::Ram, &format_ram(stats.engine_ram_bytes)),
+                                    columns.x(&Column::Ram),
+                                    columns.cell(&Column::Ram, &format_ram(stats.engine_ram_bytes)),
                                     row_style.fg(if is_selected { Color::Black } else { ram_color(stats.engine_ram_bytes) }),
                                 ));
                             }
-                            if columns.is_visible(Column::Semver) {
+                            if columns.is_visible(&Column::Semver) {
                                 cells.push((
-                                    columns.x(Column::Semver),
-                                    columns.cell(Column::Semver, &stats.engine_version),
+                                    columns.x(&Column::Semver),
+                                    columns.cell(&Column::Semver, &stats.engine_version),
                                     row_style.fg(if is_selected { Color::Black } else { Color::DarkGray }),
                                 ));
                             }
-                            if columns.is_visible(Column::Git) {
+                            if columns.is_visible(&Column::Git) {
                                 cells.push((
-                                    columns.x(Column::Git),
-                                    columns.cell(Column::Git, &stats.engine_git_commit),
+                                    columns.x(&Column::Git),
+                                    columns.cell(&Column::Git, &stats.engine_git_commit),
                                     row_style.fg(if is_selected { Color::Black } else { Color::DarkGray }),
                                 ));
                             }
@@ -3365,7 +3942,7 @@ impl Window for ModulesWindow {
                             // doing its job) uses the stopped colour.
                             if let Some(badge) = badge {
                                 let (badge_x, badge_width) =
-                                    columns.span_between(Column::Ram, Column::Semver);
+                                    columns.span_between(&Column::Ram, &Column::Semver);
                                 if badge_width > 0 {
                                     let badge_color = if stats.blocked_reason.is_some() {
                                         Color::Red
@@ -3382,6 +3959,26 @@ impl Window for ModulesWindow {
                                 }
                             }
                             cells.sort_by_key(|(x, _, _)| *x);
+                            // Tint the focused column on the engine row too;
+                            // the selected row+column intersection gets a
+                            // distinct cell highlight.
+                            if let Some(sel) = self.column_selected.clone() {
+                                if columns.is_visible(&sel) {
+                                    let sx = columns.x(&sel);
+                                    for (x, _, style) in cells.iter_mut() {
+                                        if *x == sx {
+                                            if is_selected {
+                                                *style = Style::default()
+                                                    .fg(Color::Black)
+                                                    .bg(Color::Yellow)
+                                                    .add_modifier(Modifier::BOLD);
+                                            } else {
+                                                *style = style.add_modifier(Modifier::REVERSED);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                             let mut spans = Vec::new();
                             let mut cursor = 0usize;
                             for (x, text, style) in cells {
@@ -3418,8 +4015,8 @@ impl Window for ModulesWindow {
                             // instead of moving the columns after it.
                             let mut spans = Vec::new();
                             let mut cursor = 0usize;
-                            for (column, x, _) in columns.columns() {
-                                let (text, style) = match column {
+                            for (column, x, _col_w) in columns.columns() {
+                                let (text, mut style) = match &column {
                                     Column::Module => (
                                         module.name.clone(),
                                         row_style.fg(if is_selected {
@@ -3465,14 +4062,52 @@ impl Window for ModulesWindow {
                                             Color::DarkGray
                                         }),
                                     ),
-                                    Column::Autostart => (
-                                        if module.autostart { "A" } else { "" }.to_string(),
-                                        row_style.fg(if is_selected {
-                                            Color::Black
+                                    Column::Profile(pc) => {
+                                        // Adapters are always-on and can never be
+                                        // toggled in or out of a profile, so they
+                                        // show a dim `X` instead of a membership dot
+                                        // to signal they are not editable here.
+                                        if module.profile_locked {
+                                            (
+                                                "X".to_string(),
+                                                row_style.fg(if is_selected {
+                                                    Color::Black
+                                                } else {
+                                                    Color::DarkGray
+                                                }),
+                                            )
                                         } else {
-                                            Color::DarkGray
-                                        }),
-                                    ),
+                                            let member =
+                                                module.profiles.iter().any(|p| p == &pc.name);
+                                            let color = module
+                                                .profile_styles
+                                                .get(&pc.name)
+                                                .and_then(|(_, hex)| parse_hex_color(hex))
+                                                .unwrap_or(Color::Gray);
+                                            let mut cell_style =
+                                                row_style.fg(if is_selected {
+                                                    Color::Black
+                                                } else {
+                                                    color
+                                                });
+                                            // The active profile's dot is shown
+                                            // inverted (its colour becomes the
+                                            // background); inactive dots keep the
+                                            // plain coloured foreground.
+                                            if !is_selected && pc.name == stats.active_profile {
+                                                cell_style =
+                                                    cell_style.add_modifier(Modifier::REVERSED);
+                                            }
+                                            (
+                                                if member {
+                                                    "●".to_string()
+                                                } else {
+                                                    String::new()
+                                                },
+                                                cell_style,
+                                            )
+                                        }
+                                    }
                                     Column::LiveOnly => (
                                         if module.live_only { "L" } else { "" }.to_string(),
                                         row_style.fg(if is_selected {
@@ -3505,6 +4140,19 @@ impl Window for ModulesWindow {
                                             ms_color(module.avg_ms)
                                         }),
                                     ),
+                                    Column::LastContact => (
+                                        last_contact_cell(
+                                            stats.refresh_while_unfocused,
+                                            is_active,
+                                            stats.last_tick_ms,
+                                            stats.last_seen_for(&module.name),
+                                        ),
+                                        row_style.fg(if is_selected {
+                                            Color::Black
+                                        } else {
+                                            Color::DarkGray
+                                        }),
+                                    ),
                                     Column::Ram => (
                                         format_ram(module.ram_bytes),
                                         row_style.fg(if is_selected {
@@ -3514,11 +4162,24 @@ impl Window for ModulesWindow {
                                         }),
                                     ),
                                 };
+                                if self.column_selected.as_ref() == Some(&column) {
+                                    if is_selected {
+                                        // Selected row + selected column: the
+                                        // spreadsheet target cell, clearly
+                                        // distinct from both highlights.
+                                        style = Style::default()
+                                            .fg(Color::Black)
+                                            .bg(Color::Yellow)
+                                            .add_modifier(Modifier::BOLD);
+                                    } else {
+                                        style = style.add_modifier(Modifier::REVERSED);
+                                    }
+                                }
                                 if column == Column::Semver && !is_selected {
                                     if x > cursor {
                                         spans.push(Span::styled(" ".repeat(x - cursor), row_style));
                                     }
-                                    let fitted = columns.cell(column, &text);
+                                    let fitted = columns.cell(&column, &text);
                                     cursor = x + module_columns::display_width(&fitted);
                                     spans.extend(semver_spans(&fitted, style));
                                 } else {
@@ -3527,7 +4188,7 @@ impl Window for ModulesWindow {
                                         &mut cursor,
                                         x,
                                         row_style,
-                                        columns.cell(column, &text),
+                                        columns.cell(&column, &text),
                                         style,
                                     );
                                 }
@@ -3684,6 +4345,7 @@ impl Window for ModulesWindow {
                     break;
                 }
                 let errors = stats.platform_errors.get(*platform).copied().unwrap_or(0);
+                let rejected = stats.audit_rejections.get(*platform).copied().unwrap_or(0);
                 let platform_color = colors.platform_color(platform);
                 let status_color = if errors > 0 {
                     colors.status_color("crashed")
@@ -3697,6 +4359,11 @@ impl Window for ModulesWindow {
                     Span::styled(format!("  {} msgs", count), Style::default().fg(Color::DarkGray)),
                     if errors > 0 {
                         Span::styled(format!("  {} err", errors), Style::default().fg(Color::Red))
+                    } else {
+                        Span::raw("")
+                    },
+                    if rejected > 0 {
+                        Span::styled(format!("  {} rejected", rejected), Style::default().fg(Color::Yellow))
                     } else {
                         Span::raw("")
                     },
@@ -3714,7 +4381,7 @@ impl Window for ModulesWindow {
 
         // Modal dialog (autostart confirmation / cost / rank editors), drawn as
         // an overlay on top of the list.
-        render_dialog(&self.dialog, area, buf, colors);
+        render_dialog(&self.dialog, area, buf, colors, stats);
     }
 
     fn handle_key(&mut self, key: crossterm::event::KeyEvent, stats: &mut GlobalStats) -> Option<Action> {
@@ -3733,61 +4400,90 @@ impl Window for ModulesWindow {
 
         use crossterm::event::{KeyCode, KeyModifiers};
         // ── column mode ────────────────────────────────────────────────────
-        // Only available while the list is scrolled to the very top (the header
-        // row is the first content line). Left/Right or h/l select a column;
-        // Shift+Left/Right resize the selected column; Shift+H collapses it;
-        // Esc (or any other key) leaves column mode. Left/Right are NOT global
-        // bindings (`default_hotkeys` binds focus to Tab/BackTab only), so they
-        // reach this handler unclaimed.
-        if self.scroll == 0 {
-            let shift = key.modifiers.contains(KeyModifiers::SHIFT);
-            let visible = self.visible_columns_in_order();
+        // Spreadsheet-style: horizontal keys (Left/Right, h/l, a/d) select a
+        // column at ANY scroll position; row navigation (j/k/w/s, Up/Down)
+        // moves rows independently while the selected column stays as the
+        // target cell. Shift+Left/Right resize the selected column; Shift+H
+        // collapses it; Esc leaves column mode.
+        // Enter/Space on a profile column toggles the selected module's
+        // membership in THAT profile (web-browser-style checkbox), at any
+        // scroll, as long as column-select is currently on the profile column.
+        if matches!(key.code, KeyCode::Enter | KeyCode::Char(' ')) {
+            if let Some(Column::Profile(pc)) = &self.column_selected {
+                if let Some(module) = self.selected_module_name(stats) {
+                    let is_adapter = stats
+                        .module_entries
+                        .iter()
+                        .find(|m| m.name == module)
+                        .map(|m| m.profile_locked)
+                        .unwrap_or(false);
+                    if is_adapter {
+                        // Adapters track stream liveness and must run 24/7, so
+                        // they can never be toggled out of a profile.
+                        self.dialog = Some(ModuleDialog::Notice {
+                            message: "adapters are what dictate if you are live, therefore they can not be disabled."
+                                .to_string(),
+                        });
+                        return Some(Action::Noop);
+                    }
+                    return Some(Action::ToggleProfileMembership {
+                        profile: pc.name.clone(),
+                        module,
+                    });
+                }
+                return Some(Action::Noop);
+            }
+        }
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        let visible = self.visible_columns_in_order(stats);
+        match key.code {
+            KeyCode::Left | KeyCode::Char('h') | KeyCode::Char('a') if !shift => {
+                self.column_selected = match &self.column_selected {
+                    None => visible.last().cloned(),
+                    Some(c) => {
+                        let idx = visible.iter().position(|v| v == c);
+                        idx.and_then(|i| i.checked_sub(1).and_then(|i| visible.get(i)).cloned())
+                            .or_else(|| Some(c.clone()))
+                    }
+                };
+                return Some(Action::Noop);
+            }
+            KeyCode::Right | KeyCode::Char('l') | KeyCode::Char('d') if !shift => {
+                self.column_selected = match &self.column_selected {
+                    None => visible.first().cloned(),
+                    Some(c) => {
+                        let idx = visible.iter().position(|v| v == c);
+                        idx.and_then(|i| visible.get(i + 1).cloned())
+                            .or_else(|| Some(c.clone()))
+                    }
+                };
+                return Some(Action::Noop);
+            }
+            _ => {}
+        }
+        if let Some(sel) = self.column_selected.clone() {
             match key.code {
-                KeyCode::Left | KeyCode::Char('h') if !shift => {
-                    self.column_selected = match self.column_selected {
-                        None => visible.last().copied(),
-                        Some(c) => {
-                            let idx = visible.iter().position(|&v| v == c);
-                            idx.and_then(|i| visible.get(i.saturating_sub(1)).copied()).or(Some(c))
-                        }
-                    };
+                KeyCode::Left if shift => {
+                    self.resize_column(sel, false);
                     return Some(Action::Noop);
                 }
-                KeyCode::Right | KeyCode::Char('l') if !shift => {
-                    self.column_selected = match self.column_selected {
-                        None => visible.first().copied(),
-                        Some(c) => {
-                            let idx = visible.iter().position(|&v| v == c);
-                            idx.and_then(|i| visible.get(i + 1).copied()).or(Some(c))
-                        }
-                    };
+                KeyCode::Right if shift => {
+                    self.resize_column(sel, true);
+                    return Some(Action::Noop);
+                }
+                KeyCode::Char('H') | KeyCode::Char('h') if shift => {
+                    self.toggle_collapse(sel);
+                    return Some(Action::Noop);
+                }
+                // Esc explicitly leaves column mode at any scroll position.
+                // Every other key keeps the column highlighted and falls
+                // through to normal row navigation, so the selection is never
+                // silently dropped.
+                KeyCode::Esc => {
+                    self.column_selected = None;
                     return Some(Action::Noop);
                 }
                 _ => {}
-            }
-            if let Some(sel) = self.column_selected {
-                match key.code {
-                    KeyCode::Left if shift => {
-                        self.resize_column(sel, false);
-                        return Some(Action::Noop);
-                    }
-                    KeyCode::Right if shift => {
-                        self.resize_column(sel, true);
-                        return Some(Action::Noop);
-                    }
-                    KeyCode::Char('H') if shift => {
-                        self.toggle_collapse(sel);
-                        return Some(Action::Noop);
-                    }
-                    // Esc explicitly leaves column mode. Every other key keeps
-                    // the column highlighted and falls through to normal row
-                    // navigation, so the selection is never silently dropped.
-                    KeyCode::Esc => {
-                        self.column_selected = None;
-                        return Some(Action::Noop);
-                    }
-                    _ => {}
-                }
             }
         }
 
@@ -3915,6 +4611,84 @@ impl Window for ModulesWindow {
         use crossterm::event::KeyCode;
         let dialog = self.dialog.take()?;
         match dialog {
+            // Any key dismisses a plain notice (the dialog was already taken, so
+            // leaving it out closes it).
+            ModuleDialog::Database { days_input, confirm } => {
+                let parse_days = |s: &str| -> Option<u32> { s.parse::<u32>().ok().filter(|d| *d > 0) };
+                if confirm {
+                    return match key.code {
+                        KeyCode::Char('y') | KeyCode::Char('Y') => parse_days(&days_input)
+                            .map(Action::DbCleanup)
+                            .or(Some(Action::Noop)),
+                        KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => Some(Action::Noop),
+                        _ => {
+                            self.dialog = Some(ModuleDialog::Database {
+                                days_input,
+                                confirm: false,
+                            });
+                            Some(Action::Noop)
+                        }
+                    };
+                }
+                match key.code {
+                    KeyCode::Esc => Some(Action::Noop),
+                    KeyCode::Char('r') => {
+                        self.dialog = Some(ModuleDialog::Database {
+                            days_input,
+                            confirm: false,
+                        });
+                        Some(Action::DbManagerRefresh)
+                    }
+                    KeyCode::Char('p') => {
+                        let action = parse_days(&days_input)
+                            .map(Action::DbCleanupPreview)
+                            .unwrap_or(Action::Noop);
+                        self.dialog = Some(ModuleDialog::Database {
+                            days_input,
+                            confirm: false,
+                        });
+                        Some(action)
+                    }
+                    KeyCode::Char('e') => {
+                        if parse_days(&days_input).is_some() {
+                            self.dialog = Some(ModuleDialog::Database {
+                                days_input,
+                                confirm: true,
+                            });
+                        } else {
+                            self.dialog = Some(ModuleDialog::Database {
+                                days_input,
+                                confirm: false,
+                            });
+                        }
+                        Some(Action::Noop)
+                    }
+                    KeyCode::Char(c) if c.is_ascii_digit() && days_input.len() < 5 => {
+                        self.dialog = Some(ModuleDialog::Database {
+                            days_input: format!("{days_input}{c}"),
+                            confirm: false,
+                        });
+                        Some(Action::Noop)
+                    }
+                    KeyCode::Backspace => {
+                        let mut input = days_input;
+                        input.pop();
+                        self.dialog = Some(ModuleDialog::Database {
+                            days_input: input,
+                            confirm: false,
+                        });
+                        Some(Action::Noop)
+                    }
+                    _ => {
+                        self.dialog = Some(ModuleDialog::Database {
+                            days_input,
+                            confirm: false,
+                        });
+                        Some(Action::Noop)
+                    }
+                }
+            }
+            ModuleDialog::Notice { .. } => Some(Action::Noop),
             ModuleDialog::Autostart { module, enable } => match key.code {
                 KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => {
                     Some(Action::SetAutostart(module, enable))
@@ -4014,6 +4788,524 @@ impl Window for ModulesWindow {
                     Some(Action::Noop)
                 }
             },
+            ModuleDialog::Profiles {
+                profiles,
+                active,
+                module_names,
+                mut selected,
+            } => match key.code {
+                KeyCode::Esc => Some(Action::Noop),
+                KeyCode::Down | KeyCode::Char('j') => {
+                    if !profiles.is_empty() {
+                        selected = (selected + 1).min(profiles.len() - 1);
+                    }
+                    self.dialog = Some(ModuleDialog::Profiles {
+                        profiles,
+                        active,
+                        module_names,
+                        selected,
+                    });
+                    Some(Action::Noop)
+                }
+                KeyCode::Up | KeyCode::Char('k') | KeyCode::Char('w') => {
+                    selected = selected.saturating_sub(1);
+                    self.dialog = Some(ModuleDialog::Profiles {
+                        profiles,
+                        active,
+                        module_names,
+                        selected,
+                    });
+                    Some(Action::Noop)
+                }
+                KeyCode::Enter => match profiles.get(selected) {
+                    Some(profile) => {
+                        // Reserved profiles are auto-selected by stream
+                        // liveness; activating one returns to "auto".
+                        let target = if profile.reserved {
+                            "auto".to_string()
+                        } else {
+                            profile.name.clone()
+                        };
+                        Some(Action::SetProfileActive(target))
+                    }
+                    None => {
+                        self.dialog = Some(ModuleDialog::Profiles {
+                            profiles,
+                            active,
+                            module_names,
+                            selected,
+                        });
+                        Some(Action::Noop)
+                    }
+                },
+                KeyCode::Char('m') | KeyCode::Right => {
+                    let Some(profile) = profiles.get(selected) else {
+                        self.dialog = Some(ModuleDialog::Profiles {
+                            profiles,
+                            active,
+                            module_names,
+                            selected,
+                        });
+                        return Some(Action::Noop);
+                    };
+                    let checked = module_names
+                        .iter()
+                        .map(|name| profile.modules.contains(name))
+                        .collect();
+                    let name = profile.name.clone();
+                    self.dialog = Some(ModuleDialog::ProfileMembership {
+                        profile: name,
+                        profiles,
+                        active,
+                        module_names,
+                        checked,
+                        selected: 0,
+                    });
+                    Some(Action::Noop)
+                }
+                KeyCode::Char('n') => {
+                    self.dialog = Some(ModuleDialog::ProfileName {
+                        mode: ProfileNameMode::Create,
+                        input: String::new(),
+                        profiles,
+                        active,
+                        module_names,
+                        selected,
+                    });
+                    Some(Action::Noop)
+                }
+                KeyCode::Char('d') => {
+                    let Some(profile) = profiles.get(selected) else {
+                        self.dialog = Some(ModuleDialog::Profiles {
+                            profiles,
+                            active,
+                            module_names,
+                            selected,
+                        });
+                        return Some(Action::Noop);
+                    };
+                    if profile.reserved {
+                        self.dialog = Some(ModuleDialog::Profiles {
+                            profiles,
+                            active,
+                            module_names,
+                            selected,
+                        });
+                    } else {
+                        let name = profile.name.clone();
+                        self.dialog = Some(ModuleDialog::ProfileDelete {
+                            profile: name,
+                            profiles,
+                            active,
+                            module_names,
+                            selected,
+                        });
+                    }
+                    Some(Action::Noop)
+                }
+                KeyCode::Char('r') => {
+                    let Some(profile) = profiles.get(selected) else {
+                        self.dialog = Some(ModuleDialog::Profiles {
+                            profiles,
+                            active,
+                            module_names,
+                            selected,
+                        });
+                        return Some(Action::Noop);
+                    };
+                    if profile.reserved {
+                        self.dialog = Some(ModuleDialog::Profiles {
+                            profiles,
+                            active,
+                            module_names,
+                            selected,
+                        });
+                    } else {
+                        let name = profile.name.clone();
+                        self.dialog = Some(ModuleDialog::ProfileName {
+                            mode: ProfileNameMode::Rename(name),
+                            input: String::new(),
+                            profiles,
+                            active,
+                            module_names,
+                            selected,
+                        });
+                    }
+                    Some(Action::Noop)
+                }
+                KeyCode::Char('s') => {
+                    let Some(profile) = profiles.get(selected) else {
+                        self.dialog = Some(ModuleDialog::Profiles {
+                            profiles,
+                            active,
+                            module_names,
+                            selected,
+                        });
+                        return Some(Action::Noop);
+                    };
+                    let abbr: String = if profile.abbr.is_empty() {
+                        profile.name.chars().take(3).collect()
+                    } else {
+                        profile.abbr.clone()
+                    };
+                    self.dialog = Some(ModuleDialog::ProfileStyle {
+                        profile: profile.name.clone(),
+                        abbr,
+                        color: profile.color.clone(),
+                        focus: 0,
+                        create: false,
+                        profiles,
+                        active,
+                        module_names,
+                        selected,
+                    });
+                    Some(Action::Noop)
+                }
+                KeyCode::Char('a') | KeyCode::Char(' ') => {
+                    match profiles.get(selected) {
+                        Some(profile) => {
+                            let target = if profile.reserved {
+                                "auto".to_string()
+                            } else {
+                                profile.name.clone()
+                            };
+                            Some(Action::SetProfileActive(target))
+                        }
+                        None => {
+                            self.dialog = Some(ModuleDialog::Profiles {
+                                profiles,
+                                active,
+                                module_names,
+                                selected,
+                            });
+                            Some(Action::Noop)
+                        }
+                    }
+                }
+                _ => {
+                    self.dialog = Some(ModuleDialog::Profiles {
+                        profiles,
+                        active,
+                        module_names,
+                        selected,
+                    });
+                    Some(Action::Noop)
+                }
+            },
+            ModuleDialog::ProfileName {
+                mode,
+                mut input,
+                profiles,
+                active,
+                module_names,
+                selected,
+            } => match key.code {
+                KeyCode::Enter => {
+                    let name = input.trim().to_string();
+                    if name.is_empty() {
+                        self.dialog = Some(ModuleDialog::ProfileName {
+                            mode,
+                            input,
+                            profiles,
+                            active,
+                            module_names,
+                            selected,
+                        });
+                        return Some(Action::Noop);
+                    }
+                    match &mode {
+                        ProfileNameMode::Create => {
+                            let abbr: String = name.chars().take(3).collect();
+                            self.dialog = Some(ModuleDialog::ProfileStyle {
+                                profile: name,
+                                abbr,
+                                color: random_hex_color(),
+                                focus: 0,
+                                create: true,
+                                profiles,
+                                active,
+                                module_names,
+                                selected,
+                            });
+                            Some(Action::Noop)
+                        }
+                        ProfileNameMode::Rename(from) => {
+                            if name == *from {
+                                self.dialog = Some(ModuleDialog::Profiles {
+                                    profiles,
+                                    active,
+                                    module_names,
+                                    selected,
+                                });
+                                Some(Action::Noop)
+                            } else {
+                                Some(Action::RenameProfile(from.clone(), name))
+                            }
+                        }
+                    }
+                }
+                KeyCode::Esc => {
+                    self.dialog = Some(ModuleDialog::Profiles {
+                        profiles,
+                        active,
+                        module_names,
+                        selected,
+                    });
+                    Some(Action::Noop)
+                }
+                KeyCode::Backspace => {
+                    input.pop();
+                    self.dialog = Some(ModuleDialog::ProfileName {
+                        mode,
+                        input,
+                        profiles,
+                        active,
+                        module_names,
+                        selected,
+                    });
+                    Some(Action::Noop)
+                }
+                KeyCode::Char(c) if !c.is_control() && input.chars().count() < 32 => {
+                    input.push(c);
+                    self.dialog = Some(ModuleDialog::ProfileName {
+                        mode,
+                        input,
+                        profiles,
+                        active,
+                        module_names,
+                        selected,
+                    });
+                    Some(Action::Noop)
+                }
+                _ => {
+                    self.dialog = Some(ModuleDialog::ProfileName {
+                        mode,
+                        input,
+                        profiles,
+                        active,
+                        module_names,
+                        selected,
+                    });
+                    Some(Action::Noop)
+                }
+            },
+            ModuleDialog::ProfileStyle {
+                profile,
+                mut abbr,
+                mut color,
+                focus,
+                create,
+                profiles,
+                active,
+                module_names,
+                selected,
+            } => {
+                let mut reopen = |dialog: ModuleDialog| {
+                    self.dialog = Some(dialog);
+                    Some(Action::Noop)
+                };
+                match key.code {
+                    KeyCode::Esc => reopen(ModuleDialog::Profiles {
+                        profiles,
+                        active,
+                        module_names,
+                        selected,
+                    }),
+                    KeyCode::Tab | KeyCode::BackTab => reopen(ModuleDialog::ProfileStyle {
+                        profile,
+                        abbr,
+                        color,
+                        focus: (focus + 1) % 2,
+                        create,
+                        profiles,
+                        active,
+                        module_names,
+                        selected,
+                    }),
+                    KeyCode::Enter => {
+                        let abbr = abbr.trim().to_string();
+                        let color = color.trim().to_string();
+                        let valid = !abbr.is_empty()
+                            && (parse_hex_color(&color).is_some() || color.starts_with("rgb"));
+                        if !valid {
+                            reopen(ModuleDialog::ProfileStyle {
+                                profile,
+                                abbr,
+                                color,
+                                focus,
+                                create,
+                                profiles,
+                                active,
+                                module_names,
+                                selected,
+                            })
+                        } else if create {
+                            Some(Action::CreateProfile(profile, abbr, color))
+                        } else {
+                            Some(Action::SetProfileStyle(profile, abbr, color))
+                        }
+                    }
+                    KeyCode::Backspace => {
+                        if focus == 0 {
+                            abbr.pop();
+                        } else {
+                            color.pop();
+                        }
+                        reopen(ModuleDialog::ProfileStyle {
+                            profile,
+                            abbr,
+                            color,
+                            focus,
+                            create,
+                            profiles,
+                            active,
+                            module_names,
+                            selected,
+                        })
+                    }
+                    KeyCode::Char(c) if !c.is_control() => {
+                        if focus == 0 {
+                            abbr.push(c);
+                        } else {
+                            color.push(c);
+                        }
+                        reopen(ModuleDialog::ProfileStyle {
+                            profile,
+                            abbr,
+                            color,
+                            focus,
+                            create,
+                            profiles,
+                            active,
+                            module_names,
+                            selected,
+                        })
+                    }
+                    _ => reopen(ModuleDialog::ProfileStyle {
+                        profile,
+                        abbr,
+                        color,
+                        focus,
+                        create,
+                        profiles,
+                        active,
+                        module_names,
+                        selected,
+                    }),
+                }
+            }
+            ModuleDialog::ProfileDelete {
+                profile,
+                profiles,
+                active,
+                module_names,
+                selected,
+            } => match key.code {
+                KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => {
+                    Some(Action::DeleteProfile(profile))
+                }
+                KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
+                    self.dialog = Some(ModuleDialog::Profiles {
+                        profiles,
+                        active,
+                        module_names,
+                        selected,
+                    });
+                    Some(Action::Noop)
+                }
+                _ => {
+                    self.dialog = Some(ModuleDialog::ProfileDelete {
+                        profile,
+                        profiles,
+                        active,
+                        module_names,
+                        selected,
+                    });
+                    Some(Action::Noop)
+                }
+            },
+            ModuleDialog::ProfileMembership {
+                profile,
+                profiles,
+                active,
+                module_names,
+                mut checked,
+                mut selected,
+            } => match key.code {
+                KeyCode::Enter => {
+                    let modules = module_names
+                        .iter()
+                        .zip(checked.iter())
+                        .filter(|(_, on)| **on)
+                        .map(|(name, _)| name.clone())
+                        .collect();
+                    Some(Action::SetProfileModules(profile, modules))
+                }
+                KeyCode::Esc => {
+                    let list_selected = profiles
+                        .iter()
+                        .position(|p| p.name == profile)
+                        .unwrap_or(0);
+                    self.dialog = Some(ModuleDialog::Profiles {
+                        profiles,
+                        active,
+                        module_names,
+                        selected: list_selected,
+                    });
+                    Some(Action::Noop)
+                }
+                KeyCode::Char(' ') => {
+                    if let Some(on) = checked.get_mut(selected) {
+                        *on = !*on;
+                    }
+                    self.dialog = Some(ModuleDialog::ProfileMembership {
+                        profile,
+                        profiles,
+                        active,
+                        module_names,
+                        checked,
+                        selected,
+                    });
+                    Some(Action::Noop)
+                }
+                KeyCode::Down | KeyCode::Char('j') | KeyCode::Char('s') => {
+                    if !module_names.is_empty() {
+                        selected = (selected + 1).min(module_names.len() - 1);
+                    }
+                    self.dialog = Some(ModuleDialog::ProfileMembership {
+                        profile,
+                        profiles,
+                        active,
+                        module_names,
+                        checked,
+                        selected,
+                    });
+                    Some(Action::Noop)
+                }
+                KeyCode::Up | KeyCode::Char('k') | KeyCode::Char('w') => {
+                    selected = selected.saturating_sub(1);
+                    self.dialog = Some(ModuleDialog::ProfileMembership {
+                        profile,
+                        profiles,
+                        active,
+                        module_names,
+                        checked,
+                        selected,
+                    });
+                    Some(Action::Noop)
+                }
+                _ => {
+                    self.dialog = Some(ModuleDialog::ProfileMembership {
+                        profile,
+                        profiles,
+                        active,
+                        module_names,
+                        checked,
+                        selected,
+                    });
+                    Some(Action::Noop)
+                }
+            },
         }
     }
 
@@ -4053,6 +5345,31 @@ impl Window for ModulesWindow {
             module,
             tiers,
             selected,
+        });
+    }
+
+    fn open_profiles_dialog(
+        &mut self,
+        profiles: Vec<ProfileStatus>,
+        active: String,
+        module_names: Vec<String>,
+    ) {
+        let selected = profiles
+            .iter()
+            .position(|profile| profile.name == active)
+            .unwrap_or(0);
+        self.dialog = Some(ModuleDialog::Profiles {
+            profiles,
+            active,
+            module_names,
+            selected,
+        });
+    }
+
+    fn open_db_manager_dialog(&mut self) {
+        self.dialog = Some(ModuleDialog::Database {
+            days_input: "30".to_string(),
+            confirm: false,
         });
     }
 
@@ -4280,7 +5597,7 @@ mod tests {
     #[allow(unused_imports)]
     use super::ModulesWindow;
     use crate::app::{ConfigTarget, Window};
-    use crate::db::{GlobalStats, ModuleStatus};
+    use crate::db::{GlobalStats, ModuleStatus, ProfileStatus};
     use crate::hotkeys::default_hotkeys;
     use crate::windows::module_columns::{Column, ColumnLayout};
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -4321,6 +5638,13 @@ mod tests {
             avg_ms: None,
             ram_bytes: None,
             autostart: false,
+            profiles: Vec::new(),
+            profile_styles: Default::default(),
+            active_profile: "auto".to_string(),
+            in_active_profile: false,
+            is_adapter: false,
+            profile_locked: false,
+            is_control: false,
             live_only: false,
             building: false,
             version: String::new(),
@@ -4763,8 +6087,7 @@ SECRET=s3
         let stats = stats_with_modules(2);
         let screen = render(&mut w, &stats, 120, 30);
         for label in [
-            "MODULE", "STATUS", "TIME", "RAM", "AUTOSTART", "ROLE", "RANK", "COST", "SEMVER",
-            "GIT",
+            "MODULE", "STATUS", "TIME", "RAM", "ROLE", "RANK", "COST", "SEMVER", "GIT",
         ] {
             assert!(screen.contains(label), "missing column header {label:?}:\n{screen}");
         }
@@ -4810,14 +6133,40 @@ SECRET=s3
             .lines()
             .find(|l| l.contains("m0"))
             .expect("the module row");
-        let cell_at = |column: Column| -> String {
+        let cell_at = |column: &Column| -> String {
             row.chars()
                 .skip(1 + layout.x(column))
                 .take(layout.width(column))
                 .collect()
         };
-        assert!(cell_at(Column::Semver).trim().is_empty(), "{row:?}");
-        assert!(cell_at(Column::Git).trim().is_empty(), "{row:?}");
+        assert!(cell_at(&Column::Semver).trim().is_empty(), "{row:?}");
+        assert!(cell_at(&Column::Git).trim().is_empty(), "{row:?}");
+    }
+
+    #[test]
+    fn last_contact_formats_compact_elapsed_units_and_missing_values() {
+        let now = 100_000_000i64;
+        assert_eq!(super::format_last_contact(Some(now), Some(now)), "0s");
+        assert_eq!(super::format_last_contact(Some(now), Some(now - 42_000)), "42s");
+        assert_eq!(super::format_last_contact(Some(now), Some(now - 5 * 60_000)), "5m");
+        assert_eq!(super::format_last_contact(Some(now), Some(now - 3 * 3_600_000)), "3h");
+        assert_eq!(super::format_last_contact(Some(now), Some(now - 2 * 86_400_000)), "2d");
+        // A future timestamp clamps to zero rather than showing a negative.
+        assert_eq!(super::format_last_contact(Some(now), Some(now + 5_000)), "0s");
+        assert_eq!(super::format_last_contact(None, Some(now)), "—");
+        assert_eq!(super::format_last_contact(Some(now), None), "—");
+    }
+
+    #[test]
+    fn an_unfocused_window_masks_contact_only_when_refresh_is_disabled() {
+        let now = 100_000_000i64;
+        let seen = now - 5_000;
+        // Live when focused, regardless of the toggle.
+        assert_eq!(super::last_contact_cell(true, true, Some(now), Some(seen)), "5s");
+        assert_eq!(super::last_contact_cell(false, true, Some(now), Some(seen)), "5s");
+        // Unfocused: live only when the toggle is on.
+        assert_eq!(super::last_contact_cell(true, false, Some(now), Some(seen)), "5s");
+        assert_eq!(super::last_contact_cell(false, false, Some(now), Some(seen)), "…");
     }
 
     #[test]
@@ -4863,8 +6212,8 @@ SECRET=s3
                 .find(|l| l.contains(name))
                 .unwrap_or_else(|| panic!("row for {name:?} missing:\n{screen}"));
             row.chars()
-                .skip(1 + layout.x(Column::Ram))
-                .take(layout.width(Column::Ram))
+                .skip(1 + layout.x(&Column::Ram))
+                .take(layout.width(&Column::Ram))
                 .collect()
         };
         assert_eq!(cell("self").trim(), "512 MB");
@@ -4887,8 +6236,8 @@ SECRET=s3
                 .find(|l| l.contains("cockatiel-engine"))
                 .unwrap_or_else(|| panic!("engine row missing:\n{screen}"));
             row.chars()
-                .skip(1 + layout.x(Column::Ram))
-                .take(layout.width(Column::Ram))
+                .skip(1 + layout.x(&Column::Ram))
+                .take(layout.width(&Column::Ram))
                 .collect()
         };
         assert_eq!(cell(&stats).trim(), "300 MB");
@@ -4905,6 +6254,8 @@ SECRET=s3
                 ..Default::default()
             },
             text_input: String::new(),
+            form_values: Vec::new(),
+            form_focus: 0,
         }
     }
 
@@ -4922,8 +6273,8 @@ SECRET=s3
     /// The screen row whose MODULE cell is exactly `name`, avoiding false
     /// matches in headers and hint text.
     fn module_row_y(buf: &ratatui::buffer::Buffer, layout: &ColumnLayout, name: &str) -> u16 {
-        let start = 1 + layout.x(Column::Module);
-        let end = start + layout.width(Column::Module);
+        let start = 1 + layout.x(&Column::Module);
+        let end = start + layout.width(&Column::Module);
         (buf.area.y..buf.area.y + buf.area.height)
             .find(|&y| {
                 let cell: String = (start..end)
@@ -4944,7 +6295,8 @@ SECRET=s3
         let natural = super::natural_column_widths(stats, &waiting);
         ColumnLayout::new(
             width.saturating_sub(3) as usize,
-            natural,
+            super::ordered_columns(&super::Column::fixed_all(), stats),
+            &natural,
             &super::ColumnOverrides::default(),
         )
     }
@@ -4959,7 +6311,7 @@ SECRET=s3
         let prompts = [prompt_from("wait")];
         let (width, height) = (140u16, 40u16);
         let layout = layout_with_prompts(&stats, &prompts, width);
-        let gap_x = 1 + layout.x(Column::Status) - 1;
+        let gap_x = 1 + layout.x(&Column::Status) - 1;
 
         let on = super::tests::render_buffer_with_prompts(
             &mut ModulesWindow::new(),
@@ -4971,10 +6323,10 @@ SECRET=s3
         let wait_y = module_row_y(&on, &layout, "wait");
         let idle_y = module_row_y(&on, &layout, "idle");
         for x in [
-            1 + layout.x(Column::Module),
-            1 + layout.x(Column::Status),
+            1 + layout.x(&Column::Module),
+            1 + layout.x(&Column::Status),
             gap_x,
-            1 + layout.x(Column::Semver),
+            1 + layout.x(&Column::Semver),
         ] {
             assert_eq!(
                 bg_at(&on, x, wait_y),
@@ -4983,7 +6335,7 @@ SECRET=s3
             );
         }
         assert_ne!(
-            bg_at(&on, 1 + layout.x(Column::Module), idle_y),
+            bg_at(&on, 1 + layout.x(&Column::Module), idle_y),
             Color::DarkGray,
             "a non-waiting row must not blink"
         );
@@ -4995,7 +6347,7 @@ SECRET=s3
         let prompts = [prompt_from("wait")];
         let (width, height) = (140u16, 40u16);
         let layout = layout_with_prompts(&stats, &prompts, width);
-        let module_x = 1 + layout.x(Column::Module);
+        let module_x = 1 + layout.x(&Column::Module);
 
         let mut dark_stats = stats.clone();
         dark_stats.pause_flash_tick = crate::app::AppState::PROMPT_FLASH_TICKS;
@@ -5036,7 +6388,7 @@ SECRET=s3
         for name in ["a", "b"] {
             let y = module_row_y(&buf, &layout, name);
             assert_eq!(
-                bg_at(&buf, 1 + layout.x(Column::Module), y),
+                bg_at(&buf, 1 + layout.x(&Column::Module), y),
                 Color::DarkGray,
                 "{name} did not blink with the other waiting module"
             );
@@ -5049,7 +6401,7 @@ SECRET=s3
         let prompts = [prompt_from("wait")];
         let (width, height) = (140u16, 40u16);
         let layout = layout_with_prompts(&stats, &prompts, width);
-        let status_x = 1 + layout.x(Column::Status);
+        let status_x = 1 + layout.x(&Column::Status);
         let module_row = super::grouped_rows(&stats)
             .iter()
             .position(|r| r.kind == super::EntryKind::Module(0))
@@ -5069,7 +6421,7 @@ SECRET=s3
             );
             let y = row_y(&buf, "waiting for prompt");
             let mut checked = false;
-            for x in status_x..status_x + layout.width(Column::Status) {
+            for x in status_x..status_x + layout.width(&Column::Status) {
                 let cell = &buf[(x as u16, y)];
                 assert_eq!(cell.bg, Color::Cyan, "selection must survive the blink");
                 if cell.symbol() != " " {
@@ -5111,6 +6463,276 @@ SECRET=s3
 
     fn dialog_key(code: crossterm::event::KeyCode) -> crossterm::event::KeyEvent {
         crossterm::event::KeyEvent::new(code, crossterm::event::KeyModifiers::empty())
+    }
+
+    #[test]
+    fn profile_columns_fall_back_to_module_styles() {
+        let mut stats = stats_with_modules(1);
+        stats.profiles.clear();
+        stats.module_entries[0]
+            .profile_styles
+            .insert("gaming".to_string(), ("gam".to_string(), "#123456".to_string()));
+        stats.module_entries[0]
+            .profile_styles
+            .insert("not_live".to_string(), ("off".to_string(), "#1e3a8a".to_string()));
+        stats.active_profile = "not_live".to_string();
+        let columns = super::profile_columns(&stats);
+        let names: Vec<&str> = columns
+            .iter()
+            .filter_map(|c| match c {
+                Column::Profile(p) => Some(p.name.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(names.contains(&"gaming"), "fallback must include gaming");
+        assert!(names.contains(&"not_live"), "fallback must include not_live");
+        assert_eq!(names[0], "not_live", "reserved profile sorts first");
+    }
+
+    #[test]
+    fn each_profile_becomes_its_own_column_after_ram() {
+        let mut stats = stats_with_modules(1);
+        stats.profiles = vec![
+            profile("not_live", true, &["m0"]),
+            profile("gaming", false, &[]),
+        ];
+        let columns = super::ordered_columns(&Column::fixed_all(), &stats);
+        let ram = columns.iter().position(|c| c == &Column::Ram).unwrap();
+        assert_eq!(
+            columns[ram + 1],
+            Column::Profile(super::ProfileColumn {
+                name: "not_live".to_string(),
+                label: "not".to_string(),
+            })
+        );
+        assert_eq!(columns[ram + 2].header(), "gam");
+        assert_eq!(columns[ram + 3], Column::LiveOnly);
+    }
+
+    fn profile(name: &str, reserved: bool, modules: &[&str]) -> ProfileStatus {
+        ProfileStatus {
+            name: name.to_string(),
+            reserved,
+            abbr: name.chars().take(3).collect(),
+            color: "#888888".to_string(),
+            modules: modules.iter().map(|m| m.to_string()).collect(),
+        }
+    }
+
+    fn profile_actions() -> (Vec<ProfileStatus>, Vec<String>) {
+        (
+            vec![
+                profile("not_live", true, &["a"]),
+                profile("currently_live", true, &["a", "b"]),
+                profile("gaming", false, &["b"]),
+            ],
+            vec!["a".to_string(), "b".to_string(), "c".to_string()],
+        )
+    }
+
+    #[test]
+    fn profiles_dialog_activates_a_custom_profile_and_auto_for_reserved() {
+        use crate::hotkeys::Action;
+        use crossterm::event::KeyCode;
+        let mut w = ModulesWindow::new();
+        let (profiles, modules) = profile_actions();
+        w.open_profiles_dialog(profiles, "currently_live".to_string(), modules);
+        assert!(w.in_dialog());
+        // The active profile is selected on open; `a` then maps a reserved
+        // profile to "auto".
+        assert_eq!(
+            w.dialog_key(dialog_key(KeyCode::Char('a'))),
+            Some(Action::SetProfileActive("auto".to_string()))
+        );
+
+        // Move down to the custom profile and activate it by name.
+        let (profiles, modules) = profile_actions();
+        w.open_profiles_dialog(profiles, "currently_live".to_string(), modules);
+        w.dialog_key(dialog_key(KeyCode::Down));
+        assert_eq!(
+            w.dialog_key(dialog_key(KeyCode::Char('a'))),
+            Some(Action::SetProfileActive("gaming".to_string()))
+        );
+    }
+
+    #[test]
+    fn profiles_dialog_refuses_delete_and_rename_on_reserved_profiles() {
+        use crate::hotkeys::Action;
+        use crossterm::event::KeyCode;
+        let mut w = ModulesWindow::new();
+        let (profiles, modules) = profile_actions();
+        w.open_profiles_dialog(profiles, "not_live".to_string(), modules);
+        // Reserved: `d`/`r` keep the list open instead of opening a sub-dialog.
+        assert_eq!(w.dialog_key(dialog_key(KeyCode::Char('d'))), Some(Action::Noop));
+        assert!(w.in_dialog());
+        assert_eq!(w.dialog_key(dialog_key(KeyCode::Char('r'))), Some(Action::Noop));
+        assert!(w.in_dialog());
+
+        // A custom profile can be deleted.
+        let (profiles, modules) = profile_actions();
+        w.open_profiles_dialog(profiles, "not_live".to_string(), modules);
+        w.dialog_key(dialog_key(KeyCode::Down));
+        w.dialog_key(dialog_key(KeyCode::Down));
+        assert_eq!(
+            w.dialog_key(dialog_key(KeyCode::Char('d'))),
+            Some(Action::Noop)
+        );
+        assert_eq!(
+            w.dialog_key(dialog_key(KeyCode::Char('y'))),
+            Some(Action::DeleteProfile("gaming".to_string()))
+        );
+    }
+
+    #[test]
+    fn profiles_dialog_creates_a_profile_from_typed_input() {
+        use crate::hotkeys::Action;
+        use crossterm::event::KeyCode;
+        let mut w = ModulesWindow::new();
+        let (profiles, modules) = profile_actions();
+        w.open_profiles_dialog(profiles, "not_live".to_string(), modules);
+        w.dialog_key(dialog_key(KeyCode::Char('n')));
+        for c in "podcast".chars() {
+            w.dialog_key(dialog_key(KeyCode::Char(c)));
+        }
+        // Entering the name moves to the style step, prefilled with the
+        // name's first three letters and a generated colour.
+        assert_eq!(w.dialog_key(dialog_key(KeyCode::Enter)), Some(Action::Noop));
+        assert!(w.in_dialog());
+        match w.dialog_key(dialog_key(KeyCode::Enter)) {
+            Some(Action::CreateProfile(name, abbr, color)) => {
+                assert_eq!(name, "podcast");
+                assert_eq!(abbr, "pod");
+                assert_eq!(color.len(), 7);
+                assert!(color.starts_with('#'));
+            }
+            other => panic!("expected CreateProfile, got {other:?}"),
+        }
+
+        // An empty name does not submit.
+        let (profiles, modules) = profile_actions();
+        w.open_profiles_dialog(profiles, "not_live".to_string(), modules);
+        w.dialog_key(dialog_key(KeyCode::Char('n')));
+        assert_eq!(w.dialog_key(dialog_key(KeyCode::Enter)), Some(Action::Noop));
+        assert!(w.in_dialog());
+    }
+
+    #[test]
+    fn profiles_dialog_edits_style_for_the_selected_profile() {
+        use crate::hotkeys::Action;
+        use crossterm::event::KeyCode;
+        let mut w = ModulesWindow::new();
+        let (profiles, modules) = profile_actions();
+        w.open_profiles_dialog(profiles, "not_live".to_string(), modules);
+        w.dialog_key(dialog_key(KeyCode::Down));
+        w.dialog_key(dialog_key(KeyCode::Down));
+        // `s` opens the style editor prefilled with the selected profile.
+        assert_eq!(w.dialog_key(dialog_key(KeyCode::Char('s'))), Some(Action::Noop));
+        assert!(w.in_dialog());
+        assert_eq!(
+            w.dialog_key(dialog_key(KeyCode::Enter)),
+            Some(Action::SetProfileStyle(
+                "gaming".to_string(),
+                "gam".to_string(),
+                "#888888".to_string()
+            ))
+        );
+
+        // An invalid colour keeps the dialog open instead of submitting.
+        let (profiles, modules) = profile_actions();
+        w.open_profiles_dialog(profiles, "not_live".to_string(), modules);
+        w.dialog_key(dialog_key(KeyCode::Down));
+        w.dialog_key(dialog_key(KeyCode::Down));
+        w.dialog_key(dialog_key(KeyCode::Char('s')));
+        w.dialog_key(dialog_key(KeyCode::Tab));
+        for _ in 0..7 {
+            w.dialog_key(dialog_key(KeyCode::Backspace));
+        }
+        for c in "nope".chars() {
+            w.dialog_key(dialog_key(KeyCode::Char(c)));
+        }
+        assert_eq!(w.dialog_key(dialog_key(KeyCode::Enter)), Some(Action::Noop));
+        assert!(w.in_dialog());
+    }
+
+    #[test]
+    fn profile_membership_editor_toggles_and_saves() {
+        use crate::hotkeys::Action;
+        use crossterm::event::KeyCode;
+        let mut w = ModulesWindow::new();
+        let (profiles, modules) = profile_actions();
+        w.open_profiles_dialog(profiles, "not_live".to_string(), modules);
+        // Open the first (not_live) profile's membership: a is checked.
+        w.dialog_key(dialog_key(KeyCode::Char('m')));
+        // Toggle `a` off, move to `c` and toggle it on.
+        w.dialog_key(dialog_key(KeyCode::Char(' ')));
+        w.dialog_key(dialog_key(KeyCode::Down));
+        w.dialog_key(dialog_key(KeyCode::Down));
+        w.dialog_key(dialog_key(KeyCode::Char(' ')));
+        assert_eq!(
+            w.dialog_key(dialog_key(KeyCode::Enter)),
+            Some(Action::SetProfileModules(
+                "not_live".to_string(),
+                vec!["c".to_string()]
+            ))
+        );
+
+        // Esc returns to the list instead of closing.
+        let (profiles, modules) = profile_actions();
+        w.open_profiles_dialog(profiles, "not_live".to_string(), modules);
+        w.dialog_key(dialog_key(KeyCode::Char('m')));
+        assert_eq!(w.dialog_key(dialog_key(KeyCode::Esc)), Some(Action::Noop));
+        assert!(w.in_dialog());
+    }
+
+    #[test]
+    fn profiles_dialog_enter_activates_selected_profile_and_reserved_returns_auto() {
+        use crate::hotkeys::Action;
+        use crossterm::event::KeyCode;
+        let mut w = ModulesWindow::new();
+
+        // Reserved profile selected on open: Enter returns to "auto".
+        let (profiles, modules) = profile_actions();
+        w.open_profiles_dialog(profiles, "currently_live".to_string(), modules);
+        assert_eq!(
+            w.dialog_key(dialog_key(KeyCode::Enter)),
+            Some(Action::SetProfileActive("auto".to_string()))
+        );
+        assert!(!w.in_dialog(), "activation closes the dialog");
+
+        // Move down with j to the custom profile and activate with Enter.
+        let (profiles, modules) = profile_actions();
+        w.open_profiles_dialog(profiles, "currently_live".to_string(), modules);
+        w.dialog_key(dialog_key(KeyCode::Char('j')));
+        w.dialog_key(dialog_key(KeyCode::Char('j')));
+        assert_eq!(
+            w.dialog_key(dialog_key(KeyCode::Enter)),
+            Some(Action::SetProfileActive("gaming".to_string()))
+        );
+        assert!(!w.in_dialog(), "activation closes the dialog");
+
+        // Up/k goes back; reserved still maps to auto.
+        let (profiles, modules) = profile_actions();
+        w.open_profiles_dialog(profiles, "gaming".to_string(), modules);
+        w.dialog_key(dialog_key(KeyCode::Char('k')));
+        assert_eq!(
+            w.dialog_key(dialog_key(KeyCode::Enter)),
+            Some(Action::SetProfileActive("auto".to_string()))
+        );
+    }
+
+    #[test]
+    fn profiles_dialog_renders_reserved_and_custom_labels() {
+        let mut w = ModulesWindow::new();
+        let (profiles, modules) = profile_actions();
+        w.open_profiles_dialog(profiles, "currently_live".to_string(), modules);
+        let stats = stats_with_modules(1);
+        let screen = render(&mut w, &stats, 120, 30);
+        assert!(screen.contains(" profiles "), "title missing:\n{screen}");
+        assert!(screen.contains("[reserved]"), "reserved label missing:\n{screen}");
+        assert!(screen.contains("[custom]"), "custom label missing:\n{screen}");
+        assert!(screen.contains("gaming"));
+        assert!(screen.contains("enter activate"), "activate hint missing:\n{screen}");
+        assert!(screen.contains("m members"), "membership hint missing:\n{screen}");
     }
 
     #[test]
@@ -5628,12 +7250,22 @@ SECRET=s3
 
     #[test]
     fn semver_parts_use_pastel_colours_and_keep_padding() {
+        let chart = crate::rank_chart::chart();
         let spans = super::semver_spans("1.2.3   ", ratatui::style::Style::default());
         let text: String = spans.iter().map(|s| s.content.as_ref()).collect();
         assert_eq!(text, "1.2.3   ");
-        assert_eq!(spans[0].style.fg, Some(Color::Rgb(255, 168, 168)));
-        assert_eq!(spans[2].style.fg, Some(Color::Rgb(168, 230, 168)));
-        assert_eq!(spans[4].style.fg, Some(Color::Rgb(168, 192, 255)));
+        assert_eq!(
+            spans[0].style.fg,
+            Some(chart.semver_color(0).unwrap_or(Color::Rgb(255, 168, 168)))
+        );
+        assert_eq!(
+            spans[2].style.fg,
+            Some(chart.semver_color(1).unwrap_or(Color::Rgb(168, 230, 168)))
+        );
+        assert_eq!(
+            spans[4].style.fg,
+            Some(chart.semver_color(2).unwrap_or(Color::Rgb(168, 192, 255)))
+        );
     }
 
     #[test]
@@ -6139,6 +7771,32 @@ mod editor_scroll_tests {
         );
     }
 
+    #[test]
+    fn selected_secret_row_reveals_only_the_tail_and_unselected_stays_masked() {
+        assert_eq!(ModulesWindow::secret_row_display("sekret123", false), "*****");
+        assert_eq!(ModulesWindow::secret_row_display("sekret123", true), "*****t123");
+        assert_eq!(ModulesWindow::secret_row_display("1234", true), "*****1234");
+        assert_eq!(ModulesWindow::secret_row_display("", true), "*****");
+        assert_eq!(ModulesWindow::secret_row_display("ééééé", true), "*****éééé");
+    }
+
+    #[test]
+    fn render_reveals_selected_env_tail_but_not_unselected_secrets() {
+        use crate::app::Window;
+        use crate::db::GlobalStats;
+        let tmp = std::env::temp_dir().join(format!("cockatiel-secret-render-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join(".env"), "FIRST=alpha111\nSECOND=bravo222\n").unwrap();
+        let mut w = ModulesWindow::new();
+        w.start_config_editor(crate::app::ConfigTarget::Module, "test-mod", tmp.clone());
+        let screen = super::tests::render(&mut w, &GlobalStats::default(), 120, 40);
+        assert!(screen.contains("*****a111"), "selected first row should show its tail:\n{}", screen);
+        assert!(!screen.contains("alpha111"), "selected row must not leak the whole secret:\n{}", screen);
+        assert!(!screen.contains("bravo222"), "unselected secret must stay hidden:\n{}", screen);
+        assert!(!screen.contains("o222"), "unselected secret tail must stay hidden:\n{}", screen);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
     /// The validation rule per [`ValueKind`], plus that non-scalars are exempt.
     #[test]
     fn row_validation_error_accepts_valid_and_rejects_invalid() {
@@ -6275,7 +7933,8 @@ mod engine_row_tests {
         let natural = super::natural_column_widths(stats, &prompts);
         ColumnLayout::new(
             width.saturating_sub(3) as usize,
-            natural,
+            super::ordered_columns(&Column::fixed_all(), stats),
+            &natural,
             &super::ColumnOverrides::default(),
         )
     }
@@ -6284,7 +7943,7 @@ mod engine_row_tests {
     /// for the left border glyph's three UTF-8 bytes.
     fn ms_column_end(stats: &GlobalStats, width: u16) -> usize {
         let layout = layout_for(stats, width);
-        3 + layout.x(Column::Time) + layout.width(Column::Time)
+        3 + layout.x(&Column::Time) + layout.width(&Column::Time)
     }
     use crate::app::{ConfigTarget, Window};
     use crate::db::GlobalStats;
@@ -6469,9 +8128,10 @@ mod engine_row_tests {
     fn all_group_headers_share_the_same_indent() {
         // The status column is aligned, so headers sit at the same 2-space base
         // as the module rows — no extra indent on the pipeline stages.
-        for group in [Group::Engine, Group::Adapters, Group::PreProcess, Group::InProcess, Group::PostProcess] {
+        for group in [Group::Engine, Group::Control, Group::Adapters, Group::PreProcess, Group::InProcess, Group::PostProcess] {
             let name = match group {
                 Group::Engine => "ENGINE",
+                Group::Control => "CONTROL",
                 Group::Adapters => "ADAPTERS",
                 Group::PreProcess => "PRE-PROCESS",
                 Group::InProcess => "IN-PROCESS",
@@ -6884,11 +8544,11 @@ mod engine_row_tests {
         // ...and the bar offers nothing that goes nowhere.
         assert_eq!(
             bar_labels(&screen),
-            vec!["nav", "edit", "select", "popout", "users", "pause", "live"],
+            vec!["nav", "edit", "profiles", "select", "popout", "users", "pause", "live"],
             "the removed engine's bar must not offer restart/detach:\n{}",
             screen
         );
-        for gone in ["restart:[ctrl+r]", "detach:[X]"] {
+        for gone in ["restart:[ctrl+r]", "detach:[Z]"] {
             assert!(!screen.contains(gone), "{} must not be advertised:\n{}", gone, screen);
         }
         // `edit` is still there — it is the way back.
@@ -7056,14 +8716,14 @@ mod engine_row_tests {
         assert_eq!(
             bar_labels(&bar),
             vec![
-                "nav", "edit", "start", "stop", "restart", "detach", "select", "popout", "users",
+                "nav", "edit", "start", "stop", "restart", "detach", "profiles", "select", "popout", "users",
                 "pause", "live"
             ],
             "engine bar:\n{}",
             bar
         );
         // Spelled out, so a regression names the key that leaked back in.
-        for gone in ["del:[D]", "auto:[A]", "live-only:[L]", "copy:[y]", "clear:[b]", "test:[t]"] {
+        for gone in ["del:[D]", "auto:[A]", "live-only:[L]", "copy:[Y]", "clear:[B]", "test:[V]"] {
             assert!(
                 !bar.contains(gone),
                 "the engine row must not advertise {:?}:\n{}",
@@ -7074,9 +8734,9 @@ mod engine_row_tests {
         assert!(!bar.contains("creds:"), "the engine has no credentials form:\n{}", bar);
         // The engine-specific keys, named so the failure is legible.
         assert!(bar.contains("start:[S]"), "engine bar:\n{}", bar);
-        assert!(bar.contains("stop:[x]"), "engine bar:\n{}", bar);
+        assert!(bar.contains("stop:[X]"), "engine bar:\n{}", bar);
         assert!(bar.contains("restart:[ctrl+r]"), "engine bar:\n{}", bar);
-        assert!(bar.contains("detach:[X]"), "engine bar:\n{}", bar);
+        assert!(bar.contains("detach:[Z]"), "engine bar:\n{}", bar);
     }
 
     #[test]
@@ -7087,12 +8747,12 @@ mod engine_row_tests {
         // and [PRE-PROCESS] headers are skipped.
         w.handle_key(down(), &mut stats);
         assert!(w.selection_is_module(&stats));
-        let bar = super::tests::render_with(&mut w, &stats, 220, 20, &keymap());
+        let bar = super::tests::render_with(&mut w, &stats, 280, 20, &keymap());
         assert_eq!(
             bar_labels(&bar),
             vec![
                 "nav", "start", "stop", "del", "cost", "rank", "auto", "liveonly", "copy", "creds",
-                "edit", "clear", "test", "select", "popout", "users", "pause", "live"
+                "edit", "clear", "test", "profiles", "select", "popout", "users", "pause", "live"
             ],
             "module bar:\n{}",
             bar
@@ -7114,11 +8774,11 @@ mod engine_row_tests {
         let bar = super::tests::render_with(&mut w, &stats, 220, 20, &keymap());
         assert_eq!(
             bar_labels(&bar),
-            vec!["nav", "select", "popout", "users", "pause", "live"],
+            vec!["nav", "profiles", "select", "popout", "users", "pause", "live"],
             "a header names no module and no engine:\n{}",
             bar
         );
-        for gone in ["start:[S]", "del:[D]", "restart:[ctrl+r]", "detach:[X]", "edit:[E]"] {
+        for gone in ["start:[S]", "del:[D]", "restart:[ctrl+r]", "detach:[Z]", "edit:[E]"] {
             assert!(!bar.contains(gone), "a header must not advertise {:?}:\n{}", gone, bar);
         }
     }
@@ -7169,11 +8829,50 @@ mod engine_row_tests {
     }
 
     #[test]
+    fn enter_or_space_on_a_profile_column_toggles_that_profile() {
+        let mut w = super::ModulesWindow::new();
+        let mut stats = stats_with_modules(2);
+        w.select_module_name("m0", &stats);
+        w.scroll = 0;
+        w.column_selected = Some(Column::Profile(super::ProfileColumn {
+            name: "gaming".to_string(),
+            label: "gam".to_string(),
+        }));
+        let expected = Some(Action::ToggleProfileMembership {
+            profile: "gaming".to_string(),
+            module: "m0".to_string(),
+        });
+        let enter = w.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()), &mut stats);
+        assert_eq!(enter, expected, "Enter on a profile column toggles that profile");
+        // Works regardless of scroll position once a column is selected.
+        w.scroll = 5;
+        let space = w.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::empty()), &mut stats);
+        assert_eq!(
+            space, expected,
+            "Space toggles that profile even when the list is scrolled"
+        );
+    }
+
+    #[test]
+    fn enter_on_a_non_profile_column_falls_through() {
+        let mut w = super::ModulesWindow::new();
+        let mut stats = stats_with_modules(2);
+        w.select_module_name("m0", &stats);
+        w.scroll = 0;
+        w.column_selected = Some(Column::Status);
+        let enter = w.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()), &mut stats);
+        assert!(
+            !matches!(enter, Some(Action::ToggleProfileMembership { .. })),
+            "Enter on a fixed column must not toggle membership"
+        );
+    }
+
+    #[test]
     fn column_mode_selects_the_last_and_first_visible_columns() {
         let mut w = super::ModulesWindow::new();
         let mut stats = stats_with_modules(1);
         // Before any render there is no layout, so the fallback order is the
-        // configured `Column::ALL` order.
+        // configured fixed-column order (this stats set has no profiles).
         assert_eq!(w.column_selected, None);
         w.handle_key(left(), &mut stats);
         assert_eq!(w.column_selected, Some(Column::Git), "Left enters column mode at the last column");
@@ -7189,6 +8888,116 @@ mod engine_row_tests {
     }
 
     #[test]
+    fn locked_row_cannot_be_toggled_out_of_a_profile() {
+        let mut w = super::ModulesWindow::new();
+        let mut stats = super::tests::stats_with_modules(1);
+        stats.profiles = vec![crate::db::ProfileStatus {
+            name: "gaming".to_string(),
+            reserved: false,
+            abbr: "gam".to_string(),
+            color: "#888888".to_string(),
+            modules: Vec::new(),
+        }];
+        stats.module_entries[0].profile_locked = true;
+        w.select_module_name("m0", &stats);
+        w.column_selected = Some(Column::Profile(super::ProfileColumn {
+            name: "gaming".to_string(),
+            label: "gam".to_string(),
+        }));
+        let action = w.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()), &mut stats);
+        assert!(matches!(action, Some(Action::Noop)), "no toggle for locked modules");
+        assert!(
+            matches!(w.dialog, Some(super::ModuleDialog::Notice { .. })),
+            "a locked-module toggle attempt must open a notice popup"
+        );
+    }
+
+    #[test]
+    fn locked_rows_show_an_x_in_profile_columns() {
+        let mut w = super::ModulesWindow::new();
+        let mut stats = super::tests::stats_with_modules(1);
+        stats.profiles = vec![crate::db::ProfileStatus {
+            name: "gaming".to_string(),
+            reserved: false,
+            abbr: "gam".to_string(),
+            color: "#888888".to_string(),
+            modules: Vec::new(),
+        }];
+        stats.module_entries[0].profile_locked = true;
+        let buf = super::tests::render_buffer_with_prompts(&mut w, &stats, 160, 34, &[]);
+        assert!(
+            buf.content.iter().any(|c| c.symbol() == "X"),
+            "locked rows should show an X in profile columns"
+        );
+    }
+
+    #[test]
+    fn adapter_rows_are_toggleable_and_show_dots() {
+        let mut w = super::ModulesWindow::new();
+        let mut stats = super::tests::stats_with_modules(1);
+        stats.profiles = vec![crate::db::ProfileStatus {
+            name: "gaming".to_string(),
+            reserved: false,
+            abbr: "gam".to_string(),
+            color: "#888888".to_string(),
+            modules: Vec::new(),
+        }];
+        // Adapters are profile-managed again: not locked, no X.
+        stats.module_entries[0].is_adapter = true;
+        assert!(!stats.module_entries[0].profile_locked);
+        w.select_module_name("m0", &stats);
+        w.column_selected = Some(Column::Profile(super::ProfileColumn {
+            name: "gaming".to_string(),
+            label: "gam".to_string(),
+        }));
+        let action = w.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()), &mut stats);
+        assert_eq!(
+            action,
+            Some(Action::ToggleProfileMembership {
+                profile: "gaming".to_string(),
+                module: "m0".to_string()
+            }),
+            "adapters toggle membership like any other module"
+        );
+        // Not locked => a membership dot, not an X, in the profile cell.
+        stats.module_entries[0].profiles = vec!["gaming".to_string()];
+        let buf = super::tests::render_buffer_with_prompts(&mut w, &stats, 160, 34, &[]);
+        assert!(
+            buf.content.iter().any(|c| c.symbol() == "●"),
+            "adapter rows render a membership dot, not an X"
+        );
+    }
+
+    #[test]
+    fn column_selection_walks_into_profile_columns() {
+        let mut w = super::ModulesWindow::new();
+        let mut stats = stats_with_modules(1);
+        stats.profiles = vec![crate::db::ProfileStatus {
+            name: "gaming".to_string(),
+            reserved: false,
+            abbr: "gam".to_string(),
+            color: "#888888".to_string(),
+            modules: Vec::new(),
+        }];
+        w.handle_key(right(), &mut stats);
+        assert_eq!(w.column_selected, Some(Column::Module));
+        // Module -> Status -> Time -> LastContact -> RAM.
+        for _ in 0..4 {
+            w.handle_key(right(), &mut stats);
+        }
+        assert_eq!(w.column_selected, Some(Column::Ram));
+        w.handle_key(right(), &mut stats);
+        assert_eq!(
+            w.column_selected,
+            Some(Column::Profile(super::ProfileColumn {
+                name: "gaming".to_string(),
+                label: "gam".to_string(),
+            })),
+            "Right must step into the profile column after RAM"
+        );
+    }
+
+    #[test]
     fn h_and_l_select_columns_like_the_arrows() {
         let mut w = super::ModulesWindow::new();
         let mut stats = stats_with_modules(1);
@@ -7196,6 +9005,47 @@ mod engine_row_tests {
         assert_eq!(w.column_selected, Some(Column::Git));
         w.handle_key(key('l'), &mut stats);
         assert_eq!(w.column_selected, Some(Column::Git), "l at the last column holds position");
+    }
+
+    #[test]
+    fn wasd_hjkl_select_columns_at_non_zero_scroll() {
+        let mut w = super::ModulesWindow::new();
+        let mut stats = stats_with_modules(3);
+        w.scroll = 5;
+        // a/d and h/l all walk the column selection anywhere in the list.
+        w.handle_key(key('a'), &mut stats);
+        assert_eq!(w.column_selected, Some(Column::Git), "a selects the last column at scroll 5");
+        w.handle_key(key('h'), &mut stats);
+        assert_eq!(w.column_selected, Some(Column::Semver), "h walks left at scroll 5");
+        w.handle_key(key('d'), &mut stats);
+        assert_eq!(w.column_selected, Some(Column::Git), "d walks right at scroll 5");
+        w.handle_key(left(), &mut stats);
+        assert_eq!(w.column_selected, Some(Column::Semver), "Left works at scroll 5");
+        w.handle_key(right(), &mut stats);
+        assert_eq!(w.column_selected, Some(Column::Git), "Right works at scroll 5");
+
+        // Row navigation moves rows independently while the column stays put.
+        w.handle_key(down(), &mut stats);
+        let after_down = w.selected;
+        assert!(after_down > 0);
+        assert_eq!(w.column_selected, Some(Column::Git), "row nav preserves the target column");
+        w.handle_key(key('k'), &mut stats);
+        assert!(w.selected < after_down);
+        assert_eq!(w.column_selected, Some(Column::Git));
+
+        // Esc clears column mode regardless of scroll.
+        w.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::empty()), &mut stats);
+        assert_eq!(w.column_selected, None);
+
+        // Column resize and collapse also work at non-zero scroll once a
+        // column is selected.
+        w.scroll = 7;
+        w.handle_key(left(), &mut stats);
+        w.handle_key(shift_right(), &mut stats);
+        let min = crate::windows::module_columns::min_width(Column::Git);
+        assert_eq!(w.column_widths.get(&Column::Git), Some(&(min + 1)));
+        w.handle_key(shift_h(), &mut stats);
+        assert!(w.collapsed.contains(&Column::Git));
     }
 
     #[test]
@@ -7233,10 +9083,12 @@ mod engine_row_tests {
         w.reorder_columns(Column::Git, Column::Module);
         assert_eq!(w.column_order[0], Column::Git, "GIT must move to the front");
         assert_eq!(w.column_order[1], Column::Module, "MODULE shifts right");
-        // Every column is still present exactly once.
-        let mut order = w.column_order.to_vec();
-        order.sort_by_key(|c| c.index());
-        assert_eq!(order, Column::ALL.to_vec(), "reorder must not drop or duplicate columns");
+        // Every fixed column is still present exactly once.
+        let mut order = w.column_order.clone();
+        order.sort_by(|a, b| a.header().cmp(b.header()));
+        let mut expected = Column::fixed_all();
+        expected.sort_by(|a, b| a.header().cmp(b.header()));
+        assert_eq!(order, expected, "reorder must not drop or duplicate columns");
     }
 
     // ── Shift+arrows: moving a module through the pipeline ──────────────
@@ -7408,7 +9260,7 @@ mod engine_row_tests {
         // The status column: the left border `│` (3 UTF-8 bytes) plus the
         // layout's absolute offset for STATUS.
         let layout = layout_for(&stats, 120);
-        let status_at = 3 + layout.x(Column::Status);
+        let status_at = 3 + layout.x(&Column::Status);
         for needle in ["cockatiel-engine", "discord-adapter", "clip", "banned-words-manager"] {
             let line = screen
                 .lines()
@@ -7426,12 +9278,12 @@ mod engine_row_tests {
     }
 
     #[test]
-    fn the_ms_column_shows_rolling_averages_category_sums_and_autostart() {
+    fn the_ms_column_shows_rolling_averages_category_sums_and_profiles() {
         let mut w = super::ModulesWindow::new();
         let mut stats = stats_with(&[
             ("banned-words", "preprocess"),
             ("language-constrainer", "inprocess"),
-            ("reprimand", "inprocess"),
+            ("demerit", "inprocess"),
             ("twitch-adapter", "input"),
         ]);
         // Rolling averages (ms). banned-words is sub-ms; the two in-process
@@ -7439,17 +9291,26 @@ mod engine_row_tests {
         stats.module_entries.iter_mut().for_each(|m| match m.name.as_str() {
             "banned-words" => m.avg_ms = Some(0.4),
             "language-constrainer" => m.avg_ms = Some(7.3),
-            "reprimand" => m.avg_ms = Some(5.2),
+            "demerit" => m.avg_ms = Some(5.2),
             "twitch-adapter" => m.avg_ms = None,
             _ => {}
         });
-        // `A` is the autostart marker.
-        stats
+        // The profile column abbreviates the profile and marks membership.
+        stats.profiles = vec![crate::db::ProfileStatus {
+            name: "gaming".to_string(),
+            reserved: false,
+            abbr: "gam".to_string(),
+            color: "#888888".to_string(),
+            modules: vec!["language-constrainer".to_string()],
+        }];
+        let m = stats
             .module_entries
             .iter_mut()
             .find(|m| m.name == "language-constrainer")
-            .unwrap()
-            .autostart = true;
+            .unwrap();
+        m.profiles = vec!["gaming".to_string()];
+        m.active_profile = "gaming".to_string();
+        m.in_active_profile = true;
         let screen = super::tests::render(&mut w, &stats, 120, 30);
 
         let line = |needle: &str| {
@@ -7460,8 +9321,14 @@ mod engine_row_tests {
         };
         assert!(line("banned-words").contains("<1ms"), "sub-ms must render as <1ms");
         assert!(line("language-constrainer").contains("7.3ms"), "avg must render with one decimal");
-        assert!(line("language-constrainer").contains(" A "), "autostart marker must show after status");
-        assert!(!line("reprimand").contains(" A"), "non-autostart module must not show A");
+        assert!(
+            line("language-constrainer").contains('●'),
+            "the profile membership marker must show in its column"
+        );
+        assert!(
+            !line("demerit").contains('●'),
+            "a module without the profile must not show its marker"
+        );
         assert!(!line("twitch-adapter").contains("ms"), "no timing yet renders no ms");
         // Category sum: 7.3 + 5.2 = 12.5 on the in-process header.
         assert!(
@@ -7636,7 +9503,7 @@ mod engine_row_tests {
         let mut stats = stats_with(&[
             ("banned-words", "preprocess"),
             ("language-constrainer", "inprocess"),
-            ("reprimand", "inprocess"),
+            ("demerit", "inprocess"),
             ("tts-service", "postprocess"),
         ]);
         stats.engine_status = "connected".to_string();
@@ -7644,7 +9511,7 @@ mod engine_row_tests {
         stats.module_entries.iter_mut().for_each(|m| match m.name.as_str() {
             "banned-words" => m.avg_ms = Some(15.7),
             "language-constrainer" => m.avg_ms = Some(7.3),
-            "reprimand" => m.avg_ms = Some(5.2),
+            "demerit" => m.avg_ms = Some(5.2),
             "tts-service" => m.avg_ms = Some(4.5),
             _ => {}
         });
@@ -7715,15 +9582,17 @@ mod engine_row_tests {
     #[test]
     fn the_ms_color_bands_are_a_simple_if_else_tree() {
         use ratatui::style::Color;
+        let chart = crate::rank_chart::chart();
+        let band = |key: &str, fallback: Color| chart.time_color(key).unwrap_or(fallback);
         assert_eq!(ms_color(None), Color::DarkGray, "no timing is neutral");
-        assert_eq!(ms_color(Some(0.0)), Color::Blue, "<6ms is dark blue");
-        assert_eq!(ms_color(Some(5.9)), Color::Blue, "just under 6ms is still dark blue");
-        assert_eq!(ms_color(Some(6.0)), Color::Green, ">=6ms flips to dark green");
-        assert_eq!(ms_color(Some(14.9)), Color::Green, "just under 15ms is dark green");
-        assert_eq!(ms_color(Some(15.0)), Color::Yellow, ">=15ms flips to dark yellow");
-        assert_eq!(ms_color(Some(99.9)), Color::Yellow, "just under 100ms is dark yellow");
-        assert_eq!(ms_color(Some(100.0)), Color::Red, ">=100ms is dark red");
-        assert_eq!(ms_color(Some(1000.0)), Color::Red, "well over 100ms stays dark red");
+        assert_eq!(ms_color(Some(0.0)), band("fast", Color::Blue), "<6ms is fast");
+        assert_eq!(ms_color(Some(5.9)), band("fast", Color::Blue), "just under 6ms is still fast");
+        assert_eq!(ms_color(Some(6.0)), band("good", Color::Green), ">=6ms flips to good");
+        assert_eq!(ms_color(Some(14.9)), band("good", Color::Green), "just under 15ms is still good");
+        assert_eq!(ms_color(Some(15.0)), band("warn", Color::Yellow), ">=15ms flips to warn");
+        assert_eq!(ms_color(Some(99.9)), band("warn", Color::Yellow), "just under 100ms is still warn");
+        assert_eq!(ms_color(Some(100.0)), band("slow", Color::Red), ">=100ms is slow");
+        assert_eq!(ms_color(Some(1000.0)), band("slow", Color::Red), "well over 100ms stays slow");
     }
 
     // ── E: the engine's own config ───────────────────────────────────────
@@ -7926,6 +9795,7 @@ mod engine_row_tests {
                 "inprocessModules",
                 "postprocessModules",
                 "shutdown_on_request",
+                "command_token",
             ]
         );
     }
@@ -8084,10 +9954,10 @@ mod engine_row_tests {
         );
         let tier = crate::rank_chart::chart().name_for_rank(0.7).to_string();
         let rank_needle: String = if module_columns::display_width(&tier)
-            > layout.width(Column::Rank)
+            > layout.width(&Column::Rank)
         {
             tier.chars()
-                .take(layout.width(Column::Rank).saturating_sub(1))
+                .take(layout.width(&Column::Rank).saturating_sub(1))
                 .collect()
         } else {
             tier
@@ -8103,7 +9973,7 @@ mod engine_row_tests {
             "the RANK header and the tier value must start at the same x"
         );
         // Right-aligned values sit in exactly the cell their header sits in.
-        let cell_at = |line: &str, column: Column| -> String {
+        let cell_at = |line: &str, column: &Column| -> String {
             line.chars()
                 .skip(1 + layout.x(column))
                 .take(layout.width(column))
@@ -8112,8 +9982,8 @@ mod engine_row_tests {
         // The cost cell may be truncated at this width, so locate the row by
         // its status and assert the value still sits in the COST column.
         assert_eq!(
-            cell_at(status_row, Column::Cost),
-            layout.cell(Column::Cost, &format!("{}p", u32::MAX)),
+            cell_at(status_row, &Column::Cost),
+            layout.cell(&Column::Cost, &format!("{}p", u32::MAX)),
             "the COST value must be right-aligned in the COST column"
         );
         let time_row = screen
@@ -8121,8 +9991,8 @@ mod engine_row_tests {
             .find(|l| l.contains("<1ms"))
             .expect("the tiny average");
         assert_eq!(
-            cell_at(time_row, Column::Time),
-            layout.cell(Column::Time, "<1ms"),
+            cell_at(time_row, &Column::Time),
+            layout.cell(&Column::Time, "<1ms"),
             "the TIME value must be right-aligned in the TIME column"
         );
     }
@@ -8139,13 +10009,17 @@ mod engine_row_tests {
         let natural = super::natural_column_widths(&stats, &prompts);
         let layout = layout_for(&stats, width);
         assert_eq!(layout.used(), inner, "the table must fill the wide pane");
-        for column in Column::ALL {
-            assert!(layout.is_visible(column));
-            let floor = natural[column.index()].max(module_columns::min_width(column));
+        for column in Column::fixed_all() {
+            assert!(layout.is_visible(&column));
+            let floor = natural
+                .get(&column)
+                .copied()
+                .unwrap_or(0)
+                .max(module_columns::min_width(column.clone()));
             assert!(
-                layout.width(column) > floor,
+                layout.width(&column) > floor,
                 "{column:?} did not receive spare width ({} <= {floor})",
-                layout.width(column)
+                layout.width(&column)
             );
         }
         assert_eq!(
@@ -8170,7 +10044,7 @@ mod engine_row_tests {
         let width = 120u16;
         let layout = layout_for(&stats, width);
         assert!(
-            layout.width(Column::Module) >= module_columns::display_width(name),
+            layout.width(&Column::Module) >= module_columns::display_width(name),
             "the module column must fit the fullwidth name"
         );
         let screen = super::tests::render(&mut super::ModulesWindow::new(), &stats, width, 30);
@@ -8187,7 +10061,7 @@ mod engine_row_tests {
         );
         assert_eq!(
             cells_before(row, "connected"),
-            1 + layout.x(Column::Status),
+            1 + layout.x(&Column::Status),
             "status must start at the layout's cell offset after the border"
         );
     }
@@ -8390,5 +10264,84 @@ mod browser_tests {
         assert!(w.browser.is_none());
 
         let _ = std::fs::remove_dir_all(&t);
+    }
+
+    fn reversed_cells(buf: &ratatui::buffer::Buffer) -> usize {
+        buf.content
+            .iter()
+            .filter(|c| c.modifier.contains(ratatui::style::Modifier::REVERSED))
+            .count()
+    }
+
+    #[test]
+    fn focused_column_is_inverted() {
+        let mut w = ModulesWindow::new();
+        let stats = super::tests::stats_with_modules(2);
+        w.column_selected = Some(Column::Status);
+        let buf = super::tests::render_buffer_with_prompts(&mut w, &stats, 160, 34, &[]);
+        assert!(
+            reversed_cells(&buf) > 0,
+            "expected the focused column's cells to be inverted (REVERSED)"
+        );
+    }
+
+    #[test]
+    fn active_profile_column_is_inverted_without_column_mode() {
+        let mut w = ModulesWindow::new();
+        let mut stats = super::tests::stats_with_modules(2);
+        stats.profiles = vec![crate::db::ProfileStatus {
+            name: "not_live".to_string(),
+            reserved: true,
+            abbr: "off".to_string(),
+            color: "#1e3a8a".to_string(),
+            modules: vec!["m0".to_string()],
+        }];
+        stats.active_profile = "not_live".to_string();
+        let m = &mut stats.module_entries[0];
+        m.profiles = vec!["not_live".to_string()];
+        m.active_profile = "not_live".to_string();
+        m.profile_styles
+            .insert("not_live".to_string(), ("off".to_string(), "#1e3a8a".to_string()));
+        let buf = super::tests::render_buffer_with_prompts(&mut w, &stats, 160, 34, &[]);
+        let inverted_bullet = buf.content.iter().any(|c| {
+            c.symbol() == "●" && c.modifier.contains(ratatui::style::Modifier::REVERSED)
+        });
+        assert!(
+            inverted_bullet,
+            "the active profile's membership bullet should be inverted (REVERSED)"
+        );
+    }
+
+    #[test]
+    fn database_manager_previews_and_confirms_cleanup() {
+        let key = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::empty());
+        let mut w = ModulesWindow::new();
+        w.open_db_manager_dialog();
+        assert!(w.in_dialog());
+
+        // Default input is 30 days.
+        assert_eq!(
+            w.dialog_key(key('p')),
+            Some(crate::hotkeys::Action::DbCleanupPreview(30))
+        );
+        // Editing the day count: clear then type 7.
+        w.dialog_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::empty()));
+        w.dialog_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::empty()));
+        w.dialog_key(key('7'));
+        assert_eq!(
+            w.dialog_key(key('r')),
+            Some(crate::hotkeys::Action::DbManagerRefresh)
+        );
+        // `e` only arms the confirmation; `y` executes.
+        assert_eq!(
+            w.dialog_key(key('e')),
+            Some(crate::hotkeys::Action::Noop)
+        );
+        assert!(w.in_dialog(), "confirmation keeps the dialog open");
+        assert_eq!(
+            w.dialog_key(key('y')),
+            Some(crate::hotkeys::Action::DbCleanup(7))
+        );
+        assert!(!w.in_dialog(), "executing closes the dialog");
     }
 }

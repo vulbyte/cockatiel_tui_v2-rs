@@ -44,6 +44,7 @@ pub enum ViewType {
     Logs,
     ModuleManager,
     EngineGraph,
+    Metrics,
     Prompts,
     TopUsers,
     StreamManager,
@@ -59,6 +60,7 @@ impl ViewType {
             ViewType::Logs,
             ViewType::ModuleManager,
             ViewType::EngineGraph,
+            ViewType::Metrics,
             ViewType::Prompts,
             ViewType::TopUsers,
             ViewType::StreamManager,
@@ -83,6 +85,7 @@ impl ViewType {
             ViewType::Logs => "logs",
             ViewType::ModuleManager => "module_manager",
             ViewType::EngineGraph => "engine_graph",
+            ViewType::Metrics => "metrics",
             ViewType::Prompts => "prompts",
             ViewType::TopUsers => "top_users",
             ViewType::StreamManager => "stream_manager",
@@ -103,6 +106,7 @@ impl ViewType {
             ViewType::Logs => WindowId::Log,
             ViewType::ModuleManager => WindowId::Modules,
             ViewType::EngineGraph => WindowId::Chart,
+            ViewType::Metrics => WindowId::Metrics,
             ViewType::Prompts => WindowId::Prompts,
             ViewType::TopUsers => WindowId::Users,
             ViewType::StreamManager => WindowId::StreamManager,
@@ -323,6 +327,57 @@ pub fn single_tree(view: ViewType) -> LayoutTree {
     }
 }
 
+/// The named whole-window layout presets offered by the "layouts" picker (web UI
+/// and TUI share this list). Index 0 is the shipped 5-pane default.
+pub fn preset_names() -> &'static [&'static str] {
+    &[
+        "default (5-pane)",
+        "focus (1-pane)",
+        "two columns",
+        "triptych",
+        "chat + control",
+    ]
+}
+
+/// Build preset layout `idx`, or `None` for an out-of-range index. Focus is set
+/// to a valid leaf path so navigation starts somewhere sensible.
+pub fn preset_tree(idx: usize) -> Option<LayoutTree> {
+    use ViewType::*;
+    let tree = match idx {
+        0 => default_tree(),
+        1 => single_tree(Logs),
+        2 => {
+            let left = split(Axis::Vertical, 0.5, leaf("logs", Logs), leaf("prompts", Prompts));
+            LayoutTree {
+                root: split(Axis::Horizontal, 0.5, left, leaf("modules", ModuleManager)),
+                focus: vec![0, 0],
+                dragging: None,
+                drag_start: None,
+            }
+        }
+        3 => {
+            let right = split(Axis::Horizontal, 0.5, leaf("graph", EngineGraph), leaf("logs2", Logs));
+            LayoutTree {
+                root: split(Axis::Horizontal, 0.25, leaf("modules2", ModuleManager), right),
+                focus: vec![0],
+                dragging: None,
+                drag_start: None,
+            }
+        }
+        4 => {
+            let right = split(Axis::Vertical, 0.5, leaf("modules3", ModuleManager), leaf("prompts2", Prompts));
+            LayoutTree {
+                root: split(Axis::Horizontal, 0.65, leaf("graph2", EngineGraph), right),
+                focus: vec![0],
+                dragging: None,
+                drag_start: None,
+            }
+        }
+        _ => return None,
+    };
+    Some(tree)
+}
+
 /// Build a tree with a single leaf hosting an already-constructed window.
 pub fn tree_with_window(view: ViewType, window: Box<dyn Window>) -> LayoutTree {
     LayoutTree {
@@ -367,14 +422,15 @@ pub fn make_window(view: ViewType) -> Box<dyn Window> {
         return m.make_surface();
     }
     use crate::windows::{
-        AuditWindow, ChartWindow, LogWindow, LogoWindow, ModulesWindow, PromptsWindow,
-        StreamManagerWindow, TimelineWindow, UserManagementWindow, UsersWindow,
+        AuditWindow, ChartWindow, LogWindow, LogoWindow, MetricsWindow, ModulesWindow,
+        PromptsWindow, StreamManagerWindow, TimelineWindow, UserManagementWindow, UsersWindow,
     };
     match view {
         ViewType::CockatielInfo => Box::new(LogoWindow),
         ViewType::Logs => Box::new(LogWindow::new()),
         ViewType::ModuleManager => Box::new(ModulesWindow::new()),
         ViewType::EngineGraph => Box::new(ChartWindow::new()),
+        ViewType::Metrics => Box::new(MetricsWindow::new()),
         ViewType::Prompts => Box::new(PromptsWindow::new()),
         ViewType::TopUsers => Box::new(UsersWindow::new()),
         ViewType::StreamManager => Box::new(StreamManagerWindow::new()),
@@ -1143,6 +1199,19 @@ mod tests {
         assert_eq!(leaves.len(), 5);
         let names: Vec<&str> = leaves.iter().map(|(_, v)| v.name()).collect();
         assert_eq!(names, vec!["cockatiel_info", "logs", "module_manager", "engine_graph", "prompts"]);
+    }
+
+    #[test]
+    fn every_preset_builds_with_a_valid_focus_path() {
+        for (i, _name) in preset_names().iter().enumerate() {
+            let t = preset_tree(i).expect("preset builds");
+            // Focus must resolve to a real leaf (leaf_order is non-empty and
+            // focused_view returns a sane view).
+            assert!(!t.leaf_order().is_empty(), "preset {i} has no leaves");
+            let _ = t.focused_view();
+            let _ = t.focused_id();
+        }
+        assert!(preset_tree(preset_names().len()).is_none());
     }
 
     #[test]

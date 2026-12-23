@@ -12,8 +12,8 @@ use crate::hotkeys::{Action, HotkeyConfig};
 
 /// The detached "user management" window: a fuzzy search bar at the top, a
 /// scrollable list of every user in the middle, and hotkey hints at the bottom.
-/// Selecting a user (Enter) opens a modal action menu for reprimands,
-/// commendations and manual score adjustments.
+/// Selecting a user (Enter) opens a modal action menu for demerits,
+/// merits and manual score adjustments.
 ///
 /// The list source is the polled `userdb_list_users` result (`stats.users`),
 /// which the engine already sorts by score DESC.
@@ -329,11 +329,11 @@ impl LinkConfirmState {
     }
 }
 
-/// Which rating a reprimand/commendation action applies.
+/// Which rating a demerit/merit action applies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RateKind {
-    Reprimand,
-    Commend,
+    Demerit,
+    Merit,
 }
 
 impl UserManagementWindow {
@@ -372,6 +372,9 @@ impl UserManagementWindow {
     }
 
     fn rank_color(tier: &str) -> Color {
+        if let Some(c) = crate::rank_chart::chart().role_color(tier) {
+            return c;
+        }
         match tier {
             "coal" => Color::DarkGray,
             "copper" => Color::Rgb(184, 115, 51),
@@ -465,12 +468,12 @@ impl UserManagementWindow {
                     Some(Action::Noop)
                 }
                 KeyCode::Char('r') => {
-                    self.status = Some(format!("reprimand requested for {}", username));
-                    Some(rate_query(&uuid7, RateKind::Reprimand, ""))
+                    self.status = Some(format!("demerit requested for {}", username));
+                    Some(rate_query(&uuid7, RateKind::Demerit, ""))
                 }
                 KeyCode::Char('c') => {
-                    self.status = Some(format!("commendation requested for {}", username));
-                    Some(rate_query(&uuid7, RateKind::Commend, ""))
+                    self.status = Some(format!("merit requested for {}", username));
+                    Some(rate_query(&uuid7, RateKind::Merit, ""))
                 }
                 KeyCode::Char('s') => {
                     self.dialog = Some(UserDialog::AdjustScore {
@@ -1117,16 +1120,16 @@ impl UserManagementWindow {
     }
 }
 
-/// The engine virtual query that applies a reprimand or commendation from the
-/// TUI. The `kind` field (`"commend"` / `"reprimand"`) selects which; the engine
+/// The engine virtual query that applies a demerit or merit from the
+/// TUI. The `kind` field (`"merit"` / `"demerit"`) selects which; the engine
 /// records the operator as the giver (see `cockatiel_engine-rs/src/queries.rs`).
 pub(crate) const RATE_QUERY_ID: &str = "userdb_rate_user";
 
 /// Build the one-shot rating query for `uuid7`.
 pub(crate) fn rate_query(uuid7: &str, kind: RateKind, reason: &str) -> Action {
     let kind = match kind {
-        RateKind::Reprimand => "reprimand",
-        RateKind::Commend => "commend",
+        RateKind::Demerit => "demerit",
+        RateKind::Merit => "merit",
     };
     let payload = serde_json::json!({ "uuid7": uuid7, "kind": kind, "reason": reason });
     Action::UserQuery(RATE_QUERY_ID.to_string(), payload.to_string())
@@ -1418,8 +1421,8 @@ const ACTIVITY_METRICS: [&str; 6] = [
     "messages",
     "commands",
     "score",
-    "commendations",
-    "reprimands",
+    "merits",
+    "demerits",
     "donations",
 ];
 
@@ -1439,8 +1442,8 @@ fn metric_value(bucket: &ActivityBucket, metric: usize) -> i64 {
         0 => bucket.messages,
         1 => bucket.commands,
         2 => bucket.score,
-        3 => bucket.commendations,
-        4 => bucket.reprimands,
+        3 => bucket.merits,
+        4 => bucket.demerits,
         _ => bucket.donations,
     }
 }
@@ -1662,11 +1665,11 @@ fn render_dialog(
                         (format!(" User: {}", username), bold),
                         (String::new(), Style::default()),
                         (
-                            " [r] give reprimand".to_string(),
+                            " [r] give demerit".to_string(),
                             Style::default().fg(Color::LightRed),
                         ),
                         (
-                            " [c] give commendation".to_string(),
+                            " [c] give merit".to_string(),
                             Style::default().fg(Color::LightGreen),
                         ),
                         (
@@ -2586,7 +2589,7 @@ mod tests {
     }
 
     #[test]
-    fn menu_reprimand_and_commendation_emit_rating_queries() {
+    fn menu_demerit_and_merit_emit_rating_queries() {
         let mut w = UserManagementWindow::new();
         w.dialog = Some(UserDialog::Menu {
             uuid7: "u1".to_string(),
@@ -2599,7 +2602,7 @@ mod tests {
                 assert_eq!(id, "userdb_rate_user");
                 let v: serde_json::Value = serde_json::from_str(&payload).unwrap();
                 assert_eq!(v["uuid7"], "u1");
-                assert_eq!(v["kind"], "reprimand");
+                assert_eq!(v["kind"], "demerit");
             }
             other => panic!("expected UserQuery, got {:?}", other),
         }
@@ -2614,7 +2617,7 @@ mod tests {
             Action::UserQuery(id, payload) => {
                 assert_eq!(id, "userdb_rate_user");
                 let v: serde_json::Value = serde_json::from_str(&payload).unwrap();
-                assert_eq!(v["kind"], "commend");
+                assert_eq!(v["kind"], "merit");
             }
             other => panic!("expected UserQuery, got {:?}", other),
         }
@@ -3057,13 +3060,13 @@ mod tests {
             all.push('\n');
         }
         assert!(
-            all.contains("give reprimand"),
-            "menu missing reprimand:\n{}",
+            all.contains("give demerit"),
+            "menu missing demerit:\n{}",
             all
         );
         assert!(
-            all.contains("give commendation"),
-            "menu missing commendation:\n{}",
+            all.contains("give merit"),
+            "menu missing merit:\n{}",
             all
         );
         assert!(

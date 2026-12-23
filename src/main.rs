@@ -40,7 +40,7 @@ use ratatui::Terminal;
 use tokio::sync::{mpsc, broadcast};
 
 use app::{AppState, CredentialSession, PaneHeaderButton, PendingPrompt, WindowId};
-use cockatiel_client::proto::{Prompt, PromptType};
+use cockatiel_client::proto::{Prompt, PromptFieldKind, PromptType};
 use cockatiel_client::PromptKind;
 use colors::load_colors;
 use event::AppEvent;
@@ -138,6 +138,13 @@ pub struct CliArgs {
     /// `--modules-dir <path>`: override just the modules directory (installed
     /// modules may live outside the install root).
     pub modules_dir: Option<PathBuf>,
+    /// `--dev` / `-d`: dev mode. Propagated to the engine + every module via
+    /// `COCKATIEL_DEV`, which makes each component read/reset `dev-<config>`
+    /// (seeded from `default-<config>`) so config changes never persist.
+    pub dev: bool,
+    /// `--noclear`: in dev mode, do NOT reset the dev configs at startup (so
+    /// changes made in a dev run persist to the next one).
+    pub noclear: bool,
 }
 
 fn parse_cli(args: &[String]) -> CliArgs {
@@ -182,6 +189,12 @@ fn parse_cli(args: &[String]) -> CliArgs {
         } else if args[i] == "--no-engine" {
             out.engine_launch = Some(false);
             i += 1;
+        } else if args[i] == "--dev" || args[i] == "-d" {
+            out.dev = true;
+            i += 1;
+        } else if args[i] == "--noclear" {
+            out.noclear = true;
+            i += 1;
         } else {
             i += 1;
         }
@@ -223,6 +236,7 @@ fn detached_view(name: &str) -> crate::bsp::ViewType {
         "log" => ViewType::Logs,
         "modules" => ViewType::ModuleManager,
         "chart" => ViewType::EngineGraph,
+        "metrics" => ViewType::Metrics,
         "prompts" => ViewType::Prompts,
         "users" => ViewType::TopUsers,
         "stream_manager" => ViewType::StreamManager,
@@ -238,6 +252,18 @@ fn detached_view(name: &str) -> crate::bsp::ViewType {
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
     let cli = parse_cli(&args[1..]);
+    if cli.dev {
+        // Dev mode: propagate to the engine + every module via env inheritance
+        // so the whole tree reads/resets `dev-<config>` (seeded from
+        // `default-<config>`) and nothing persists between runs.
+        std::env::set_var("COCKATIEL_DEV", "1");
+        if cli.noclear {
+            // Keep the dev configs as-is (don't reset at startup) so edits from
+            // a prior dev run survive into this one.
+            std::env::set_var("COCKATIEL_NOCLEAR", "1");
+        }
+        eprintln!("[dev] dev mode ON — configs {}", if cli.noclear { "KEPT (no reset)" } else { "reset to defaults each run" });
+    }
     // Resolve the install layout FIRST: every path accessor below
     // (`tui_dir`, `engine_dir`, the module discovery dir) reads this cache.
     crate::paths::init(cli.install_root.clone(), cli.modules_dir.clone());
@@ -252,19 +278,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // First run after the split: adopt any pre-existing config/rank chart from
     // the checkout or install root into ~/.cockatiel. Never overwrites.
     crate::supervisor::migrate_user_config();
+    // Dev mode resets the TUI's own config/layout/hotkeys from their factory
+    // defaults each run (no-ops outside dev).
+    cockatiel_client::devcfg::reset_if_dev(config_dir.join("config.json"));
+    cockatiel_client::devcfg::reset_if_dev(config_dir.join("layout.json"));
+    cockatiel_client::devcfg::reset_if_dev(config_dir.join("hotkey_config.json"));
     // The TUI's own config, next to hotkey_config.json / color_config.json. The
     // writer runs first so a fresh install (an empty directory, or one whose
     // config.json predates a key) gets the default rather than silently
     // falling back to it.
-    let tui_config_path = config_dir.join("config.json");
+    let tui_config_path = cockatiel_client::devcfg::resolve(config_dir.join("config.json"));
     supervisor::ensure_tui_config(&tui_config_path);
+    if let Ok(content) = std::fs::read_to_string(&tui_config_path) {
+        cockatiel_client::devcfg::ensure_factory_default(config_dir.join("config.json"), &content);
+    }
     let config_launch_engine = supervisor::read_launch_engine_default(&tui_config_path);
     // The flag beats the config, which beats the built-in default (launch the
     // engine). Resolved ONCE, here, so the flag's effect is a value the launch
     // site reads rather than a second launch site.
     let should_launch = should_launch_engine(cli.engine_launch, config_launch_engine);
 
-    let mut hotkeys = load_hotkeys(&config_dir.join("hotkey_config.json"));
+    let hotkey_path = cockatiel_client::devcfg::resolve(config_dir.join("hotkey_config.json"));
+    let mut hotkeys = load_hotkeys(&hotkey_path);
     hotkeys.concise_hotkeys = supervisor::read_concise_hotkeys(&tui_config_path);
     // Colours come from the `colorscheme` object in the TUI's own config.json,
     // with the legacy sibling `color_config.json` still merged underneath it.
@@ -474,7 +509,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         // Embedded mode: restore the persisted BSP layout if present, else the
         // default 5-pane tree. Save on exit.
-        let layout_path = config_dir.join("layout.json");
+        let layout_path = cockatiel_client::devcfg::resolve(config_dir.join("layout.json"));
         state.layout_path = Some(layout_path.clone());
         state.tree = crate::bsp::LayoutTree::load(&layout_path)
             .unwrap_or_else(crate::bsp::default_tree);
@@ -528,11 +563,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         module_rescan_secs,
     ).await;
 
-    // Tear down everything the TUI owns before exiting.
-    for (name, proc) in supervisor.drain() {
-        let mut proc = proc.lock().unwrap();
-        eprintln!("[supervisor] Killing {} (pid {})", name, proc.pid());
-        proc.kill();
+    // Tear down everything the TUI owns before exiting. If the operator chose
+    // "no" on the quit prompt, leave the engine + modules running: drop the
+    // handles without killing them (ManagedProcess has no kill-on-drop), so the
+    // supervised stack keeps serving.
+    let supervised = supervisor.drain();
+    if state.keep_engine_on_exit {
+        eprintln!("[supervisor] leaving the engine + modules running (operator kept them)");
+        drop(supervised);
+    } else {
+        for (name, proc) in supervised {
+            let mut proc = proc.lock().unwrap();
+            eprintln!("[supervisor] Killing {} (pid {})", name, proc.pid());
+            proc.kill();
+        }
     }
 
     // Close any pop-out windows BEFORE releasing the terminal: each detached
@@ -697,22 +741,30 @@ fn handle_user_db_provision(
 }
 
 /// The queries the engine client should poll, given the windows currently open
-/// (embedded leaves plus detached pop-outs). Core queries always run; the heavy
-/// per-window queries (`userdb_list_users`, `stream_leaderboard`,
-/// `stream_schedule`) run only while their window is on screen, so idle windows
-/// cost nothing.
+/// (embedded leaves plus detached pop-outs). The light status queries
+/// (`module_list`, `profile_list`, `db_status`, `stream_live`) always run; the
+/// heavier timeline aggregate (`stats`) runs only while a view that renders it
+/// is mounted, and the per-window queries (`userdb_list_users`,
+/// `stream_leaderboard`, `stream_schedule`, `audit_list`) only while their
+/// window is on screen, so idle windows cost nothing.
 fn poll_set_for(state: &AppState) -> Vec<(String, String)> {
     use crate::bsp::ViewType;
     let mut show_top_users = false;
     let mut show_user_admin = false;
     let mut show_stream = false;
     let mut show_audit = false;
+    let mut show_metrics = false;
+    let mut show_stats = false;
     for (_name, view, _rect, _focused) in state.tree.leaves() {
         match view {
             ViewType::TopUsers => show_top_users = true,
             ViewType::UserManagement => show_user_admin = true,
             ViewType::StreamManager => show_stream = true,
             ViewType::Audit => show_audit = true,
+            ViewType::Metrics => show_metrics = true,
+            ViewType::EngineGraph | ViewType::ModuleManager | ViewType::CockatielInfo => {
+                show_stats = true;
+            }
             _ => {}
         }
     }
@@ -724,6 +776,8 @@ fn poll_set_for(state: &AppState) -> Vec<(String, String)> {
             "user_management" => show_user_admin = true,
             "stream_manager" => show_stream = true,
             "audit" => show_audit = true,
+            "metrics" => show_metrics = true,
+            "modules" | "chart" | "logo" => show_stats = true,
             _ => {}
         }
     }
@@ -731,15 +785,22 @@ fn poll_set_for(state: &AppState) -> Vec<(String, String)> {
     // drives how many buckets are worth returning. With no chart on screen the
     // engine still gets a sane default so nothing changes shape.
     let mut chart_columns: Option<u32> = None;
+    let mut metrics_columns: Option<u32> = None;
     for (_name, view, rect, _focused) in state.tree.leaves() {
-        if view == ViewType::EngineGraph {
-            chart_columns = Some(rect.width.saturating_sub(6).clamp(20, 1000) as u32);
-            break;
+        match view {
+            ViewType::EngineGraph => {
+                chart_columns = Some(rect.width.saturating_sub(6).clamp(20, 1000) as u32);
+            }
+            ViewType::Metrics => {
+                metrics_columns = Some(rect.width.saturating_sub(6).clamp(20, 1000) as u32);
+            }
+            _ => {}
         }
     }
     let columns = chart_columns.unwrap_or(240);
     let mut set: Vec<(String, String)> = crate::db::core_queries(state.stats.chart_time, columns)
         .into_iter()
+        .filter(|(k, _)| show_stats || *k != "stats")
         .map(|(k, v)| (k.to_string(), v))
         .collect();
     for (k, v) in crate::db::extended_queries(
@@ -750,6 +811,28 @@ fn poll_set_for(state: &AppState) -> Vec<(String, String)> {
         state.audit_limit,
     ) {
         set.push((k.to_string(), v));
+    }
+    // The metrics series is only fetched while a surface that draws it is
+    // mounted: the chart pane in metrics mode, or the dedicated metrics viewer.
+    // `metrics_refresh` is folded into the payload so `r` re-fires the query
+    // even when the selection/window are unchanged (the poll set is diffed).
+    let metrics_surface = show_metrics || (state.stats.metrics_mode && chart_columns.is_some());
+    if metrics_surface {
+        // Only fetch the metric list while a surface that uses it is mounted
+        // (avoids a full stats-table scan every poll otherwise).
+        set.push(("stats_metrics".to_string(), "SELECT 1".to_string()));
+        if let Some(metric) = state.stats.selected_metric() {
+            let source = state.stats.metric_source_for(metric);
+            let buckets = metrics_columns.or(chart_columns).unwrap_or(columns);
+            let (k, v) = crate::db::metrics_chart_query(
+                &metric.metric,
+                &source,
+                state.stats.metrics_window.window_secs(),
+                buckets,
+                state.stats.metrics_refresh,
+            );
+            set.push((k.to_string(), v));
+        }
     }
     set
 }
@@ -1193,6 +1276,7 @@ async fn run_app(
                     prompt_id: prompt_id.clone(),
                     accepted: false,
                     reason: String::new(),
+                    values: HashMap::new(),
                 });
                 state.pending_prompt.retain(|p| p.prompt.prompt_id_uuid7 != prompt_id);
             }
@@ -1386,6 +1470,11 @@ async fn run_app(
 
             let status_hotkeys = state.hotkeys.format_global();
             let mut status_spans = vec![
+                // Bottom-left "layouts" button (click target: layouts_button_rect).
+                Span::styled(
+                    " layouts ",
+                    Style::default().fg(Color::Black).bg(Color::Cyan),
+                ),
                 Span::styled(
                     format!(" {} ", state.active_window.title()),
                     Style::default().fg(Color::Black).bg(border_color),
@@ -1566,6 +1655,12 @@ fn handle_ws_event(
             // keypresses, so replacing the whole struct would silently reset
             // the selected window on every 2s poll.
             stats.chart_time = state.stats.chart_time;
+            // The metrics graph's mode/selection are operator choices too.
+            stats.metrics_mode = state.stats.metrics_mode;
+            stats.metrics_selected = state.stats.metrics_selected;
+            stats.metrics_source = state.stats.metrics_source.clone();
+            stats.metrics_window = state.stats.metrics_window;
+            stats.metrics_refresh = state.stats.metrics_refresh;
             state.stats = stats;
             sync_module_runs(state);
         }
@@ -1589,10 +1684,30 @@ fn handle_ws_event(
                     .get(state.selected_prompt)
                     .map(|p| !p.text_input.is_empty())
                     .unwrap_or(false);
+            let (form_values, form_focus) = if prompt.fields.is_empty() {
+                (Vec::new(), 0usize)
+            } else {
+                let values = prompt
+                    .fields
+                    .iter()
+                    .map(|f| {
+                        if !f.initial.is_empty() {
+                            f.initial.clone()
+                        } else if f.kind == PromptFieldKind::PromptFieldBoolean as i32 {
+                            "false".to_string()
+                        } else {
+                            String::new()
+                        }
+                    })
+                    .collect();
+                (values, 0usize)
+            };
             state.pending_prompt.push_back(crate::app::PendingPrompt {
                 deadline: Instant::now() + Duration::from_secs(timeout),
                 prompt,
                 text_input: String::new(),
+                form_values,
+                form_focus,
             });
             if !keep_typing {
                 state.selected_prompt = state.pending_prompt.len() - 1;
@@ -1628,6 +1743,28 @@ fn handle_ws_event(
                     supervisor_log(state, note);
                 }
             }
+            if query_id == "db_cleanup" {
+                if result.success {
+                    let days = serde_json::from_slice::<serde_json::Value>(&result.result_blob)
+                        .ok()
+                        .and_then(|v| v.get("older_than_days").and_then(|n| n.as_u64()))
+                        .unwrap_or(0);
+                    supervisor_log(
+                        state,
+                        format!("[database] stats cleanup complete (older than {} day(s))", days),
+                    );
+                    // Refresh the target list so the dialog shows the new size.
+                    send_engine_query(ws_command_tx, "db_info".to_string(), "SELECT 1".to_string());
+                } else {
+                    supervisor_log(
+                        state,
+                        format!(
+                            "[database] stats cleanup failed: {}",
+                            if result.error.is_empty() { "no error detail" } else { &result.error }
+                        ),
+                    );
+                }
+            }
             // The engine's answer to "shut down" — the second step of removing
             // it, and the only step that can finish the removal. The request is
             // cleared first so a duplicate/late answer cannot run it twice.
@@ -1658,6 +1795,25 @@ async fn handle_input_event(
             // The autostart support pop-up is modal: while it is open every
             // key belongs to it (Down/Enter continue, Esc dismisses).
             if state.support_popup_key(key) {
+                return Ok(false);
+            }
+            // The "shut down the engine as well?" quit prompt is modal.
+            if state.quit_prompt_open {
+                match key.code {
+                    KeyCode::Char('y') | KeyCode::Char('Y') => {
+                        state.keep_engine_on_exit = false;
+                        return Ok(true);
+                    }
+                    KeyCode::Char('n') | KeyCode::Char('N') => {
+                        state.keep_engine_on_exit = true;
+                        return Ok(true);
+                    }
+                    KeyCode::Esc => {
+                        state.quit_prompt_open = false;
+                        state.force_full_redraw = true;
+                    }
+                    _ => {}
+                }
                 return Ok(false);
             }
             // A window in config-editor mode consumes every key.
@@ -1781,6 +1937,43 @@ async fn handle_input_event(
                 state.open_help();
                 return Ok(false);
             }
+            // F2 (or clicking the status-bar "layouts" button) opens the layout
+            // preset picker.
+            if key.code == KeyCode::F(2) {
+                state.open_layouts();
+                state.force_full_redraw = true;
+                return Ok(false);
+            }
+            // The layouts picker owns the keyboard while it is open.
+            if state.layouts_open {
+                let n = crate::bsp::preset_names().len();
+                match key.code {
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        state.layouts_cursor = if state.layouts_cursor == 0 {
+                            n.saturating_sub(1)
+                        } else {
+                            state.layouts_cursor - 1
+                        };
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        state.layouts_cursor = (state.layouts_cursor + 1) % n.max(1);
+                    }
+                    KeyCode::Enter => {
+                        let i = state.layouts_cursor;
+                        state.close_layouts();
+                        if state.apply_layout_preset(i) {
+                            persist_layout(state);
+                        }
+                        state.force_full_redraw = true;
+                    }
+                    KeyCode::Esc => {
+                        state.close_layouts();
+                        state.force_full_redraw = true;
+                    }
+                    _ => {}
+                }
+                return Ok(false);
+            }
             if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('u') {
                 let enabled = state.toggle_tts();
                 supervisor_log(state, if enabled {
@@ -1884,7 +2077,9 @@ async fn handle_input_event(
                     .unwrap_or(false);
                 state.last_esc_press = Some(now);
                 if double_esc {
-                    return Ok(true);
+                    state.open_quit_prompt();
+                    state.force_full_redraw = true;
+                    return Ok(false);
                 }
             }
 
@@ -1894,7 +2089,9 @@ async fn handle_input_event(
             // global binding has to work from every focused window.
             if let Some(action) = state.handle_global_key(key) {
                 if let Action::Quit = action {
-                    return Ok(true);
+                    state.open_quit_prompt();
+                    state.force_full_redraw = true;
+                    return Ok(false);
                 }
                 if is_dispatchable(&action) {
                     if dispatch_action(
@@ -1924,9 +2121,7 @@ async fn handle_input_event(
                 let base = KeyEvent::new(key.code, KeyModifiers::empty());
                 let is_start = state
                     .hotkeys
-                    .window_actions
-                    .get(&window_name)
-                    .and_then(|m| m.get(&base))
+                    .window_action(&window_name, &base)
                     .map(|a| matches!(a, Action::StartModule(_)))
                     .unwrap_or(false);
                 // Same rule as the plain start key: with the engine row
@@ -1943,9 +2138,7 @@ async fn handle_input_event(
             // Config-driven window actions (start/stop/del/auto/creds/test/...)
             if let Some(action) = state
                 .hotkeys
-                .window_actions
-                .get(&window_name)
-                .and_then(|m| m.get(&key))
+                .window_action(&window_name, &key)
                 .cloned()
             {
                 if is_dispatchable(&action) {
@@ -2045,6 +2238,51 @@ async fn handle_input_event(
             }
             let size = terminal.size()?;
             let full_area = Rect::new(0, 0, size.width, size.height);
+
+            // The layouts picker is modal while open: a click on a preset applies
+            // it, a click anywhere else closes it.
+            if state.layouts_open {
+                if matches!(
+                    mouse.kind,
+                    crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left)
+                ) {
+                    if let Some(rect) = crate::app::layouts_modal_rect(full_area) {
+                        let inside = mouse.column >= rect.x
+                            && mouse.column < rect.x.saturating_add(rect.width)
+                            && mouse.row > rect.y
+                            && mouse.row < rect.y.saturating_add(rect.height).saturating_sub(1);
+                        if inside {
+                            let idx = (mouse.row - rect.y - 1) as usize;
+                            state.close_layouts();
+                            if idx < crate::bsp::preset_names().len()
+                                && state.apply_layout_preset(idx)
+                            {
+                                persist_layout(state);
+                            }
+                        } else {
+                            state.close_layouts();
+                        }
+                        state.force_full_redraw = true;
+                    }
+                }
+                return Ok(false);
+            }
+
+            // The bottom-left "layouts" status-bar button opens the picker.
+            if matches!(
+                mouse.kind,
+                crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left)
+            ) {
+                let btn = crate::app::layouts_button_rect(full_area);
+                if mouse.column >= btn.x
+                    && mouse.column < btn.x.saturating_add(btn.width)
+                    && mouse.row == btn.y
+                {
+                    state.open_layouts();
+                    state.force_full_redraw = true;
+                    return Ok(false);
+                }
+            }
 
             // Dropdown dismissal: a click inside is swallowed (mouse item
             // selection is not implemented yet); a click outside closes it and
@@ -2184,7 +2422,9 @@ async fn handle_input_event(
             let active_id = state.active_window;
             if let Some(window) = state.get_window_mut(active_id) {
                 if let Some(Action::Quit) = window.handle_mouse(mouse, full_area) {
-                    return Ok(true);
+                    state.open_quit_prompt();
+                    state.force_full_redraw = true;
+                    return Ok(false);
                 }
             }
             Ok(false)
@@ -2220,6 +2460,12 @@ fn handle_prompt_key(
     }
     if state.selected_prompt >= len {
         state.selected_prompt = len - 1;
+    }
+
+    // A setup FORM owns Left/Right for SELECT cycling, so it handles its keys
+    // before the generic queue cycling below.
+    if !state.pending_prompt[state.selected_prompt].prompt.fields.is_empty() {
+        return handle_prompt_form_key(state, key, ws_command_tx);
     }
 
     // Left/right cycle the queue regardless of prompt type.
@@ -2260,6 +2506,7 @@ fn handle_prompt_key(
                         prompt_id,
                         accepted: true,
                         reason,
+                        values: HashMap::new(),
                     });
                     remove_prompt_at(state, state.selected_prompt);
                 }
@@ -2273,6 +2520,7 @@ fn handle_prompt_key(
                         prompt_id,
                         accepted: false,
                         reason: String::new(),
+                        values: HashMap::new(),
                     });
                     remove_prompt_at(state, state.selected_prompt);
                 }
@@ -2338,6 +2586,12 @@ fn handle_prompt_key(
                 if accepted {
                     delete_module(state, supervisor, &mod_name);
                 }
+            } else if prompt_id == "tui-local:remove-engine" {
+                if accepted {
+                    begin_engine_removal(state, ws_command_tx);
+                } else {
+                    supervisor_log(state, "[supervisor] remove engine cancelled");
+                }
             }
             remove_prompt_at(state, state.selected_prompt);
         } else {
@@ -2348,12 +2602,179 @@ fn handle_prompt_key(
                 prompt_id,
                 accepted,
                 reason: if accepted { "y" } else { "n" }.to_string(),
+                values: HashMap::new(),
             });
             remove_prompt_at(state, state.selected_prompt);
         }
         return true;
     }
     false
+}
+
+/// Handle a keypress for the focused setup FORM. Focus moves with
+/// Tab/Up/Down (wrapping); the focused field's widget changes with its own
+/// keys; Enter submits a `values` map (unless a required field is empty); Esc
+/// cancels with an empty map.
+fn handle_prompt_form_key(
+    state: &mut AppState,
+    key: KeyEvent,
+    ws_command_tx: &mpsc::UnboundedSender<WsCommand>,
+) -> bool {
+    let idx = state.selected_prompt;
+    let field_count = state.pending_prompt[idx].prompt.fields.len();
+    if field_count == 0 {
+        return false;
+    }
+    let focus = state.pending_prompt[idx].form_focus.min(field_count - 1);
+    state.pending_prompt[idx].form_focus = focus;
+
+    let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+
+    match key.code {
+        KeyCode::Tab => {
+            let step = if shift { field_count - 1 } else { 1 };
+            state.pending_prompt[idx].form_focus = (focus + step) % field_count;
+            return true;
+        }
+        KeyCode::BackTab => {
+            state.pending_prompt[idx].form_focus = (focus + field_count - 1) % field_count;
+            return true;
+        }
+        KeyCode::Down => {
+            state.pending_prompt[idx].form_focus = (focus + 1) % field_count;
+            return true;
+        }
+        KeyCode::Up => {
+            state.pending_prompt[idx].form_focus = (focus + field_count - 1) % field_count;
+            return true;
+        }
+        KeyCode::Esc => {
+            let prompt_id = state.pending_prompt[idx].prompt.prompt_id_uuid7.clone();
+            let _ = ws_command_tx.send(WsCommand::SendPromptResponse {
+                prompt_id,
+                accepted: false,
+                reason: String::new(),
+                values: HashMap::new(),
+            });
+            remove_prompt_at(state, idx);
+            return true;
+        }
+        KeyCode::Enter => {
+            let prompt = &state.pending_prompt[idx];
+            let missing = prompt
+                .prompt
+                .fields
+                .iter()
+                .enumerate()
+                .any(|(i, f)| {
+                    f.required
+                        && prompt
+                            .form_values
+                            .get(i)
+                            .map(|v| v.is_empty())
+                            .unwrap_or(true)
+                });
+            if missing {
+                return true;
+            }
+            let prompt_id = prompt.prompt.prompt_id_uuid7.clone();
+            let values: HashMap<String, String> = prompt
+                .prompt
+                .fields
+                .iter()
+                .enumerate()
+                .map(|(i, f)| {
+                    (
+                        f.key.clone(),
+                        prompt.form_values.get(i).cloned().unwrap_or_default(),
+                    )
+                })
+                .collect();
+            let _ = ws_command_tx.send(WsCommand::SendPromptResponse {
+                prompt_id,
+                accepted: true,
+                reason: String::new(),
+                values,
+            });
+            remove_prompt_at(state, idx);
+            return true;
+        }
+        _ => {}
+    }
+
+    let kind = PromptFieldKind::try_from(state.pending_prompt[idx].prompt.fields[focus].kind)
+        .unwrap_or(PromptFieldKind::PromptFieldText);
+
+    match key.code {
+        KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') => match kind {
+            PromptFieldKind::PromptFieldBoolean => {
+                let current = state.pending_prompt[idx].form_values[focus].as_str();
+                state.pending_prompt[idx].form_values[focus] =
+                    if current == "true" { "false" } else { "true" }.to_string();
+                true
+            }
+            PromptFieldKind::PromptFieldSelect => {
+                let options = &state.pending_prompt[idx].prompt.fields[focus].options;
+                if options.is_empty() {
+                    return true;
+                }
+                let current = state.pending_prompt[idx].form_values[focus].clone();
+                let pos = options.iter().position(|o| *o == current).unwrap_or(0);
+                let step = if key.code == KeyCode::Left {
+                    options.len() - 1
+                } else {
+                    1
+                };
+                let next = if current.is_empty() && key.code != KeyCode::Left {
+                    0
+                } else {
+                    (pos + step) % options.len()
+                };
+                state.pending_prompt[idx].form_values[focus] = options[next].clone();
+                true
+            }
+            _ => {
+                if let KeyCode::Char(' ') = key.code {
+                    state.pending_prompt[idx].form_values[focus].push(' ');
+                }
+                true
+            }
+        },
+        KeyCode::Char('y') | KeyCode::Char('Y')
+            if kind == PromptFieldKind::PromptFieldBoolean =>
+        {
+            state.pending_prompt[idx].form_values[focus] = "true".to_string();
+            true
+        }
+        KeyCode::Char('n') | KeyCode::Char('N')
+            if kind == PromptFieldKind::PromptFieldBoolean =>
+        {
+            state.pending_prompt[idx].form_values[focus] = "false".to_string();
+            true
+        }
+        KeyCode::Char(c)
+            if key.kind != KeyEventKind::Release
+                && !key.modifiers.contains(KeyModifiers::CONTROL)
+                && !key.modifiers.contains(KeyModifiers::ALT)
+                && matches!(
+                    kind,
+                    PromptFieldKind::PromptFieldText | PromptFieldKind::PromptFieldSecret
+                ) =>
+        {
+            state.pending_prompt[idx].form_values[focus].push(c);
+            true
+        }
+        KeyCode::Backspace
+            if matches!(
+                kind,
+                PromptFieldKind::PromptFieldText | PromptFieldKind::PromptFieldSecret
+            ) =>
+        {
+            state.pending_prompt[idx].form_values[focus].pop();
+            true
+        }
+        _ => false,
+    }
 }
 
 /// Remove the prompt at `idx`, keeping `selected_prompt` valid.
@@ -2516,11 +2937,14 @@ fn start_credential_session(state: &mut AppState, module: crate::db::ModuleStatu
             link: module.setup_url.clone(),
             input_label: field.label.clone(),
             prompt_type: prompt_type as i32,
+            fields: Vec::new(),
         };
         new_prompts.push(PendingPrompt {
             deadline: Instant::now() + Duration::from_secs(300),
             prompt,
             text_input: existing,
+            form_values: Vec::new(),
+            form_focus: 0,
         });
         fields.push((field.key.clone(), prompt_id));
     }
@@ -2569,10 +2993,22 @@ fn is_dispatchable(action: &Action) -> bool {
             | Action::JoinPanes
             | Action::WindowToggle
             | Action::OpenModuleBrowser
+            | Action::OpenProfiles
+            | Action::CreateProfile(_, _, _)
+            | Action::DeleteProfile(_)
+            | Action::RenameProfile(_, _)
+            | Action::SetProfileActive(_)
+            | Action::SetProfileStyle(_, _, _)
+            | Action::SetProfileModules(_, _)
+            | Action::ToggleProfileMembership { .. }
             | Action::AdoptModule(_, _)
             | Action::AuditApprove(_)
             | Action::AuditReject(_)
             | Action::AuditRefresh
+            | Action::OpenDatabaseManager
+            | Action::DbManagerRefresh
+            | Action::DbCleanupPreview(_)
+            | Action::DbCleanup(_)
     )
 }
 
@@ -3030,14 +3466,18 @@ fn autostart_decision(entry: Option<&crate::db::ModuleStatus>) -> AutostartDecis
     }
 }
 
-/// One-click start: on the first complete module-list snapshot, launch every
-/// module whose manifest has `autostart: true`, then resume the pipeline (the
-/// engine boots paused, so without this nothing would dispatch until the
-/// operator pressed `p`). Fires exactly once per TUI session.
+/// On the first complete module-list snapshot, resume the pipeline (the engine
+/// boots paused, so without this nothing would dispatch until the operator
+/// pressed `p`) and open a credential session for any autostart module that is
+/// still missing required credentials. Fires exactly once per TUI session.
 ///
-/// The manifest's `autostart` flag picks the candidates, but `config_complete`
-/// is the safety gate: a module missing required credentials opens its TUI
-/// credential session instead of launching into a hang. A module with no
+/// The engine now OWNS autostart (see repo-root `ENGINE_SUPERVISION.md`): it
+/// boots every `autostart && !live_only` module once at startup. The TUI
+/// therefore deliberately does NOT launch autostart modules here — doing so
+/// opened a SECOND window for `terminal: true` modules like term-chat.
+///
+/// `config_complete` is still the safety gate on the credential side: a module
+/// missing required credentials opens its TUI credential session; one with no
 /// credential fields to ask for is skipped with a clear log line.
 async fn auto_start_once(
     state: &mut AppState,
@@ -3059,10 +3499,9 @@ async fn auto_start_once(
                 .cloned();
             match autostart_decision(entry.as_ref()) {
                 AutostartDecision::Launch => {
-                    // Skip already-running and already-starting modules; each
-                    // launch is async (build can take a while) and reports back
-                    // via launch_rx.
-                    request_launch(state, name, plugins, ws_command_tx);
+                    // The engine already launched this autostart module at boot
+                    // (see ENGINE_SUPERVISION.md); the TUI must not launch it
+                    // again or a terminal module would open a second window.
                 }
                 AutostartDecision::Credentials => {
                     if let Some(module) = entry {
@@ -3440,11 +3879,14 @@ fn push_crash_prompt(state: &mut AppState, name: &str) {
         link: String::new(),
         input_label: String::new(),
         prompt_type: 0, // unspecified → Boolean (y/n)
+        fields: Vec::new(),
     };
     state.pending_prompt.push_back(crate::app::PendingPrompt {
         deadline: Instant::now() + Duration::from_secs(60),
         prompt,
         text_input: String::new(),
+        form_values: Vec::new(),
+        form_focus: 0,
     });
 }
 
@@ -3827,7 +4269,9 @@ async fn dispatch_action(
     match action {
         Action::Quit => {
             persist_layout(state);
-            return Ok(true);
+            state.open_quit_prompt();
+            state.force_full_redraw = true;
+            return Ok(false);
         }
         Action::SplitVertical => {
             if state.tree.split_focused(crate::bsp::Axis::Vertical) {
@@ -3896,6 +4340,142 @@ async fn dispatch_action(
         Action::AdoptModule(dir, mode) => {
             adopt_module(state, &dir, mode, supervisor, plugins, ws_command_tx);
             state.force_full_redraw = true;
+            return Ok(false);
+        }
+        Action::OpenProfiles => {
+            let profiles = state.stats.profiles.clone();
+            let active = state.stats.active_profile.clone();
+            let module_names = state
+                .stats
+                .module_entries
+                .iter()
+                // Adapters are always-on and cannot be included/excluded in a
+                // profile, so they are not offered in the membership editor.
+                .filter(|m| !m.profile_locked)
+                .map(|m| m.name.clone())
+                .collect();
+            if let Some(w) = state.get_window_mut(WindowId::Modules) {
+                w.open_profiles_dialog(profiles, active, module_names);
+                state.force_full_redraw = true;
+            } else {
+                crate::app::supervisor_log_global(
+                    "profiles: the modules window is not mounted".to_string(),
+                );
+            }
+            return Ok(false);
+        }
+        Action::OpenDatabaseManager => {
+            if let Some(w) = state.get_window_mut(WindowId::Modules) {
+                w.open_db_manager_dialog();
+                state.force_full_redraw = true;
+            } else {
+                crate::app::supervisor_log_global(
+                    "database: the modules window is not mounted".to_string(),
+                );
+                return Ok(false);
+            }
+            send_engine_query(ws_command_tx, "db_info".to_string(), "SELECT 1".to_string());
+            return Ok(false);
+        }
+        Action::DbManagerRefresh => {
+            send_engine_query(ws_command_tx, "db_info".to_string(), "SELECT 1".to_string());
+            return Ok(false);
+        }
+        Action::DbCleanupPreview(days) => {
+            send_engine_query(
+                ws_command_tx,
+                "db_cleanup_preview".to_string(),
+                serde_json::json!({ "target": "stats", "older_than_days": days }).to_string(),
+            );
+            return Ok(false);
+        }
+        Action::DbCleanup(days) => {
+            send_engine_query(
+                ws_command_tx,
+                "db_cleanup".to_string(),
+                serde_json::json!({ "target": "stats", "older_than_days": days }).to_string(),
+            );
+            return Ok(false);
+        }
+        Action::CreateProfile(name, abbr, color) => {
+            let mut payload = serde_json::json!({ "name": name });
+            if !abbr.is_empty() {
+                payload["abbr"] = serde_json::json!(abbr);
+            }
+            if !color.is_empty() {
+                payload["color"] = serde_json::json!(color);
+            }
+            send_profile_query(ws_command_tx, state.connected, "profile_create", payload);
+            return Ok(false);
+        }
+        Action::DeleteProfile(name) => {
+            send_profile_query(ws_command_tx, state.connected, "profile_delete", serde_json::json!({ "name": name }));
+            return Ok(false);
+        }
+        Action::RenameProfile(name, new_name) => {
+            send_profile_query(
+                ws_command_tx,
+                state.connected,
+                "profile_rename",
+                serde_json::json!({ "name": name, "new_name": new_name }),
+            );
+            return Ok(false);
+        }
+        Action::SetProfileActive(name) => {
+            send_profile_query(ws_command_tx, state.connected, "profile_set_active", serde_json::json!({ "name": name }));
+            return Ok(false);
+        }
+        Action::SetProfileStyle(name, abbr, color) => {
+            send_profile_query(
+                ws_command_tx,
+                state.connected,
+                "profile_set_style",
+                serde_json::json!({ "name": name, "abbr": abbr, "color": color }),
+            );
+            return Ok(false);
+        }
+        Action::SetProfileModules(name, modules) => {
+            send_profile_query(
+                ws_command_tx,
+                state.connected,
+                "profile_set_modules",
+                serde_json::json!({ "name": name, "modules": modules }),
+            );
+            return Ok(false);
+        }
+        Action::ToggleProfileMembership { profile, module } => {
+            // Toggle the module in the named profile's membership, like a
+            // checkbox on that profile's column.
+            if let Some(prof) = state.stats.profiles.iter().find(|p| p.name == profile) {
+                let mut modules = prof.modules.clone();
+                if let Some(pos) = modules.iter().position(|m| m == &module) {
+                    modules.remove(pos);
+                } else {
+                    modules.push(module.clone());
+                }
+                modules.sort();
+                send_profile_query(
+                    ws_command_tx,
+                    state.connected,
+                    "profile_set_modules",
+                    serde_json::json!({ "name": profile, "modules": modules }),
+                );
+                // Optimistic local update so the column reflects the toggle
+                // immediately, before the next module_list poll.
+                if let Some(p) = state.stats.profiles.iter_mut().find(|p| p.name == profile) {
+                    p.modules = modules.clone();
+                }
+                let now_member = modules.iter().any(|x| x == &module);
+                for m in state.stats.module_entries.iter_mut() {
+                    if m.name == module {
+                        m.profiles.retain(|p| p != &profile);
+                        if now_member {
+                            m.profiles.push(profile.clone());
+                        }
+                    }
+                }
+                state.force_full_redraw = true;
+            }
             return Ok(false);
         }
         Action::PopOut(window_name) => {
@@ -4098,11 +4678,14 @@ async fn dispatch_action(
                     link: String::new(),
                     input_label: String::new(),
                     prompt_type: 0, // unspecified → Boolean (y/n)
+                    fields: Vec::new(),
                 };
                 state.pending_prompt.push_back(crate::app::PendingPrompt {
                     deadline: std::time::Instant::now() + std::time::Duration::from_secs(60),
                     prompt,
                     text_input: String::new(),
+                    form_values: Vec::new(),
+                    form_focus: 0,
                 });
                 state.active_window = WindowId::Prompts;
             }
@@ -4409,11 +4992,14 @@ async fn dispatch_action(
                     link: String::new(),
                     input_label: String::new(),
                     prompt_type: 0, // unspecified → Boolean (y/n)
+                    fields: Vec::new(),
                 };
                 state.pending_prompt.push_back(crate::app::PendingPrompt {
                     deadline: std::time::Instant::now() + std::time::Duration::from_secs(60),
                     prompt,
                     text_input: String::new(),
+                    form_values: Vec::new(),
+                    form_focus: 0,
                 });
                 state.active_window = WindowId::Prompts;
             }
@@ -4523,7 +5109,44 @@ async fn dispatch_action(
             );
         }
         Action::RemoveEngine => {
-            begin_engine_removal(state, ws_command_tx);
+            // X is destructive enough to confirm first (same local prompt
+            // pattern as DeleteModule/ClearModuleConfig). Already-gone/pending
+            // cases just report through begin_engine_removal.
+            if state.stats.engine_removed || state.pending_engine_removal.is_some() {
+                begin_engine_removal(state, ws_command_tx);
+            } else {
+                let prompt_id = "tui-local:remove-engine";
+                if !state
+                    .pending_prompt
+                    .iter()
+                    .any(|p| p.prompt.prompt_id_uuid7 == prompt_id)
+                {
+                    let prompt = cockatiel_client::proto::Prompt {
+                        prompt_id_uuid7: prompt_id.to_string(),
+                        prompt: "Remove the engine from this TUI?".to_string(),
+                        details: "This asks the engine to shut down (if shutdown_on_request is enabled in its config.json) and then stops this TUI from connecting to it. The engine's config and .env are untouched; running the TUI again brings it back.".to_string(),
+                        yes_dialog: "Yes — remove engine".to_string(),
+                        no_dialog: "Cancel".to_string(),
+                        timeout: 60,
+                        origin: "tui".to_string(),
+                        origin_uuid7: String::new(),
+                        instructions: String::new(),
+                        link: String::new(),
+                        input_label: String::new(),
+                        prompt_type: 0,
+                        fields: Vec::new(),
+                    };
+                    state.pending_prompt.push_back(crate::app::PendingPrompt {
+                        deadline: std::time::Instant::now() + std::time::Duration::from_secs(60),
+                        prompt,
+                        text_input: String::new(),
+                        form_values: Vec::new(),
+                        form_focus: 0,
+                    });
+                    state.active_window = WindowId::Prompts;
+                }
+                supervisor_log(state, "[supervisor] remove engine requested — awaiting confirmation");
+            }
         }
         Action::RestartEngine => {
             // The launcher is the same function the startup launch site uses;
@@ -4608,6 +5231,25 @@ fn pipeline_pause_toggle_sql(paused: bool) -> String {
 /// Send a one-shot query to the engine (via the WebSocket command channel).
 fn send_engine_query(ws_command_tx: &mpsc::UnboundedSender<WsCommand>, query_id: String, sql: String) {
     let _ = ws_command_tx.send(WsCommand::SendQuery { query_id, sql });
+}
+
+/// Send a profile write when the engine is connected; a dropped write cannot
+/// be applied, so an unreachable engine simply no-ops.
+fn send_profile_query(
+    ws_command_tx: &mpsc::UnboundedSender<WsCommand>,
+    connected: bool,
+    query_id: &str,
+    payload: serde_json::Value,
+) {
+    if !connected {
+        return;
+    }
+    send_engine_query(ws_command_tx, query_id.to_string(), payload.to_string());
+    // Refresh immediately after the write. Responses to polls sent before the
+    // write are ignored by ws_client while the mutation is pending, so these
+    // cannot be mistaken for the new state.
+    send_engine_query(ws_command_tx, "module_list".to_string(), "SELECT 1".to_string());
+    send_engine_query(ws_command_tx, "profile_list".to_string(), "SELECT 1".to_string());
 }
 
 /// The `audit_list` payload for the configured row count. A non-positive value
@@ -5285,6 +5927,89 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_metrics_pane_requests_the_selected_series() {
+        use crate::bsp::ViewType;
+        let mut state = AppState::new(
+            crate::colors::load_colors(&std::path::PathBuf::from("")),
+            crate::hotkeys::default_hotkeys(),
+        );
+        state.tree = crate::bsp::tree_with_window(
+            ViewType::Metrics,
+            crate::bsp::make_window(ViewType::Metrics),
+        );
+        state.stats.metrics = vec![
+            crate::db::MetricInfo {
+                metric: "cpu".into(),
+                sources: vec!["engine".into()],
+                samples: 10,
+                latest: 1.0,
+                latest_ms: 0,
+            },
+            crate::db::MetricInfo {
+                metric: "ram".into(),
+                sources: vec!["engine".into()],
+                samples: 20,
+                latest: 2.0,
+                latest_ms: 0,
+            },
+        ];
+        state.stats.metrics_selected = 0;
+        state.stats.metrics_window = crate::db::ChartTime::Secs(3600);
+
+        let series = |set: &[(String, String)]| {
+            set.iter()
+                .find(|(k, _)| k == "stats_chart")
+                .map(|(_, v)| serde_json::from_str::<serde_json::Value>(v).unwrap())
+        };
+
+        let first = series(&poll_set_for(&state)).expect("the metrics pane polls stats_chart");
+        assert_eq!(first["metric"], "cpu");
+        assert_eq!(first["window_secs"], 3600);
+
+        state.stats.metrics_selected = 1;
+        let second = series(&poll_set_for(&state)).unwrap();
+        assert_eq!(second["metric"], "ram", "selection change re-targets the series");
+        assert_ne!(second, first);
+
+        state.stats.metrics_refresh = 1;
+        let third = series(&poll_set_for(&state)).unwrap();
+        assert_ne!(third, second, "refresh re-fires the series query");
+        assert_eq!(third["refresh"], 1);
+    }
+
+    #[test]
+    fn heavy_stats_query_is_gated_on_views_that_render_it() {
+        use crate::bsp::ViewType;
+        let mut state = AppState::new(
+            crate::colors::load_colors(&std::path::PathBuf::from("")),
+            crate::hotkeys::default_hotkeys(),
+        );
+        let ids = |state: &AppState| -> Vec<String> {
+            poll_set_for(state).into_iter().map(|(k, _)| k).collect()
+        };
+        // A view that renders none of the aggregates only pays for the light
+        // status queries.
+        state.tree = crate::bsp::single_tree(ViewType::Logs);
+        let ids_without_stats = ids(&state);
+        assert!(!ids_without_stats.contains(&"stats".to_string()), "{:?}", ids_without_stats);
+        for needed in ["module_list", "profile_list", "db_status", "stream_live"] {
+            assert!(ids_without_stats.contains(&needed.to_string()), "missing {needed}: {:?}", ids_without_stats);
+        }
+        // Each view that draws the aggregate pulls it back in.
+        for view in [ViewType::EngineGraph, ViewType::ModuleManager, ViewType::CockatielInfo] {
+            state.tree = crate::bsp::single_tree(view);
+            assert!(ids(&state).contains(&"stats".to_string()), "{view:?} needs stats");
+        }
+        // A detached surface counts as open too.
+        state.tree = crate::bsp::single_tree(ViewType::Logs);
+        state.popped_out.insert("chart".into());
+        assert!(ids(&state).contains(&"stats".to_string()), "a detached chart needs stats");
+        state.popped_out.clear();
+        state.tree = crate::bsp::single_tree(ViewType::Metrics);
+        assert!(!ids(&state).contains(&"stats".to_string()), "metrics uses its own series query");
+    }
+
+    #[test]
     fn module_rescan_cadence_is_disabled_at_zero() {
         assert_eq!(module_rescan_interval(0), None);
         assert_eq!(module_rescan_interval(5), Some(Duration::from_secs(5)));
@@ -5469,6 +6194,13 @@ mod tests {
                     avg_ms: None,
                     ram_bytes: None,
                     autostart: false,
+                    profiles: Vec::new(),
+                    profile_styles: Default::default(),
+                    active_profile: "auto".to_string(),
+                    in_active_profile: false,
+                    is_adapter: false,
+                    profile_locked: false,
+                    is_control: false,
                     live_only: false,
                     building: false,
                     version: String::new(),
@@ -5622,6 +6354,13 @@ mod tests {
                 avg_ms: None,
                 ram_bytes: None,
                 autostart: false,
+                profiles: Vec::new(),
+                profile_styles: Default::default(),
+                active_profile: "auto".to_string(),
+                in_active_profile: false,
+                is_adapter: false,
+                profile_locked: false,
+                is_control: false,
                 live_only: false,
                 building: false,
                 version: String::new(),
@@ -5713,6 +6452,13 @@ mod tests {
             avg_ms: None,
             ram_bytes: None,
             autostart: true,
+            profiles: Vec::new(),
+            profile_styles: Default::default(),
+            active_profile: "auto".to_string(),
+            in_active_profile: false,
+            is_adapter: false,
+            profile_locked: false,
+            is_control: false,
             live_only: false,
             building: false,
             version: String::new(),
@@ -5736,6 +6482,8 @@ mod tests {
                 ..Default::default()
             },
             text_input: String::new(),
+            form_values: Vec::new(),
+            form_focus: 0,
         }
     }
 
@@ -5768,15 +6516,158 @@ mod tests {
                     prompt_id,
                     accepted: got,
                     reason: got_reason,
+                    values: got_values,
                 }) => {
                     assert_eq!(prompt_id, "p1");
                     assert_eq!(got, accepted, "key {key}");
                     assert_eq!(got_reason, reason, "key {key}");
+                    assert!(got_values.is_empty(), "key {key}");
                 }
                 other => panic!("key {key}: unexpected {:?}", other),
             }
             assert!(s.pending_prompt.is_empty());
         }
+    }
+
+    fn form_pending(id: &str, initial_required: &str) -> PendingPrompt {
+        use cockatiel_client::proto::PromptField;
+        let fields = vec![
+            PromptField {
+                key: "api".into(),
+                label: "API key".into(),
+                kind: PromptFieldKind::PromptFieldText as i32,
+                required: true,
+                initial: initial_required.into(),
+                ..Default::default()
+            },
+            PromptField {
+                key: "enabled".into(),
+                label: "Enabled".into(),
+                kind: PromptFieldKind::PromptFieldBoolean as i32,
+                ..Default::default()
+            },
+            PromptField {
+                key: "mode".into(),
+                label: "Mode".into(),
+                kind: PromptFieldKind::PromptFieldSelect as i32,
+                options: vec!["a".into(), "b".into()],
+                ..Default::default()
+            },
+        ];
+        PendingPrompt {
+            deadline: Instant::now() + Duration::from_secs(30),
+            prompt: Prompt {
+                prompt_id_uuid7: id.into(),
+                fields,
+                ..Default::default()
+            },
+            text_input: String::new(),
+            form_values: vec![initial_required.into(), "false".into(), String::new()],
+            form_focus: 0,
+        }
+    }
+
+    #[test]
+    fn a_form_prompt_initializes_values_from_initial_and_boolean_defaults() {
+        let mut s = AppState::new(
+            crate::colors::load_colors(&std::path::PathBuf::from("")),
+            crate::hotkeys::default_hotkeys(),
+        );
+        let (tx, _rx) = mpsc::unbounded_channel::<WsCommand>();
+        let (btx, _brx) = broadcast::channel::<WsEvent>(4);
+        handle_ws_event(
+            WsEvent::Prompt(form_pending("form-1", "seed").prompt),
+            &mut s,
+            &tx,
+            &btx,
+        );
+        let p = s.pending_prompt.front().expect("prompt queued");
+        assert_eq!(p.form_values, vec!["seed", "false", ""]);
+        assert_eq!(p.form_focus, 0);
+    }
+
+    #[test]
+    fn form_keys_move_focus_edit_fields_and_submit_every_value() {
+        let mut s = AppState::new(
+            crate::colors::load_colors(&std::path::PathBuf::from("")),
+            crate::hotkeys::default_hotkeys(),
+        );
+        s.active_window = WindowId::Prompts;
+        s.pending_prompt.push_back(form_pending("form-2", "seed"));
+        let mut table: supervisor::ProcessTable = Default::default();
+        let plugins: Vec<crate::plugins::Plugin> = Vec::new();
+        let (tx, mut rx) = mpsc::unbounded_channel::<WsCommand>();
+
+        let mut press = |s: &mut AppState, code: KeyCode| {
+            assert!(handle_prompt_key(
+                &mut *s,
+                KeyEvent::new(code, KeyModifiers::empty()),
+                &plugins,
+                &mut table,
+                &tx,
+            ));
+        };
+
+        press(&mut s, KeyCode::Backspace);
+        press(&mut s, KeyCode::Char('x'));
+        assert_eq!(s.pending_prompt[0].form_values[0], "seex");
+
+        press(&mut s, KeyCode::Tab);
+        assert_eq!(s.pending_prompt[0].form_focus, 1);
+        press(&mut s, KeyCode::Char(' '));
+        assert_eq!(s.pending_prompt[0].form_values[1], "true");
+
+        press(&mut s, KeyCode::Tab);
+        assert_eq!(s.pending_prompt[0].form_focus, 2);
+        press(&mut s, KeyCode::Right);
+        assert_eq!(s.pending_prompt[0].form_values[2], "a");
+
+        press(&mut s, KeyCode::Up);
+        assert_eq!(s.pending_prompt[0].form_focus, 1);
+        press(&mut s, KeyCode::Up);
+        assert_eq!(s.pending_prompt[0].form_focus, 0);
+
+        press(&mut s, KeyCode::Enter);
+        match rx.try_recv() {
+            Ok(WsCommand::SendPromptResponse {
+                prompt_id,
+                accepted,
+                reason,
+                values,
+            }) => {
+                assert_eq!(prompt_id, "form-2");
+                assert!(accepted);
+                assert_eq!(reason, "");
+                assert_eq!(values.get("api").map(String::as_str), Some("seex"));
+                assert_eq!(values.get("enabled").map(String::as_str), Some("true"));
+                assert_eq!(values.get("mode").map(String::as_str), Some("a"));
+            }
+            other => panic!("unexpected {:?}", other),
+        }
+        assert!(s.pending_prompt.is_empty());
+    }
+
+    #[test]
+    fn a_form_with_an_empty_required_field_does_not_submit() {
+        let mut s = AppState::new(
+            crate::colors::load_colors(&std::path::PathBuf::from("")),
+            crate::hotkeys::default_hotkeys(),
+        );
+        s.active_window = WindowId::Prompts;
+        s.pending_prompt.push_back(form_pending("form-3", ""));
+        let mut table: supervisor::ProcessTable = Default::default();
+        let plugins: Vec<crate::plugins::Plugin> = Vec::new();
+        let (tx, mut rx) = mpsc::unbounded_channel::<WsCommand>();
+
+        assert!(handle_prompt_key(
+            &mut s,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()),
+            &plugins,
+            &mut table,
+            &tx,
+        ));
+        assert!(rx.try_recv().is_err(), "empty required field must not submit");
+        assert_eq!(s.pending_prompt.len(), 1);
     }
 
     #[test]
@@ -6123,8 +7014,13 @@ mod terminal_hygiene_tests {
             "User DB launch failed",
             "Launched engine",
             "Engine launch failed",
+            // Dev-mode banner: printed at the very top of main, before the UI
+            // (and its raw mode) starts.
+            "[dev] dev mode ON",
             // Teardown of a module process we are killing as we exit.
             "Killing {} (pid {})",
+            // Teardown: operator chose to leave the engine + modules running.
+            "leaving the engine + modules running",
         ];
         for (i, line) in src.lines().enumerate() {
             let t = line.trim();
@@ -6172,6 +7068,7 @@ mod terminal_hygiene_tests {
             WindowId::Log,
             WindowId::Modules,
             WindowId::Chart,
+            WindowId::Metrics,
             WindowId::Prompts,
             WindowId::Users,
             WindowId::StreamManager,
@@ -6242,6 +7139,13 @@ mod engine_lifecycle_tests {
             avg_ms: None,
             ram_bytes: None,
             autostart: false,
+            profiles: Vec::new(),
+            profile_styles: Default::default(),
+            active_profile: "auto".to_string(),
+            in_active_profile: false,
+            is_adapter: false,
+            profile_locked: false,
+            is_control: false,
             live_only: false,
             building: false,
             version: String::new(),
@@ -6348,6 +7252,81 @@ mod engine_lifecycle_tests {
         // The supervisor's own module bookkeeping is NOT cleared: those
         // processes are still running under the TUI.
         assert_eq!(s.module_runs.lock().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn remove_engine_asks_for_confirmation_before_contacting_the_engine() {
+        let mut s = engine_state();
+        let (tx, mut rx) = mpsc::unbounded_channel::<WsCommand>();
+        let mut supervisor: supervisor::ProcessTable = Default::default();
+        let mut plugins: Vec<crate::plugins::Plugin> = Vec::new();
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            dispatch_action(
+                &mut s,
+                Action::RemoveEngine,
+                &mut supervisor,
+                &mut plugins,
+                0,
+                &tx,
+                "127.0.0.1:1".parse().unwrap(),
+                "",
+            )
+            .await
+            .unwrap();
+        });
+        assert!(
+            rx.try_recv().is_err(),
+            "the shutdown query must wait for confirmation"
+        );
+        assert!(s.pending_engine_removal.is_none());
+        assert!(!s.stats.engine_removed);
+        assert_eq!(s.pending_prompt.len(), 1);
+        assert_eq!(
+            s.pending_prompt[0].prompt.prompt_id_uuid7,
+            "tui-local:remove-engine"
+        );
+
+        // Answering no cancels without sending anything.
+        assert!(handle_prompt_key(
+            &mut s,
+            KeyEvent::new(KeyCode::Char('n'), KeyModifiers::empty()),
+            &plugins,
+            &mut supervisor,
+            &tx,
+        ));
+        assert!(s.pending_prompt.is_empty());
+        assert!(rx.try_recv().is_err());
+        assert!(s.pending_engine_removal.is_none());
+
+        // Answering yes on a fresh prompt asks the engine.
+        let mut s = engine_state();
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            dispatch_action(
+                &mut s,
+                Action::RemoveEngine,
+                &mut supervisor,
+                &mut plugins,
+                0,
+                &tx,
+                "127.0.0.1:1".parse().unwrap(),
+                "",
+            )
+            .await
+            .unwrap();
+        });
+        assert!(handle_prompt_key(
+            &mut s,
+            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::empty()),
+            &plugins,
+            &mut supervisor,
+            &tx,
+        ));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(WsCommand::SendQuery { ref query_id, .. }) if query_id == ENGINE_SHUTDOWN_QUERY
+        ));
+        assert!(s.pending_engine_removal.is_some());
+        assert!(s.pending_prompt.is_empty());
     }
 
     /// All three answers are NORMAL outcomes and each has to produce its own
@@ -7007,6 +7986,21 @@ mod engine_lifecycle_tests {
         assert_eq!(mixed.override_port, Some(1234));
     }
 
+    /// `--dev`/`-d` is a switch (takes no value) and does not swallow the next
+    /// flag's value.
+    #[test]
+    fn the_dev_flag_parses_and_takes_no_value() {
+        assert!(!parse_cli(&args(&[])).dev);
+        assert!(parse_cli(&args(&["--dev"])).dev);
+        assert!(parse_cli(&args(&["-d"])).dev);
+        let cli = parse_cli(&args(&["--dev", "--port", "1234"]));
+        assert!(cli.dev);
+        assert_eq!(cli.override_port, Some(1234));
+        // `--noclear` is a switch too.
+        assert!(parse_cli(&args(&["--dev", "--noclear"])).noclear);
+        assert!(!parse_cli(&args(&["--dev"])).noclear);
+    }
+
     /// The pre-existing flags must parse exactly as they did. A refactor of the
     /// hand-rolled loop is precisely where a working flag goes missing without
     /// anyone noticing, and `-p` is `--port` — NOT a free short flag for
@@ -7045,6 +8039,8 @@ mod engine_lifecycle_tests {
                 engine_launch: None,
                 install_root: None,
                 modules_dir: None,
+                dev: false,
+                noclear: false,
             }
         );
         // The install-root / modules-dir value flags parse like every other
@@ -7323,6 +8319,13 @@ mod module_stop_tests {
             avg_ms: None,
             ram_bytes: None,
             autostart: true,
+            profiles: Vec::new(),
+            profile_styles: Default::default(),
+            active_profile: "auto".to_string(),
+            in_active_profile: false,
+            is_adapter: false,
+            profile_locked: false,
+            is_control: false,
             live_only: false,
             building: false,
             version: String::new(),
@@ -7371,6 +8374,8 @@ mod module_stop_tests {
                 ..Default::default()
             },
             text_input: String::new(),
+            form_values: Vec::new(),
+            form_focus: 0,
         });
         s
     }

@@ -20,6 +20,9 @@ pub struct ChartWindow {
     /// True after an `Enter` whose buffer failed to parse, so the prompt can
     /// show an `invalid` hint while the operator edits.
     pub input_error: bool,
+    /// When the custom-window input was opened from the metrics graph, the
+    /// parsed span applies to `stats.metrics_window` instead of `chart_time`.
+    pub input_metrics: bool,
 }
 
 impl ChartWindow {
@@ -29,6 +32,7 @@ impl ChartWindow {
             hovered_platform: None,
             input: None,
             input_error: false,
+            input_metrics: false,
         }
     }
 
@@ -279,6 +283,300 @@ impl ChartWindow {
 
         lines
     }
+
+    /// Best-effort unit suffix for a metric name. The engine does not tag
+    /// samples with units, so this labels the axis by the metric family and
+    /// falls back to no suffix for unknown names.
+    fn metric_unit(metric: &str) -> &'static str {
+        let m = metric.to_ascii_lowercase();
+        if m.contains("cpu") || m.contains("gpu") || m.contains("usage") || m.contains("load") {
+            "%"
+        } else if m.contains("ram") || m.contains("mem") || m.contains("disk") || m.contains("bytes")
+        {
+            "MB"
+        } else {
+            ""
+        }
+    }
+
+    /// The metrics graph's two header lines: the metric selector and the
+    /// source/window/range summary.
+    fn metrics_header_lines(&self, stats: &GlobalStats) -> Vec<Line<'static>> {
+        let mut first = vec![Span::styled("  metrics: ", Style::default().fg(Color::DarkGray))];
+        if stats.metrics.is_empty() {
+            first.push(Span::styled(
+                "(none yet)",
+                Style::default().fg(Color::DarkGray),
+            ));
+        }
+        for (i, metric) in stats.metrics.iter().enumerate() {
+            let selected = i == stats.metrics_selected;
+            let style = if selected {
+                Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(Color::White)
+            };
+            if i > 0 {
+                first.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
+            }
+            first.push(Span::styled(metric.metric.clone(), style));
+        }
+
+        let mut second = Vec::new();
+        if let Some(metric) = stats.selected_metric() {
+            let source = stats.metric_source_for(metric);
+            let source = if source.is_empty() { "*" } else { source.as_str() };
+            second.push(Span::styled(
+                format!("  source:[{}]  ", source),
+                Style::default().fg(Color::White),
+            ));
+            if let Some((mn, mx)) = self.matching_series_range(stats, metric) {
+                let unit = Self::metric_unit(&metric.metric);
+                second.push(Span::styled(
+                    format!("range {:.1}..{:.1}{}  ", mn, mx, unit),
+                    Style::default().fg(Color::DarkGray),
+                ));
+            }
+        }
+        second.push(Span::styled(
+            format!(
+                "win:[{}]  samples:{}",
+                stats.metrics_window.label(),
+                stats.selected_metric().map(|m| m.samples).unwrap_or(0)
+            ),
+            Style::default().fg(Color::DarkGray),
+        ));
+
+        vec![Line::from(first), Line::from(second)]
+    }
+
+    /// The y-range of the currently-cached series, when it matches the current
+    /// metric/source/window selection.
+    fn matching_series_range(
+        &self,
+        stats: &GlobalStats,
+        metric: &crate::db::MetricInfo,
+    ) -> Option<(f32, f32)> {
+        let source = stats.metric_source_for(metric);
+        let chart = stats.metrics_chart.as_ref()?;
+        if chart.metric != metric.metric {
+            return None;
+        }
+        if !source.is_empty() && !chart.source.is_empty() && chart.source != source {
+            return None;
+        }
+        let want = stats.metrics_window.window_secs();
+        if want != 0 && chart.window_secs as u64 != want {
+            return None;
+        }
+        let mut mn = f32::MAX;
+        let mut mx = f32::MIN;
+        for point in &chart.series {
+            mn = mn.min(point.min);
+            mx = mx.max(point.max);
+        }
+        if mn > mx {
+            None
+        } else {
+            Some((mn, mx))
+        }
+    }
+
+    /// Plot the selected metric's series: a filled average area with a lighter
+    /// min..max band above it.
+    fn metrics_chart_lines(&self, area: Rect, stats: &GlobalStats) -> Vec<Line<'static>> {
+        let mut lines = Vec::new();
+        let Some(metric) = stats.selected_metric() else {
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                "  No metrics reported yet",
+                Style::default().fg(Color::DarkGray),
+            )));
+            return lines;
+        };
+        let source = stats.metric_source_for(metric);
+        let want = stats.metrics_window.window_secs();
+        let chart = stats.metrics_chart.as_ref().filter(|c| {
+            c.metric == metric.metric
+                && (source.is_empty() || c.source.is_empty() || c.source == source)
+                && (want == 0 || c.window_secs as u64 == want)
+        });
+        let Some(chart) = chart else {
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                format!("  Waiting for {} ...", metric.metric),
+                Style::default().fg(Color::DarkGray),
+            )));
+            return lines;
+        };
+        if chart.series.is_empty() {
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                format!("  No samples for {} ({})", chart.metric, chart.source),
+                Style::default().fg(Color::DarkGray),
+            )));
+            return lines;
+        }
+
+        let width = area.width.saturating_sub(4) as usize;
+        let height = area.height.saturating_sub(1) as usize;
+        if width == 0 || height == 0 {
+            return lines;
+        }
+
+        let n = chart.series.len();
+        let mut bins: Vec<Option<(f32, u32, f32, f32)>> = vec![None; width];
+        for (i, point) in chart.series.iter().enumerate() {
+            let col = if n > width { i * width / n } else { i };
+            let col = col.min(width.saturating_sub(1));
+            match &mut bins[col] {
+                Some((sum, count, mn, mx)) => {
+                    *sum += point.avg;
+                    *count += 1;
+                    *mn = mn.min(point.min);
+                    *mx = mx.max(point.max);
+                }
+                slot @ None => *slot = Some((point.avg, 1, point.min, point.max)),
+            }
+        }
+
+        let mut ymin = f32::MAX;
+        let mut ymax = f32::MIN;
+        for bin in bins.iter().flatten() {
+            ymin = ymin.min(bin.2);
+            ymax = ymax.max(bin.3);
+        }
+        if !ymin.is_finite() || !ymax.is_finite() {
+            return lines;
+        }
+        if (ymax - ymin).abs() < f32::EPSILON {
+            ymax = ymin + 1.0;
+        }
+
+        for row in 0..height {
+            let value = ymax - (row as f32 + 0.5) / height as f32 * (ymax - ymin);
+            let mut spans = vec![Span::styled("  ", Style::default())];
+            for bin in &bins {
+                let (ch, style) = match bin {
+                    Some((sum, count, mn, mx)) => {
+                        let avg = *sum / *count as f32;
+                        if value <= avg {
+                            ("█", Style::default().fg(Color::Cyan))
+                        } else if value >= *mn && value <= *mx {
+                            ("░", Style::default().fg(Color::DarkGray))
+                        } else {
+                            (" ", Style::default())
+                        }
+                    }
+                    None => (" ", Style::default()),
+                };
+                spans.push(Span::styled(ch, style));
+            }
+            lines.push(Line::from(spans));
+        }
+
+        let mut axis = vec![Span::styled("  └", Style::default().fg(Color::DarkGray))];
+        axis.push(Span::styled(
+            "─".repeat(width.saturating_sub(1)),
+            Style::default().fg(Color::DarkGray),
+        ));
+        lines.push(Line::from(axis));
+
+        lines
+    }
+
+    /// Keep `metrics_source` valid for the newly selected metric.
+    fn sync_metric_source(stats: &mut GlobalStats) {
+        if let Some(metric) = stats.selected_metric() {
+            if !metric.sources.iter().any(|s| s == &stats.metrics_source) {
+                stats.metrics_source = metric.sources.first().cloned().unwrap_or_default();
+            }
+        }
+    }
+
+    fn handle_metrics_key(
+        &mut self,
+        key: crossterm::event::KeyEvent,
+        stats: &mut GlobalStats,
+    ) -> Option<Action> {
+        use crossterm::event::KeyCode;
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') | KeyCode::Char('w') => {
+                if !stats.metrics.is_empty() {
+                    stats.metrics_selected = stats.metrics_selected.saturating_sub(1);
+                    Self::sync_metric_source(stats);
+                }
+                Some(Action::Noop)
+            }
+            KeyCode::Down | KeyCode::Char('j') | KeyCode::Char('s') => {
+                if !stats.metrics.is_empty() {
+                    stats.metrics_selected =
+                        (stats.metrics_selected + 1).min(stats.metrics.len() - 1);
+                    Self::sync_metric_source(stats);
+                }
+                Some(Action::Noop)
+            }
+            KeyCode::Left | KeyCode::Char('h') | KeyCode::Char('a') => {
+                self.step_metric_source(stats, false);
+                Some(Action::Noop)
+            }
+            KeyCode::Right | KeyCode::Char('l') | KeyCode::Char('d') => {
+                self.step_metric_source(stats, true);
+                Some(Action::Noop)
+            }
+            KeyCode::Char('[') => {
+                stats.metrics_window = stats.metrics_window.prev();
+                Some(Action::Noop)
+            }
+            KeyCode::Char(']') => {
+                stats.metrics_window = stats.metrics_window.next();
+                Some(Action::Noop)
+            }
+            KeyCode::Char('1') => {
+                stats.metrics_window = ChartTime::Secs(5 * 60);
+                Some(Action::Noop)
+            }
+            KeyCode::Char('2') => {
+                stats.metrics_window = ChartTime::Secs(3600);
+                Some(Action::Noop)
+            }
+            KeyCode::Char('3') => {
+                stats.metrics_window = ChartTime::Secs(6 * 3600);
+                Some(Action::Noop)
+            }
+            KeyCode::Char('4') => {
+                stats.metrics_window = ChartTime::Secs(24 * 3600);
+                Some(Action::Noop)
+            }
+            KeyCode::Char('5') => {
+                self.input = Some(String::new());
+                self.input_error = false;
+                self.input_metrics = true;
+                Some(Action::Noop)
+            }
+            KeyCode::Char('W') => Some(Action::PopOut("chart".to_string())),
+            _ => None,
+        }
+    }
+
+    fn step_metric_source(&self, stats: &mut GlobalStats, forward: bool) {
+        let (sources, current) = match stats.selected_metric() {
+            Some(metric) => (metric.sources.clone(), stats.metric_source_for(metric)),
+            None => return,
+        };
+        if sources.is_empty() {
+            return;
+        }
+        let idx = sources.iter().position(|s| *s == current).unwrap_or(0);
+        let next = if forward {
+            (idx + 1) % sources.len()
+        } else if idx == 0 {
+            sources.len() - 1
+        } else {
+            idx - 1
+        };
+        stats.metrics_source = sources[next].clone();
+    }
 }
 
 impl Window for ChartWindow {
@@ -291,7 +589,11 @@ impl Window for ChartWindow {
         };
 
         let block = Block::default()
-            .title(format!(" message chart [{}] ", stats.chart_time.short_label()))
+            .title(if stats.metrics_mode {
+                format!(" metrics chart [{}] ", stats.metrics_window.short_label())
+            } else {
+                format!(" message chart [{}] ", stats.chart_time.short_label())
+            })
             .borders(Borders::ALL)
             .border_style(Style::default().fg(border_color));
 
@@ -301,7 +603,11 @@ impl Window for ChartWindow {
         // clipped off the right edge on a narrow terminal. `inner` is shadowed
         // with the bar's content rect so the toolbar and chart stop short of any
         // rows the wrapped bar claims.
-        let mut hotkey_text = "nav:[h|l|a|d|arrows] win:[[ ]]".to_string();
+        let mut hotkey_text = if stats.metrics_mode {
+            "mode:[m] metric:[j|k] source:[h|l] win:[[ ]]".to_string()
+        } else {
+            "nav:[h|l|a|d|arrows] win:[[ ]]".to_string()
+        };
         hotkey_text.push(' ');
         hotkey_text.push_str(&hotkeys.format_window(
             "chart",
@@ -314,31 +620,35 @@ impl Window for ChartWindow {
         );
         let inner = hotkey.content;
 
-        // Toolbar (top 1 line)
-        let toolbar_area = Rect {
+        // Header: the message chart has one toolbar line, the metrics graph has
+        // a metric selector plus a source/window/range line.
+        let header_height = if stats.metrics_mode { 2 } else { 1 };
+        let header_area = Rect {
             x: inner.x,
             y: inner.y,
             width: inner.width,
-            height: 1,
+            height: header_height,
         };
+        let header = if stats.metrics_mode {
+            self.metrics_header_lines(stats)
+        } else {
+            vec![self.toolbar_line(stats, colors)]
+        };
+        Paragraph::new(header).render(header_area, buf);
 
-        let toolbar = self.toolbar_line(stats, colors);
-        let toolbar_para = Paragraph::new(toolbar);
-        toolbar_para.render(toolbar_area, buf);
-
-        // Custom-window input prompt (one line below the toolbar) while the
+        // Custom-window input prompt (one line below the header) while the
         // operator is typing. The chart shifts down to make room for it.
-        let chart_top = if self.input.is_some() && inner.height > 1 {
+        let chart_top = if self.input.is_some() && inner.height > header_height {
             let prompt_area = Rect {
                 x: inner.x,
-                y: inner.y + 1,
+                y: inner.y + header_height,
                 width: inner.width,
                 height: 1,
             };
             Paragraph::new(self.input_prompt_line()).render(prompt_area, buf);
-            inner.y + 2
+            inner.y + header_height + 1
         } else {
-            inner.y + 1
+            inner.y + header_height
         };
 
         // Chart area (below toolbar / prompt)
@@ -349,7 +659,11 @@ impl Window for ChartWindow {
             height: inner.height.saturating_sub(chart_top - inner.y),
         };
 
-        let chart_lines = self.chart_lines(chart_area, stats, colors);
+        let chart_lines = if stats.metrics_mode {
+            self.metrics_chart_lines(chart_area, stats)
+        } else {
+            self.chart_lines(chart_area, stats, colors)
+        };
         let chart_para = Paragraph::new(chart_lines);
         chart_para.render(chart_area, buf);
 
@@ -403,9 +717,14 @@ impl Window for ChartWindow {
                         .and_then(crate::db::parse_chart_time);
                     match parsed {
                         Some(t) => {
-                            stats.chart_time = t;
+                            if self.input_metrics {
+                                stats.metrics_window = t;
+                            } else {
+                                stats.chart_time = t;
+                            }
                             self.input = None;
                             self.input_error = false;
+                            self.input_metrics = false;
                         }
                         None => self.input_error = true,
                     }
@@ -413,6 +732,19 @@ impl Window for ChartWindow {
                 _ => {}
             }
             return Some(Action::Noop);
+        }
+
+        // `m` toggles between the message chart and the metrics graph.
+        if key.code == crossterm::event::KeyCode::Char('m') {
+            stats.metrics_mode = !stats.metrics_mode;
+            if stats.metrics_mode {
+                Self::sync_metric_source(stats);
+            }
+            return Some(Action::Noop);
+        }
+
+        if stats.metrics_mode {
+            return self.handle_metrics_key(key, stats);
         }
 
         match key.code {
@@ -444,6 +776,7 @@ impl Window for ChartWindow {
             crossterm::event::KeyCode::Char('5') => {
                 self.input = Some(String::new());
                 self.input_error = false;
+                self.input_metrics = false;
                 Some(Action::Noop)
             }
             crossterm::event::KeyCode::Char('h')
@@ -687,6 +1020,13 @@ mod tests {
             avg_ms: None,
             ram_bytes: None,
             autostart: false,
+            profiles: Vec::new(),
+            profile_styles: Default::default(),
+            active_profile: "auto".to_string(),
+            in_active_profile: false,
+            is_adapter: false,
+            profile_locked: false,
+            is_control: false,
             live_only: false,
             building: false,
             version: String::new(),
@@ -797,5 +1137,87 @@ mod tests {
         assert_eq!(stats.chart_time, before, "Esc keeps the current window");
         assert!(w.input.is_none());
         assert!(!w.input_error);
+    }
+
+    fn metrics_stats() -> GlobalStats {
+        let mut stats = GlobalStats::default();
+        stats.metrics = vec![
+            crate::db::MetricInfo {
+                metric: "cpu".into(),
+                sources: vec!["engine".into(), "web-chat".into()],
+                samples: 10,
+                latest: 0.0,
+                latest_ms: 0,
+            },
+            crate::db::MetricInfo {
+                metric: "ram".into(),
+                sources: vec!["engine".into()],
+                samples: 5,
+                latest: 0.0,
+                latest_ms: 0,
+            },
+        ];
+        stats.metrics_chart = Some(crate::db::MetricsChart {
+            metric: "cpu".into(),
+            source: "engine".into(),
+            window_secs: stats.metrics_window.window_secs() as u32,
+            buckets: 2,
+            bucket_ms: 60_000,
+            start_ms: 0,
+            series: vec![
+                crate::db::MetricPoint { bucket: 0, t_ms: 0, avg: 1.0, max: 2.0, min: 0.5, n: 1 },
+                crate::db::MetricPoint { bucket: 1, t_ms: 60_000, avg: 3.0, max: 4.0, min: 2.0, n: 1 },
+            ],
+        });
+        stats
+    }
+
+    #[test]
+    fn m_toggles_the_metrics_mode() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut w = ChartWindow::new();
+        let mut stats = metrics_stats();
+        let m = KeyEvent::new(KeyCode::Char('m'), KeyModifiers::empty());
+        assert!(!stats.metrics_mode);
+        w.handle_key(m, &mut stats);
+        assert!(stats.metrics_mode);
+        w.handle_key(m, &mut stats);
+        assert!(!stats.metrics_mode);
+    }
+
+    #[test]
+    fn metrics_keys_change_metric_source_and_window() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut w = ChartWindow::new();
+        let mut stats = metrics_stats();
+        stats.metrics_mode = true;
+        let key = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::empty());
+
+        w.handle_key(key('j'), &mut stats);
+        assert_eq!(stats.metrics_selected, 1, "j moves to the next metric");
+        assert_eq!(stats.metrics_source, "engine", "source re-synced to the new metric");
+        w.handle_key(key('k'), &mut stats);
+        assert_eq!(stats.metrics_selected, 0);
+
+        w.handle_key(key('l'), &mut stats);
+        assert_eq!(stats.metrics_source, "web-chat", "l moves to the next source");
+        let before = stats.metrics_window;
+        w.handle_key(key('['), &mut stats);
+        assert_eq!(stats.metrics_window, before.prev(), "[ steps the metrics window down");
+    }
+
+    #[test]
+    fn metrics_chart_renders_without_panicking() {
+        use ratatui::buffer::Buffer;
+        use ratatui::layout::Rect;
+        let mut w = ChartWindow::new();
+        let mut stats = metrics_stats();
+        stats.metrics_mode = true;
+        let colors = crate::colors::default_colors();
+        let area = Rect::new(0, 0, 40, 12);
+        let mut buf = Buffer::empty(area);
+        w.render(area, &mut buf, true, &stats, &colors, &crate::hotkeys::default_hotkeys(), &[]);
+        let lines = w.metrics_chart_lines(Rect::new(0, 0, 30, 8), &stats);
+        assert!(lines.len() >= 2, "chart renders body + axis");
     }
 }

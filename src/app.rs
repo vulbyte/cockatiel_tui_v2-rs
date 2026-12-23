@@ -142,6 +142,10 @@ pub enum WindowId {
     Log,
     Modules,
     Chart,
+    /// Metrics viewer: the `stats_metrics` catalog plus a charted
+    /// `stats_chart` series for the selected metric. Additive to the chart
+    /// window's metrics mode (separate pane, own refresh/sort state).
+    Metrics,
     Prompts,
     /// Detached pop-out user database view. NOT part of the embedded window
     /// cycle (`all()`), so it never joins the focus rotation.
@@ -150,7 +154,7 @@ pub enum WindowId {
     /// thumbnail. Writes `stream_control`; the adapters poll `stream_schedule`.
     StreamManager,
     /// Detached user-management view: fuzzy search + per-user action menu
-    /// (reprimand / commendation / score adjust / link account). Like `Users`,
+    /// (demerit / merit / score adjust / link account). Like `Users`,
     /// NOT part of the embedded window cycle.
     UserManagement,
     /// Audit view: held-for-review messages, approved or rejected in place. The
@@ -170,6 +174,7 @@ impl WindowId {
             WindowId::Log => "log",
             WindowId::Modules => "modules",
             WindowId::Chart => "chart",
+            WindowId::Metrics => "metrics",
             WindowId::Prompts => "prompts",
             WindowId::Users => "users",
             WindowId::StreamManager => "stream_manager",
@@ -185,6 +190,7 @@ impl WindowId {
             WindowId::Log => "log",
             WindowId::Modules => "modules",
             WindowId::Chart => "message chart",
+            WindowId::Metrics => "metrics",
             WindowId::Prompts => "prompts",
             WindowId::Users => "user database",
             WindowId::StreamManager => "stream manager",
@@ -379,6 +385,11 @@ pub struct PendingPrompt {
     pub deadline: Instant,
     /// Typed text for free-text prompts (`prompt.input_label` is non-empty).
     pub text_input: String,
+    /// One value per `prompt.fields` entry, prefilled from each field's
+    /// `initial` (booleans default to "false"). Empty for non-form prompts.
+    pub form_values: Vec<String>,
+    /// Which form field currently has focus. Ignored when not a form.
+    pub form_focus: usize,
 }
 
 /// A credential-entry session answered through the prompt subwindow: one
@@ -522,6 +533,18 @@ pub trait Window {
         _current: u32,
         _tiers: Vec<crate::db::AuthorityTier>,
     ) {}
+    /// Open the module profiles manager with the current profile snapshot and
+    /// every discovered module name (for the membership editor). Only the
+    /// modules window implements it.
+    fn open_profiles_dialog(
+        &mut self,
+        _profiles: Vec<crate::db::ProfileStatus>,
+        _active: String,
+        _module_names: Vec<String>,
+    ) {}
+    /// Open the database manager dialog. Only the modules window implements it;
+    /// the caller fetches `db_info` alongside.
+    fn open_db_manager_dialog(&mut self) {}
     /// The module whose config the editor most recently saved, if any (cleared
     /// when read). Lets the app warn that the module must be restarted.
     fn take_saved_module(&mut self) -> Option<String> { None }
@@ -619,6 +642,15 @@ pub struct AppState {
     pub layout_path: Option<std::path::PathBuf>,
     /// Accessibility: whether the F1 help/tooltip modal is open.
     pub help_open: bool,
+    /// Whether the "layouts" preset picker is open.
+    pub layouts_open: bool,
+    /// Cursor row in the layouts picker.
+    pub layouts_cursor: usize,
+    /// Whether the "shut down the engine as well?" quit prompt is open.
+    pub quit_prompt_open: bool,
+    /// When the operator quits and chooses NOT to shut down the engine, this is
+    /// set so the teardown leaves the supervised engine + modules running.
+    pub keep_engine_on_exit: bool,
     /// Accessibility: whether spatial TTS announcements are enabled.
     pub tts_enabled: bool,
     /// The active TTS backend (muted when disabled).
@@ -823,6 +855,27 @@ pub(crate) fn centered_overlay_rect(viewport: Rect, width: u16, height: u16) -> 
     Some(Rect { x, y, width: w, height: h })
 }
 
+/// The centered rect of the layouts picker (shared by render + mouse hit-test).
+pub fn layouts_modal_rect(size: Rect) -> Option<Rect> {
+    let names = crate::bsp::preset_names();
+    let mut w = 22u16;
+    for n in names {
+        w = w.max(n.len() as u16 + 4);
+    }
+    let h = names.len() as u16 + 2;
+    centered_overlay_rect(size, w, h)
+}
+
+/// The bottom-left "layouts" button rect in the status bar.
+pub fn layouts_button_rect(size: Rect) -> Rect {
+    Rect {
+        x: 0,
+        y: size.height.saturating_sub(1),
+        width: 9, // " layouts "
+        height: 1,
+    }
+}
+
 /// Word-wrap `text` to at most `max_w` display columns, hard-breaking tokens
 /// wider than a line so a long URL can never overflow the pop-up.
 fn wrap_display(text: &str, max_w: usize) -> Vec<String> {
@@ -882,12 +935,20 @@ fn wrap_display(text: &str, max_w: usize) -> Vec<String> {
 impl AppState {
     pub fn new(colors: ColorConfig, hotkeys: HotkeyConfig) -> Self {
         let tree = crate::bsp::default_tree();
+        let stats = GlobalStats {
+            refresh_while_unfocused: crate::supervisor::refresh_while_unfocused(),
+            ..Default::default()
+        };
         Self {
             active_window: tree.focused_view().window_id(),
             tree,
             dropdown: DropdownState::default(),
             layout_path: None,
             help_open: false,
+            layouts_open: false,
+            layouts_cursor: 0,
+            quit_prompt_open: false,
+            keep_engine_on_exit: false,
             tts_enabled: false,
             tts: Box::new(crate::tts::MutedBackend),
             terminal_emulator: None,
@@ -897,7 +958,7 @@ impl AppState {
             support_popup_selected: false,
             support_popup_shown: false,
             force_full_redraw: false,
-            stats: GlobalStats::default(),
+            stats,
             colors,
             hotkeys,
             connected: false,
@@ -1029,7 +1090,7 @@ impl AppState {
     }
 
     pub fn handle_global_key(&mut self, key: KeyEvent) -> Option<Action> {
-        if let Some(action) = self.hotkeys.global.get(&key) {
+        if let Some(action) = self.hotkeys.global_action(&key) {
             match action {
                 Action::FocusLeft | Action::FocusUp | Action::FocusPrev => {
                     self.tree.focus_prev();
@@ -1162,6 +1223,33 @@ impl AppState {
     pub fn close_help(&mut self) {
         self.help_open = false;
         self.tts.speak("Context closed, returning to editor.");
+    }
+
+    /// Open the layouts preset picker.
+    pub fn open_layouts(&mut self) {
+        self.layouts_open = true;
+        self.layouts_cursor = 0;
+    }
+
+    pub fn close_layouts(&mut self) {
+        self.layouts_open = false;
+    }
+
+    /// Open the "shut down the engine as well?" quit confirmation.
+    pub fn open_quit_prompt(&mut self) {
+        self.quit_prompt_open = true;
+    }
+
+    /// Apply preset layout `idx` to the tree. Returns false for a bad index.
+    pub fn apply_layout_preset(&mut self, idx: usize) -> bool {
+        match crate::bsp::preset_tree(idx) {
+            Some(tree) => {
+                self.tree = tree;
+                self.sync_active_window();
+                true
+            }
+            None => false,
+        }
     }
 
     /// The autostart support note shown once per TUI session.
@@ -1347,7 +1435,63 @@ impl AppState {
             if self.support_popup_open {
                 self.render_support_popup(frame, size);
             }
+            if self.layouts_open {
+                self.render_layouts_modal(frame, size);
+            }
+            if self.quit_prompt_open {
+                self.render_quit_prompt(frame, size);
+            }
         }
+    }
+
+    /// Render the "shut down the engine as well?" quit prompt.
+    fn render_quit_prompt(&self, frame: &mut ratatui::Frame, size: ratatui::layout::Rect) {
+        use ratatui::style::{Color, Style};
+        use ratatui::text::{Line, Span};
+        use ratatui::widgets::{Block, Borders, Clear, Paragraph, Widget};
+        let widest = "Shut down the engine as well? (y/n, Esc to cancel)".len() as u16;
+        let Some(area) = centered_overlay_rect(size, widest + 4, 6) else { return };
+        frame.buffer_mut().set_style(area, Style::default().bg(Color::Black));
+        Clear.render(area, frame.buffer_mut());
+        let text = vec![
+            Line::from(Span::styled("Shut down the engine as well?", Style::default().fg(Color::Yellow))),
+            Line::from(Span::styled("[y] yes — stop the engine + modules", Style::default().fg(Color::Green))),
+            Line::from(Span::styled("[n] no — leave them running", Style::default().fg(Color::Cyan))),
+            Line::from(Span::styled("Esc to cancel", Style::default().fg(Color::DarkGray))),
+        ];
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .style(Style::default().bg(Color::Black))
+            .title(" quit ")
+            .border_style(Style::default().fg(Color::Cyan));
+        Paragraph::new(text).block(block).render(area, frame.buffer_mut());
+    }
+
+    /// Render the layouts preset picker (a centered list).
+    fn render_layouts_modal(&self, frame: &mut ratatui::Frame, size: ratatui::layout::Rect) {
+        use ratatui::style::{Color, Modifier, Style};
+        use ratatui::text::{Line, Span};
+        use ratatui::widgets::{Block, Borders, Clear, Paragraph, Widget};
+        let Some(area) = layouts_modal_rect(size) else { return };
+        frame.buffer_mut().set_style(area, Style::default().bg(Color::Black));
+        Clear.render(area, frame.buffer_mut());
+        let names = crate::bsp::preset_names();
+        let mut lines: Vec<Line> = Vec::new();
+        for (i, name) in names.iter().enumerate() {
+            let sel = i == self.layouts_cursor;
+            let style = if sel {
+                Style::default().fg(Color::Black).bg(Color::White).add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(Color::White).bg(Color::Black)
+            };
+            lines.push(Line::from(Span::styled(format!(" {} ", name), style)));
+        }
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .style(Style::default().bg(Color::Black))
+            .title(" layouts ")
+            .border_style(Style::default().fg(Color::Cyan));
+        Paragraph::new(lines).block(block).render(area, frame.buffer_mut());
     }
 
     /// Render the autostart support pop-up: a centered bordered modal with the
@@ -1651,18 +1795,23 @@ mod tests {
         assert_eq!(d.selected(), Some(items[d.cursor]));
     }
 
-    /// Regression for backlog #8: from `logs`, moving down highlights
-    /// `module_manager`; Enter must commit that, not the old `all()[cursor]`
-    /// result (`prompts`).
+    /// Regression for backlog #8: from `logs`, moving down highlights the
+    /// next entry in the DISPLAYED (alphabetical) order; Enter must commit
+    /// that, not the old `all()[cursor]` result.
     #[test]
     fn enter_commits_the_highlighted_view() {
+        let expected = crate::bsp::ViewType::all_sorted()
+            .into_iter()
+            .skip_while(|v| *v != crate::bsp::ViewType::Logs)
+            .nth(1)
+            .expect("logs has a successor");
         let mut s = state_with_single_leaf(crate::bsp::ViewType::Logs);
         s.dropdown.open("pane", crate::bsp::ViewType::Logs);
         s.dropdown.cursor_down();
-        assert_eq!(s.dropdown.selected(), Some(crate::bsp::ViewType::ModuleManager));
+        assert_eq!(s.dropdown.selected(), Some(expected));
         assert!(s.confirm_dropdown());
-        assert_eq!(s.tree.view_at("pane"), Some(crate::bsp::ViewType::ModuleManager));
-        assert_eq!(s.active_window, crate::bsp::ViewType::ModuleManager.window_id());
+        assert_eq!(s.tree.view_at("pane"), Some(expected));
+        assert_eq!(s.active_window, expected.window_id());
     }
 
     #[test]
@@ -2271,6 +2420,8 @@ mod screen_shape_tests {
             deadline: Instant::now() + Duration::from_secs(30),
             prompt: cockatiel_client::proto::Prompt::default(),
             text_input: String::new(),
+            form_values: Vec::new(),
+            form_focus: 0,
         });
         assert_ne!(shape(&s), base, "prompt_count");
 
@@ -2622,6 +2773,13 @@ mod shared_snapshot_tests {
             avg_ms: None,
             ram_bytes: None,
             autostart: false,
+            profiles: Vec::new(),
+            profile_styles: Default::default(),
+            active_profile: "auto".to_string(),
+            in_active_profile: false,
+            is_adapter: false,
+            profile_locked: false,
+            is_control: false,
             live_only: false,
             building: false,
             version: String::new(),
