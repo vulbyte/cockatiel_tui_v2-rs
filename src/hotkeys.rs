@@ -187,6 +187,34 @@ pub enum Action {
     /// Execute the stats cleanup for the carried day count (`db_cleanup`).
     /// Produced by the database manager after its confirmation step.
     DbCleanup(u32),
+    /// Open the Remote Nodes panel in the modules window (`Shift+F`) and fetch
+    /// `node_list`.
+    OpenRemoteNodes,
+    /// Re-fetch `node_list` for the open Remote Nodes panel.
+    NodeRefresh,
+    /// Ask the engine to connect to a remote node (`node_connect`).
+    NodeConnect {
+        host: String,
+        port: u16,
+        name: String,
+        modules: Vec<String>,
+        start: bool,
+    },
+    /// Approve a pending remote node (`node_approve`).
+    NodeApprove(String),
+    /// Deny a pending remote node (`node_deny`).
+    NodeDeny(String),
+    /// Make a remote node listen on an address/port (`node_set_listen`).
+    NodeSetListen {
+        node_id: String,
+        bind_addr: String,
+        port: u16,
+        enabled: bool,
+    },
+    /// Place a module on a remote node (`node_place`).
+    NodePlace { module_name: String, node_id: String },
+    /// Remove a module's remote placement (`node_unplace`).
+    NodeUnplace(String),
     Noop,
 }
 
@@ -410,6 +438,8 @@ fn parse_action(s: &str) -> Action {
         "DbManagerRefresh" => Action::DbManagerRefresh,
         "DbCleanupPreview" => Action::DbCleanupPreview(0),
         "DbCleanup" => Action::DbCleanup(0),
+        "OpenRemoteNodes" => Action::OpenRemoteNodes,
+        "NodeRefresh" => Action::NodeRefresh,
         _ => Action::Noop,
     }
 }
@@ -544,6 +574,14 @@ pub fn action_label(action: &Action) -> &'static str {
         Action::DbManagerRefresh => "db-refresh",
         Action::DbCleanupPreview(_) => "db-preview",
         Action::DbCleanup(_) => "db-cleanup",
+        Action::OpenRemoteNodes => "nodes",
+        Action::NodeRefresh => "nodes-refresh",
+        Action::NodeConnect { .. } => "node-connect",
+        Action::NodeApprove(_) => "node-approve",
+        Action::NodeDeny(_) => "node-deny",
+        Action::NodeSetListen { .. } => "node-listen",
+        Action::NodePlace { .. } => "node-place",
+        Action::NodeUnplace(_) => "node-unplace",
         Action::Quit => "quit",
         Action::FocusNext => "window-next",
         Action::FocusPrev => "window-prev",
@@ -884,6 +922,10 @@ pub fn default_hotkeys() -> HotkeyConfig {
     // `M` opens the database manager (inspect targets, stats cleanup preview /
     // execute). Shift+M is free in the modules and global maps.
     insert_shifted(&mut module_actions, 'M', Action::OpenDatabaseManager);
+    // `F` opens the Remote Nodes panel ("fleet"). `N` is already the add-module
+    // browser and every other mnemonic letter is taken; `F` is free in both
+    // the modules and global maps.
+    insert_shifted(&mut module_actions, 'F', Action::OpenRemoteNodes);
 
     let mut chart_actions = HashMap::new();
     chart_actions.insert(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::empty()), Action::TimeWindow5m);

@@ -891,7 +891,7 @@ fn hint_labels(row: GroupedRow, engine_removed: bool) -> &'static [&'static str]
         // (`select`/`popout`/`users`). The pause toggle is global and is
         // appended by the caller. Offering start/stop/del on a header would
         // promise an action the press refuses (see `is_module_scoped`).
-        EntryKind::Header => &["profiles", "select", "popout", "users"],
+        EntryKind::Header => &["profiles", "nodes", "select", "popout", "users"],
         // The engine: open its own config, start/stop it, and — while there IS
         // one — restart or remove it. `select`/`popout`/`users` act on the
         // WINDOW, so they mean the same thing on every row. `start`/`stop` are
@@ -900,13 +900,13 @@ fn hint_labels(row: GroupedRow, engine_removed: bool) -> &'static [&'static str]
         // module. The rest — del/auto/copy/creds/clear/test — is module-only
         // and is refused on the engine row (see `is_module_scoped`), so
         // advertising it would promise an action the key press refuses.
-        EntryKind::Engine if engine_removed => &["edit", "profiles", "select", "popout", "users"],
+        EntryKind::Engine if engine_removed => &["edit", "profiles", "nodes", "select", "popout", "users"],
         EntryKind::Engine => &[
-            "edit", "start", "stop", "restart", "detach", "profiles", "select", "popout", "users",
+            "edit", "start", "stop", "restart", "detach", "profiles", "nodes", "select", "popout", "users",
         ],
         EntryKind::Module(_) => &[
             "start", "stop", "del", "cost", "rank", "auto", "live-only", "copy", "creds", "edit",
-            "clear", "test", "profiles", "select", "popout", "users",
+            "clear", "test", "profiles", "nodes", "select", "popout", "users",
         ],
     }
 }
@@ -1212,6 +1212,10 @@ enum ModuleDialog {
     /// A plain informational popup (e.g. "adapters cannot be disabled"). Any key
     /// dismisses it.
     Notice { message: String },
+    /// `Shift+F`: remote node management panel. Holds a cached `node_list`
+    /// snapshot updated by responses from the engine, the selection, and the
+    /// active form (connect / listen / place / unplace).
+    RemoteNodes(RemoteNodesState),
 }
 
 /// Whether a [`ModuleDialog::ProfileName`] is creating a new profile or renaming
@@ -1220,6 +1224,704 @@ enum ModuleDialog {
 enum ProfileNameMode {
     Create,
     Rename(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct RemoteNodeInstance {
+    module_name: String,
+    state: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct RemoteNodeInfo {
+    node_id: String,
+    name: String,
+    online: bool,
+    pending: bool,
+    approved: bool,
+    address: String,
+    placements: Vec<String>,
+    instances: Vec<RemoteNodeInstance>,
+}
+
+impl RemoteNodeInfo {
+    fn display_name(&self) -> String {
+        if !self.name.trim().is_empty() {
+            self.name.trim().to_string()
+        } else if !self.node_id.trim().is_empty() {
+            short_node_id(&self.node_id)
+        } else {
+            "(unnamed)".to_string()
+        }
+    }
+
+    fn display_address(&self) -> String {
+        if self.address.trim().is_empty() {
+            "—".to_string()
+        } else {
+            self.address.trim().to_string()
+        }
+    }
+
+    fn placements_text(&self) -> String {
+        if self.placements.is_empty() {
+            "—".to_string()
+        } else {
+            self.placements.join(",")
+        }
+    }
+
+    fn instances_text(&self) -> String {
+        if self.instances.is_empty() {
+            return "—".to_string();
+        }
+        self.instances
+            .iter()
+            .map(|i| {
+                let name = if i.module_name.trim().is_empty() {
+                    "?"
+                } else {
+                    i.module_name.trim()
+                };
+                let state = if i.state.trim().is_empty() {
+                    "unknown"
+                } else {
+                    i.state.trim()
+                };
+                format!("{name}:{state}")
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+fn short_node_id(node_id: &str) -> String {
+    let trimmed = node_id.trim();
+    let mut short: String = trimmed.chars().take(8).collect();
+    if trimmed.chars().count() > 8 {
+        short.push('…');
+    }
+    short
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct RemoteStatus {
+    text: String,
+    error: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct RemoteNodesState {
+    nodes: Vec<RemoteNodeInfo>,
+    pending: Vec<RemoteNodeInfo>,
+    loaded: bool,
+    /// Combined selection index: `0..nodes.len()` are nodes, the rest are
+    /// pending nodes in the approval section.
+    selected: usize,
+    scroll: usize,
+    status: Option<RemoteStatus>,
+    form: Option<RemoteNodeForm>,
+}
+
+impl RemoteNodesState {
+    fn new() -> Self {
+        Self {
+            nodes: Vec::new(),
+            pending: Vec::new(),
+            loaded: false,
+            selected: 0,
+            scroll: 0,
+            status: None,
+            form: None,
+        }
+    }
+
+    fn total_items(&self) -> usize {
+        self.nodes.len() + self.pending.len()
+    }
+
+    fn clamp_selection(&mut self) {
+        let total = self.total_items();
+        if total == 0 {
+            self.selected = 0;
+        } else if self.selected >= total {
+            self.selected = total - 1;
+        }
+    }
+
+    fn selected_node(&self) -> Option<&RemoteNodeInfo> {
+        self.nodes.get(self.selected)
+    }
+
+    fn selected_pending(&self) -> Option<&RemoteNodeInfo> {
+        if self.selected < self.nodes.len() {
+            None
+        } else {
+            self.pending.get(self.selected - self.nodes.len())
+        }
+    }
+
+    fn set_status(&mut self, text: impl Into<String>, error: bool) {
+        self.status = Some(RemoteStatus {
+            text: text.into(),
+            error,
+        });
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum RemoteNodeForm {
+    Connect(ConnectForm),
+    Listen(ListenForm),
+    Place(PlaceForm),
+    Unplace(UnplaceForm),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct ConnectForm {
+    host: String,
+    port: String,
+    name: String,
+    modules: String,
+    start: bool,
+    focus: usize,
+}
+
+impl Default for ConnectForm {
+    fn default() -> Self {
+        Self {
+            host: "127.0.0.1".to_string(),
+            port: String::new(),
+            name: String::new(),
+            modules: "tts-rs".to_string(),
+            start: true,
+            focus: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct ListenForm {
+    node_id: String,
+    node_label: String,
+    bind_addr: String,
+    port: String,
+    enabled: bool,
+    focus: usize,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct PlaceForm {
+    node_id: String,
+    node_label: String,
+    module_name: String,
+    focus: usize,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct UnplaceForm {
+    node_label: String,
+    module_name: String,
+    focus: usize,
+}
+
+fn parse_remote_port(text: &str) -> Result<u16, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err("Port is required".to_string());
+    }
+    match trimmed.parse::<u16>() {
+        Ok(0) | Err(_) => Err("Port must be a number 1-65535".to_string()),
+        Ok(p) => Ok(p),
+    }
+}
+
+fn validate_remote_host(text: &str) -> Result<String, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err("Host/IP is required".to_string());
+    }
+    if trimmed.chars().any(|c| c.is_whitespace()) {
+        return Err("Host/IP must not contain spaces".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+fn parse_remote_modules(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for part in text.split(',') {
+        let name = part.trim();
+        if !name.is_empty() && !out.iter().any(|m| m == name) {
+            out.push(name.to_string());
+        }
+    }
+    out
+}
+
+impl RemoteNodeForm {
+    fn field_count(&self) -> usize {
+        match self {
+            RemoteNodeForm::Connect(_) => 5,
+            RemoteNodeForm::Listen(_) => 3,
+            RemoteNodeForm::Place(_) => 1,
+            RemoteNodeForm::Unplace(_) => 1,
+        }
+    }
+
+    fn focus(&self) -> usize {
+        match self {
+            RemoteNodeForm::Connect(f) => f.focus,
+            RemoteNodeForm::Listen(f) => f.focus,
+            RemoteNodeForm::Place(f) => f.focus,
+            RemoteNodeForm::Unplace(f) => f.focus,
+        }
+    }
+
+    fn set_focus(&mut self, focus: usize) {
+        match self {
+            RemoteNodeForm::Connect(f) => f.focus = focus,
+            RemoteNodeForm::Listen(f) => f.focus = focus,
+            RemoteNodeForm::Place(f) => f.focus = focus,
+            RemoteNodeForm::Unplace(f) => f.focus = focus,
+        }
+    }
+
+    fn is_bool_focus(&self) -> bool {
+        match self {
+            RemoteNodeForm::Connect(f) => f.focus == 4,
+            RemoteNodeForm::Listen(f) => f.focus == 2,
+            _ => false,
+        }
+    }
+
+    fn bool_value(&self) -> Option<bool> {
+        match self {
+            RemoteNodeForm::Connect(f) if f.focus == 4 => Some(f.start),
+            RemoteNodeForm::Listen(f) if f.focus == 2 => Some(f.enabled),
+            _ => None,
+        }
+    }
+
+    fn set_bool(&mut self, value: bool) {
+        match self {
+            RemoteNodeForm::Connect(f) if f.focus == 4 => f.start = value,
+            RemoteNodeForm::Listen(f) if f.focus == 2 => f.enabled = value,
+            _ => {}
+        }
+    }
+
+    fn toggle_bool(&mut self) {
+        if let Some(v) = self.bool_value() {
+            self.set_bool(!v);
+        }
+    }
+
+    fn active_text_mut(&mut self) -> Option<&mut String> {
+        match self {
+            RemoteNodeForm::Connect(f) => match f.focus {
+                0 => Some(&mut f.host),
+                1 => Some(&mut f.port),
+                2 => Some(&mut f.name),
+                3 => Some(&mut f.modules),
+                _ => None,
+            },
+            RemoteNodeForm::Listen(f) => match f.focus {
+                0 => Some(&mut f.bind_addr),
+                1 => Some(&mut f.port),
+                _ => None,
+            },
+            RemoteNodeForm::Place(f) => Some(&mut f.module_name),
+            RemoteNodeForm::Unplace(f) => Some(&mut f.module_name),
+        }
+    }
+
+    fn push_char(&mut self, c: char) {
+        if let Some(text) = self.active_text_mut() {
+            text.push(c);
+        }
+    }
+
+    fn backspace(&mut self) {
+        if let Some(text) = self.active_text_mut() {
+            text.pop();
+        }
+    }
+
+    fn title(&self) -> String {
+        match self {
+            RemoteNodeForm::Connect(_) => "Add Remote Node".to_string(),
+            RemoteNodeForm::Listen(f) => format!("Set Listen Port — {}", f.node_label),
+            RemoteNodeForm::Place(f) => format!("Place Module on {}", f.node_label),
+            RemoteNodeForm::Unplace(f) => format!("Unplace Module — {}", f.node_label),
+        }
+    }
+
+    fn submit(&mut self) -> Result<Action, String> {
+        match self {
+            RemoteNodeForm::Connect(f) => {
+                let host = validate_remote_host(&f.host)?;
+                let port = parse_remote_port(&f.port)?;
+                Ok(Action::NodeConnect {
+                    host,
+                    port,
+                    name: f.name.trim().to_string(),
+                    modules: parse_remote_modules(&f.modules),
+                    start: f.start,
+                })
+            }
+            RemoteNodeForm::Listen(f) => {
+                let bind_addr = validate_remote_host(&f.bind_addr)?;
+                let port = parse_remote_port(&f.port)?;
+                Ok(Action::NodeSetListen {
+                    node_id: f.node_id.clone(),
+                    bind_addr,
+                    port,
+                    enabled: f.enabled,
+                })
+            }
+            RemoteNodeForm::Place(f) => {
+                let module_name = f.module_name.trim().to_string();
+                if module_name.is_empty() {
+                    return Err("Module name is required".to_string());
+                }
+                Ok(Action::NodePlace {
+                    module_name,
+                    node_id: f.node_id.clone(),
+                })
+            }
+            RemoteNodeForm::Unplace(f) => {
+                let module_name = f.module_name.trim().to_string();
+                if module_name.is_empty() {
+                    return Err("Module name is required".to_string());
+                }
+                Ok(Action::NodeUnplace(module_name))
+            }
+        }
+    }
+}
+
+fn remote_started_status(action: &Action) -> String {
+    match action {
+        Action::NodeConnect { host, port, .. } => format!("Connecting to {host}:{port}..."),
+        Action::NodeSetListen { node_id, .. } => format!("Setting listen address for {node_id}..."),
+        Action::NodePlace { module_name, node_id } => {
+            format!("Placing {module_name} on {node_id}...")
+        }
+        Action::NodeUnplace(module_name) => format!("Unplacing {module_name}..."),
+        _ => "Working...".to_string(),
+    }
+}
+
+fn json_str_field(v: &serde_json::Value, keys: &[&str]) -> String {
+    for key in keys {
+        match v.get(*key) {
+            Some(serde_json::Value::String(s)) => return s.clone(),
+            Some(serde_json::Value::Number(n)) => return n.to_string(),
+            _ => {}
+        }
+    }
+    String::new()
+}
+
+fn parse_remote_placements(v: Option<&serde_json::Value>) -> Vec<String> {
+    let Some(arr) = v.and_then(|x| x.as_array()) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|item| match item {
+            serde_json::Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+            serde_json::Value::Object(_) => {
+                let name = json_str_field(item, &["module_name", "name", "module"]);
+                (!name.trim().is_empty()).then(|| name.trim().to_string())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn parse_remote_instances(v: Option<&serde_json::Value>) -> Vec<RemoteNodeInstance> {
+    let Some(arr) = v.and_then(|x| x.as_array()) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|item| {
+            let obj = item.as_object()?;
+            let value = serde_json::Value::Object(obj.clone());
+            Some(RemoteNodeInstance {
+                module_name: json_str_field(&value, &["module_name", "name", "module"]),
+                state: json_str_field(&value, &["state", "status"]),
+            })
+        })
+        .collect()
+}
+
+fn parse_remote_node_value(v: &serde_json::Value, default_pending: bool) -> Option<RemoteNodeInfo> {
+    match v {
+        serde_json::Value::String(id) => {
+            let id = id.trim().to_string();
+            (!id.is_empty()).then(|| RemoteNodeInfo {
+                node_id: id,
+                name: String::new(),
+                online: false,
+                pending: default_pending,
+                approved: !default_pending,
+                address: String::new(),
+                placements: Vec::new(),
+                instances: Vec::new(),
+            })
+        }
+        serde_json::Value::Object(_) => Some(RemoteNodeInfo {
+            node_id: json_str_field(v, &["node_id", "id"]),
+            name: json_str_field(v, &["name", "hostname"]),
+            online: v.get("online").and_then(|x| x.as_bool()).unwrap_or(false),
+            pending: v
+                .get("pending")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(default_pending),
+            approved: v
+                .get("approved")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(!default_pending),
+            address: json_str_field(v, &["address", "addr"]),
+            placements: parse_remote_placements(v.get("placements")),
+            instances: parse_remote_instances(v.get("instances")),
+        }),
+        _ => None,
+    }
+}
+
+fn parse_remote_nodes_payload(blob: &[u8]) -> Option<(Vec<RemoteNodeInfo>, Vec<RemoteNodeInfo>)> {
+    let value: serde_json::Value = serde_json::from_slice(blob).ok()?;
+    if let Some(arr) = value.as_array() {
+        let nodes = arr
+            .iter()
+            .filter_map(|v| parse_remote_node_value(v, false))
+            .collect();
+        return Some((nodes, Vec::new()));
+    }
+    let nodes = value
+        .get("nodes")
+        .and_then(|x| x.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| parse_remote_node_value(v, false))
+                .collect()
+        })
+        .unwrap_or_default();
+    let pending = value
+        .get("pending")
+        .and_then(|x| x.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| parse_remote_node_value(v, true))
+                .collect()
+        })
+        .unwrap_or_default();
+    Some((nodes, pending))
+}
+
+fn remote_nodes_form_key(state: &mut RemoteNodesState, key: crossterm::event::KeyEvent) -> Option<Action> {
+    use crossterm::event::{KeyCode, KeyModifiers};
+    let mut form = state.form.take()?;
+    let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+    match key.code {
+        KeyCode::Esc => {
+            state.form = None;
+            Some(Action::Noop)
+        }
+        KeyCode::Tab => {
+            let n = form.field_count().max(1);
+            form.set_focus((form.focus() + 1) % n);
+            state.form = Some(form);
+            Some(Action::Noop)
+        }
+        KeyCode::BackTab => {
+            let n = form.field_count().max(1);
+            form.set_focus((form.focus() + n - 1) % n);
+            state.form = Some(form);
+            Some(Action::Noop)
+        }
+        KeyCode::Down => {
+            let n = form.field_count().max(1);
+            form.set_focus((form.focus() + 1) % n);
+            state.form = Some(form);
+            Some(Action::Noop)
+        }
+        KeyCode::Up => {
+            let n = form.field_count().max(1);
+            form.set_focus((form.focus() + n - 1) % n);
+            state.form = Some(form);
+            Some(Action::Noop)
+        }
+        KeyCode::Left | KeyCode::Right => {
+            if form.is_bool_focus() {
+                form.toggle_bool();
+            }
+            state.form = Some(form);
+            Some(Action::Noop)
+        }
+        KeyCode::Char(' ') if form.is_bool_focus() => {
+            form.toggle_bool();
+            state.form = Some(form);
+            Some(Action::Noop)
+        }
+        KeyCode::Char('y') | KeyCode::Char('Y') if form.is_bool_focus() => {
+            form.set_bool(true);
+            state.form = Some(form);
+            Some(Action::Noop)
+        }
+        KeyCode::Char('n') | KeyCode::Char('N') if form.is_bool_focus() => {
+            form.set_bool(false);
+            state.form = Some(form);
+            Some(Action::Noop)
+        }
+        KeyCode::Backspace => {
+            form.backspace();
+            state.form = Some(form);
+            Some(Action::Noop)
+        }
+        KeyCode::Enter => match form.submit() {
+            Ok(action) => {
+                state.form = None;
+                state.set_status(remote_started_status(&action), false);
+                Some(action)
+            }
+            Err(message) => {
+                state.set_status(message, true);
+                state.form = Some(form);
+                Some(Action::Noop)
+            }
+        },
+        KeyCode::Char(c)
+            if !form.is_bool_focus()
+                && !shift
+                && !key.modifiers.contains(KeyModifiers::CONTROL)
+                && !key.modifiers.contains(KeyModifiers::ALT) =>
+        {
+            form.push_char(c);
+            state.form = Some(form);
+            Some(Action::Noop)
+        }
+        KeyCode::Char(c)
+            if !form.is_bool_focus()
+                && !key.modifiers.contains(KeyModifiers::CONTROL)
+                && !key.modifiers.contains(KeyModifiers::ALT) =>
+        {
+            form.push_char(c);
+            state.form = Some(form);
+            Some(Action::Noop)
+        }
+        _ => {
+            state.form = Some(form);
+            Some(Action::Noop)
+        }
+    }
+}
+
+fn remote_nodes_panel_key(state: &mut RemoteNodesState, key: crossterm::event::KeyEvent) -> Option<Action> {
+    use crossterm::event::KeyCode;
+    state.clamp_selection();
+    match key.code {
+        KeyCode::Char('j') | KeyCode::Char('s') | KeyCode::Down => {
+            let total = state.total_items();
+            if total > 0 {
+                state.selected = (state.selected + 1).min(total - 1);
+            }
+            Some(Action::Noop)
+        }
+        KeyCode::Char('k') | KeyCode::Char('w') | KeyCode::Up => {
+            state.selected = state.selected.saturating_sub(1);
+            Some(Action::Noop)
+        }
+        KeyCode::Char('n') | KeyCode::Char('+') => {
+            state.form = Some(RemoteNodeForm::Connect(ConnectForm::default()));
+            state.status = None;
+            Some(Action::Noop)
+        }
+        KeyCode::Char('r') => {
+            state.set_status("Refreshing nodes...", false);
+            Some(Action::NodeRefresh)
+        }
+        KeyCode::Char('p') => {
+            if let Some(node) = state.selected_node() {
+                let form = ListenForm {
+                    node_id: node.node_id.clone(),
+                    node_label: node.display_name(),
+                    bind_addr: "0.0.0.0".to_string(),
+                    port: String::new(),
+                    enabled: true,
+                    focus: 0,
+                };
+                state.form = Some(RemoteNodeForm::Listen(form));
+                state.status = None;
+            } else {
+                state.set_status("Select a node first", true);
+            }
+            Some(Action::Noop)
+        }
+        KeyCode::Char('m') => {
+            if let Some(node) = state.selected_node() {
+                let form = PlaceForm {
+                    node_id: node.node_id.clone(),
+                    node_label: node.display_name(),
+                    module_name: "tts-rs".to_string(),
+                    focus: 0,
+                };
+                state.form = Some(RemoteNodeForm::Place(form));
+                state.status = None;
+            } else {
+                state.set_status("Select a node first", true);
+            }
+            Some(Action::Noop)
+        }
+        KeyCode::Char('u') => {
+            if let Some(node) = state.selected_node() {
+                let form = UnplaceForm {
+                    node_label: node.display_name(),
+                    module_name: node.placements.first().cloned().unwrap_or_default(),
+                    focus: 0,
+                };
+                state.form = Some(RemoteNodeForm::Unplace(form));
+                state.status = None;
+            } else {
+                state.set_status("Select a node first", true);
+            }
+            Some(Action::Noop)
+        }
+        KeyCode::Char('a') | KeyCode::Enter => {
+            let target = state.selected_pending().map(|p| {
+                (p.node_id.clone(), p.display_name())
+            });
+            match target {
+                Some((node_id, label)) if !node_id.trim().is_empty() => {
+                    state.set_status(format!("Approving {label}..."), false);
+                    Some(Action::NodeApprove(node_id))
+                }
+                Some(_) => {
+                    state.set_status("Node has no id to approve", true);
+                    Some(Action::Noop)
+                }
+                None => Some(Action::Noop),
+            }
+        }
+        KeyCode::Char('d') | KeyCode::Char('x') => {
+            let target = state.selected_pending().map(|p| {
+                (p.node_id.clone(), p.display_name())
+            });
+            match target {
+                Some((node_id, label)) if !node_id.trim().is_empty() => {
+                    state.set_status(format!("Denying {label}..."), false);
+                    Some(Action::NodeDeny(node_id))
+                }
+                Some(_) => {
+                    state.set_status("Node has no id to deny", true);
+                    Some(Action::Noop)
+                }
+                None => Some(Action::Noop),
+            }
+        }
+        _ => Some(Action::Noop),
+    }
 }
 
 /// The visible slice of a long list, centred on `selected` and clamped to
@@ -1292,14 +1994,308 @@ fn human_age_ms(ts_ms: i64) -> String {
 }
 
 
+fn remote_field_line(label: &str, value: &str, focused: bool) -> Line<'static> {
+    let cursor = if focused { ">" } else { " " };
+    let style = if focused {
+        Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(Color::White)
+    };
+    Line::from(Span::styled(
+        format!(" {cursor} {label:<28} {value}"),
+        style,
+    ))
+}
+
+fn remote_bool_line(label: &str, value: bool, focused: bool) -> Line<'static> {
+    remote_field_line(
+        label,
+        if value { "[x] yes" } else { "[ ] no" },
+        focused,
+    )
+}
+
+fn remote_node_row_line(
+    node: &RemoteNodeInfo,
+    selected: bool,
+    pending_section: bool,
+) -> Line<'static> {
+    let (icon, status_label, status_color) = if pending_section || node.pending {
+        ("◐", "pending", Color::Yellow)
+    } else if node.online {
+        ("●", "online", Color::Green)
+    } else {
+        ("○", "offline", Color::DarkGray)
+    };
+    let marker = if selected { "▸ " } else { "  " };
+    let marker_style = if selected {
+        Style::default()
+            .fg(Color::Cyan)
+            .bg(Color::DarkGray)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(Color::DarkGray)
+    };
+    let base = if selected {
+        Style::default()
+            .fg(Color::White)
+            .bg(Color::DarkGray)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(Color::White)
+    };
+    let dim = if selected {
+        base
+    } else {
+        Style::default().fg(Color::Gray)
+    };
+    let status_style = if selected {
+        Style::default()
+            .fg(status_color)
+            .bg(Color::DarkGray)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(status_color)
+    };
+    Line::from(vec![
+        Span::styled(marker, marker_style),
+        Span::styled(format!("{icon} {status_label:<7} "), status_style),
+        Span::styled(format!("{:<16} ", node.display_name()), base),
+        Span::styled(format!("{:<9} ", short_node_id(&node.node_id)), dim),
+        Span::styled(format!("{:<20} ", node.display_address()), dim),
+        Span::styled(format!("{:<18} ", node.placements_text()), dim),
+        Span::styled(node.instances_text(), dim),
+    ])
+}
+
+#[derive(Clone, Copy)]
+enum RemoteDisplayLine {
+    Node(usize),
+    PendingHeader,
+    Pending(usize),
+}
+
+fn render_remote_nodes(
+    state: &mut RemoteNodesState,
+    area: Rect,
+    buf: &mut Buffer,
+    colors: &ColorConfig,
+) {
+    let max_w = area.width.saturating_sub(2);
+    if max_w < 20 || area.height < 6 {
+        return;
+    }
+    let w = max_w.min(120);
+    let h = area.height.saturating_sub(2).min(32);
+    let x = area.x + area.width.saturating_sub(w) / 2;
+    let y = area.y + area.height.saturating_sub(h) / 2;
+    let rect = Rect { x, y, width: w, height: h };
+    ratatui::widgets::Clear.render(rect, buf);
+    let block = Block::default()
+        .title(" Remote Nodes ")
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(colors.active_border_color("modules")));
+    let inner = rect.inner(ratatui::layout::Margin { horizontal: 1, vertical: 1 });
+    let bottom = inner.y + inner.height;
+    let draw_line = |buf: &mut Buffer, y: u16, line: Line, inner: Rect| {
+        if y < bottom {
+            line.render(
+                Rect {
+                    x: inner.x,
+                    y,
+                    width: inner.width,
+                    height: 1,
+                },
+                buf,
+            );
+        }
+    };
+    let dim = Style::default().fg(Color::DarkGray);
+
+    if let Some(form) = state.form.as_ref() {
+        let mut y = inner.y;
+        draw_line(
+            buf,
+            y,
+            Line::from(Span::styled(
+                format!(" {}", form.title()),
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            )),
+            inner,
+        );
+        y = y.saturating_add(2);
+        match form {
+            RemoteNodeForm::Connect(f) => {
+                draw_line(buf, y, remote_field_line("Host/IP", &f.host, f.focus == 0), inner);
+                y = y.saturating_add(1);
+                draw_line(buf, y, remote_field_line("Port", &f.port, f.focus == 1), inner);
+                y = y.saturating_add(1);
+                draw_line(buf, y, remote_field_line("Name (optional)", &f.name, f.focus == 2), inner);
+                y = y.saturating_add(1);
+                draw_line(
+                    buf,
+                    y,
+                    remote_field_line("Modules (comma-separated)", &f.modules, f.focus == 3),
+                    inner,
+                );
+                y = y.saturating_add(1);
+                draw_line(
+                    buf,
+                    y,
+                    remote_bool_line("Start immediately", f.start, f.focus == 4),
+                    inner,
+                );
+            }
+            RemoteNodeForm::Listen(f) => {
+                draw_line(buf, y, remote_field_line("Bind address", &f.bind_addr, f.focus == 0), inner);
+                y = y.saturating_add(1);
+                draw_line(buf, y, remote_field_line("Port", &f.port, f.focus == 1), inner);
+                y = y.saturating_add(1);
+                draw_line(buf, y, remote_bool_line("Enabled", f.enabled, f.focus == 2), inner);
+            }
+            RemoteNodeForm::Place(f) => {
+                draw_line(buf, y, remote_field_line("Module name", &f.module_name, true), inner);
+            }
+            RemoteNodeForm::Unplace(f) => {
+                draw_line(buf, y, remote_field_line("Module name", &f.module_name, true), inner);
+            }
+        }
+        if let Some(status) = &state.status {
+            let status_y = bottom.saturating_sub(2);
+            draw_line(
+                buf,
+                status_y,
+                Line::from(Span::styled(
+                    format!(" {}", status.text),
+                    Style::default().fg(if status.error { Color::Red } else { Color::Yellow }),
+                )),
+                inner,
+            );
+        }
+        let hint = match form {
+            RemoteNodeForm::Connect(_) => {
+                " tab/up/down field  space toggle  enter connect  esc cancel "
+            }
+            _ => " tab/up/down field  enter submit  esc cancel ",
+        };
+        draw_line(
+            buf,
+            bottom.saturating_sub(1),
+            Line::from(Span::styled(hint, dim)),
+            inner,
+        );
+        block.render(rect, buf);
+        return;
+    }
+
+    state.clamp_selection();
+    let list_top = inner.y.saturating_add(1);
+    let list_h = inner.height.saturating_sub(3) as usize;
+    let mut display_lines: Vec<RemoteDisplayLine> = Vec::new();
+    for idx in 0..state.nodes.len() {
+        display_lines.push(RemoteDisplayLine::Node(idx));
+    }
+    if !state.pending.is_empty() {
+        display_lines.push(RemoteDisplayLine::PendingHeader);
+        for idx in 0..state.pending.len() {
+            display_lines.push(RemoteDisplayLine::Pending(idx));
+        }
+    }
+    let selected_line = if state.selected < state.nodes.len() {
+        state.selected
+    } else if !state.pending.is_empty() {
+        state.nodes.len() + 1 + (state.selected.saturating_sub(state.nodes.len()))
+    } else {
+        0
+    };
+    let (start, end) = visible_range(display_lines.len(), selected_line, list_h.max(1));
+    state.scroll = start;
+
+    draw_line(
+        buf,
+        inner.y,
+        Line::from(Span::styled(
+            "  ST STATUS    NAME             NODE ID    ADDRESS              PLACEMENTS         INSTANCES",
+            dim.add_modifier(Modifier::BOLD),
+        )),
+        inner,
+    );
+
+    if display_lines.is_empty() {
+        let text = if state.loaded {
+            " No remote nodes configured. Press n to add one."
+        } else {
+            " Loading nodes..."
+        };
+        draw_line(
+            buf,
+            list_top,
+            Line::from(Span::styled(text, Style::default().fg(Color::Gray))),
+            inner,
+        );
+    } else {
+        for (row, line_idx) in (list_top..).zip(start..end) {
+            if row >= inner.y + inner.height {
+                break;
+            }
+            let line = match display_lines[line_idx] {
+                RemoteDisplayLine::Node(idx) => {
+                    let node = &state.nodes[idx];
+                    remote_node_row_line(node, idx == state.selected, false)
+                }
+                RemoteDisplayLine::PendingHeader => Line::from(Span::styled(
+                    "  [PENDING APPROVAL]",
+                    Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+                )),
+                RemoteDisplayLine::Pending(idx) => {
+                    let combined = state.nodes.len() + idx;
+                    let node = &state.pending[idx];
+                    remote_node_row_line(node, combined == state.selected, true)
+                }
+            };
+            draw_line(buf, row, line, inner);
+        }
+    }
+
+    if let Some(status) = &state.status {
+        draw_line(
+            buf,
+            bottom.saturating_sub(2),
+            Line::from(Span::styled(
+                format!(" {}", status.text),
+                Style::default().fg(if status.error { Color::Red } else { Color::Yellow }),
+            )),
+            inner,
+        );
+    }
+    draw_line(
+        buf,
+        bottom.saturating_sub(1),
+        Line::from(Span::styled(
+            " j/k move  n add  p listen  m place  u unplace  a/enter approve  x/d deny  r refresh  esc close",
+            dim,
+        )),
+        inner,
+    );
+    block.render(rect, buf);
+}
+
 fn render_dialog(
-    dialog: &Option<ModuleDialog>,
+    dialog: &mut Option<ModuleDialog>,
     area: Rect,
     buf: &mut Buffer,
     colors: &ColorConfig,
     stats: &GlobalStats,
 ) {
-    let Some(dialog) = dialog else { return };
+    if let Some(ModuleDialog::RemoteNodes(state)) = dialog.as_mut() {
+        // RemoteNodes is interactive (scroll + multi-field forms), so it draws
+        // itself instead of going through the fixed line list below.
+        render_remote_nodes(state, area, buf, colors);
+        return;
+    }
+    let Some(dialog) = dialog.as_ref() else { return };
     let bold = Style::default().fg(Color::White).add_modifier(Modifier::BOLD);
     let (title, lines): (&str, Vec<(String, Style)>) = match dialog {
         ModuleDialog::Autostart { module, enable } => (
@@ -1661,6 +2657,7 @@ fn render_dialog(
                 ),
             ],
         ),
+        ModuleDialog::RemoteNodes(_) => (" remote nodes ", Vec::new()),
     };
 
     let w = 66u16.min(area.width.saturating_sub(2)).max(24);
@@ -4381,7 +5378,7 @@ impl Window for ModulesWindow {
 
         // Modal dialog (autostart confirmation / cost / rank editors), drawn as
         // an overlay on top of the list.
-        render_dialog(&self.dialog, area, buf, colors, stats);
+        render_dialog(&mut self.dialog, area, buf, colors, stats);
     }
 
     fn handle_key(&mut self, key: crossterm::event::KeyEvent, stats: &mut GlobalStats) -> Option<Action> {
@@ -4689,6 +5686,20 @@ impl Window for ModulesWindow {
                 }
             }
             ModuleDialog::Notice { .. } => Some(Action::Noop),
+            ModuleDialog::RemoteNodes(mut state) => {
+                if state.form.is_some() {
+                    let action = remote_nodes_form_key(&mut state, key);
+                    self.dialog = Some(ModuleDialog::RemoteNodes(state));
+                    return action;
+                }
+                if key.code == KeyCode::Esc {
+                    // Leave the dialog out: Esc closes the Remote Nodes panel.
+                    return Some(Action::Noop);
+                }
+                let action = remote_nodes_panel_key(&mut state, key);
+                self.dialog = Some(ModuleDialog::RemoteNodes(state));
+                action
+            }
             ModuleDialog::Autostart { module, enable } => match key.code {
                 KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => {
                     Some(Action::SetAutostart(module, enable))
@@ -5371,6 +6382,34 @@ impl Window for ModulesWindow {
             days_input: "30".to_string(),
             confirm: false,
         });
+    }
+
+    fn open_remote_nodes_dialog(&mut self) {
+        self.dialog = Some(ModuleDialog::RemoteNodes(RemoteNodesState::new()));
+    }
+
+    fn wants_remote_nodes_poll(&self) -> bool {
+        matches!(self.dialog, Some(ModuleDialog::RemoteNodes(_)))
+    }
+
+    fn apply_remote_node_list(&mut self, blob: &[u8]) {
+        let Some(ModuleDialog::RemoteNodes(state)) = self.dialog.as_mut() else {
+            return;
+        };
+        state.loaded = true;
+        if let Some((nodes, pending)) = parse_remote_nodes_payload(blob) {
+            state.nodes = nodes;
+            state.pending = pending;
+            state.clamp_selection();
+        } else {
+            state.set_status("Could not read node list", true);
+        }
+    }
+
+    fn set_remote_node_status(&mut self, message: String, error: bool) {
+        if let Some(ModuleDialog::RemoteNodes(state)) = self.dialog.as_mut() {
+            state.set_status(message, error);
+        }
     }
 
 fn editor_key(&mut self, key: crossterm::event::KeyEvent, hotkeys: &HotkeyConfig) -> bool {
@@ -8544,7 +9583,7 @@ mod engine_row_tests {
         // ...and the bar offers nothing that goes nowhere.
         assert_eq!(
             bar_labels(&screen),
-            vec!["nav", "edit", "profiles", "select", "popout", "users", "pause", "live"],
+            vec!["nav", "edit", "profiles", "nodes", "select", "popout", "users", "pause", "live"],
             "the removed engine's bar must not offer restart/detach:\n{}",
             screen
         );
@@ -8716,7 +9755,7 @@ mod engine_row_tests {
         assert_eq!(
             bar_labels(&bar),
             vec![
-                "nav", "edit", "start", "stop", "restart", "detach", "profiles", "select", "popout", "users",
+                "nav", "edit", "start", "stop", "restart", "detach", "profiles", "nodes", "select", "popout", "users",
                 "pause", "live"
             ],
             "engine bar:\n{}",
@@ -8752,7 +9791,7 @@ mod engine_row_tests {
             bar_labels(&bar),
             vec![
                 "nav", "start", "stop", "del", "cost", "rank", "auto", "liveonly", "copy", "creds",
-                "edit", "clear", "test", "profiles", "select", "popout", "users", "pause", "live"
+                "edit", "clear", "test", "profiles", "nodes", "select", "popout", "users", "pause", "live"
             ],
             "module bar:\n{}",
             bar
@@ -8774,7 +9813,7 @@ mod engine_row_tests {
         let bar = super::tests::render_with(&mut w, &stats, 220, 20, &keymap());
         assert_eq!(
             bar_labels(&bar),
-            vec!["nav", "profiles", "select", "popout", "users", "pause", "live"],
+            vec!["nav", "profiles", "nodes", "select", "popout", "users", "pause", "live"],
             "a header names no module and no engine:\n{}",
             bar
         );
@@ -10310,6 +11349,254 @@ mod browser_tests {
             inverted_bullet,
             "the active profile's membership bullet should be inverted (REVERSED)"
         );
+    }
+
+    fn key(c: char) -> KeyEvent {
+        KeyEvent::new(KeyCode::Char(c), KeyModifiers::empty())
+    }
+
+    fn remote_blob() -> &'static [u8] {
+        br#"{
+            "nodes": [
+                {"node_id":"abcdef1234567890","name":"Studio","online":true,"approved":true,"pending":false,"address":"10.0.0.2:9000","placements":["tts-rs"],"instances":[{"instance_id":"i1","module_name":"tts-rs","state":"running","pid":42,"rss_bytes":1024}]},
+                {"node_id":"deadbeef9999","name":"Spare","online":false,"approved":true,"address":"10.0.0.3:9000"}
+            ],
+            "pending": [
+                {"node_id":"pending-123456","name":"Laptop","address":"10.0.0.4:9000"}
+            ]
+        }"#
+    }
+
+    #[test]
+    fn remote_nodes_panel_opens_renders_nodes_and_pending_and_closes() {
+        let mut w = ModulesWindow::new();
+        let stats = GlobalStats::default();
+        w.open_remote_nodes_dialog();
+        assert!(w.in_dialog());
+        assert!(w.wants_remote_nodes_poll());
+
+        w.apply_remote_node_list(remote_blob());
+        let screen = super::tests::render(&mut w, &stats, 120, 30);
+        assert!(screen.contains("Remote Nodes"), "{screen}");
+        assert!(screen.contains("Studio"), "{screen}");
+        assert!(screen.contains("abcdef12…"), "short node id missing:\n{screen}");
+        assert!(screen.contains("10.0.0.2:9000"), "{screen}");
+        assert!(screen.contains("tts-rs"), "{screen}");
+        assert!(screen.contains("tts-rs:running"), "{screen}");
+        assert!(screen.contains("Spare"), "{screen}");
+        assert!(screen.contains("offline"), "{screen}");
+        assert!(screen.contains("[PENDING APPROVAL]"), "{screen}");
+        assert!(screen.contains("Laptop"), "{screen}");
+        assert!(screen.contains("pending"), "{screen}");
+        for forbidden in ["certificate", "fingerprint", "token", "join"] {
+            assert!(
+                !screen.to_lowercase().contains(forbidden),
+                "remote panel leaked {:?}:\n{}",
+                forbidden,
+                screen
+            );
+        }
+
+        // Esc closes the panel.
+        assert_eq!(
+            w.dialog_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::empty())),
+            Some(crate::hotkeys::Action::Noop)
+        );
+        assert!(!w.in_dialog());
+        assert!(!w.wants_remote_nodes_poll());
+    }
+
+    #[test]
+    fn remote_nodes_render_status_icons_with_expected_colors() {
+        let mut w = ModulesWindow::new();
+        let stats = GlobalStats::default();
+        w.open_remote_nodes_dialog();
+        w.apply_remote_node_list(remote_blob());
+        let buf = super::tests::render_buffer_with_prompts(&mut w, &stats, 120, 30, &[]);
+        let has = |symbol: &str, color: Color| {
+            buf.content
+                .iter()
+                .any(|c| c.symbol() == symbol && c.fg == color)
+        };
+        assert!(has("●", Color::Green), "online node must be green");
+        assert!(has("◐", Color::Yellow), "pending node must be yellow");
+        assert!(has("○", Color::DarkGray), "offline node must be dim/gray");
+    }
+
+    #[test]
+    fn remote_nodes_missing_fields_are_parsed_defensively() {
+        let mut w = ModulesWindow::new();
+        w.open_remote_nodes_dialog();
+        w.apply_remote_node_list(br#"{"nodes":[{"node_id":"n1"}],"pending":["p1"]}"#);
+        let screen = super::tests::render(&mut w, &GlobalStats::default(), 120, 24);
+        assert!(screen.contains("n1"), "{screen}");
+        assert!(screen.contains("offline"), "{screen}");
+        assert!(screen.contains("p1"), "{screen}");
+    }
+
+    #[test]
+    fn remote_nodes_pending_approve_and_deny_actions_and_feedback() {
+        let mut w = ModulesWindow::new();
+        let stats = GlobalStats::default();
+        w.open_remote_nodes_dialog();
+        w.apply_remote_node_list(remote_blob());
+        // Two nodes, then the pending row: j twice selects the pending node.
+        assert_eq!(w.dialog_key(key('j')), Some(crate::hotkeys::Action::Noop));
+        assert_eq!(w.dialog_key(key('j')), Some(crate::hotkeys::Action::Noop));
+        assert_eq!(
+            w.dialog_key(key('a')),
+            Some(crate::hotkeys::Action::NodeApprove("pending-123456".to_string()))
+        );
+        let screen = super::tests::render(&mut w, &stats, 120, 30);
+        assert!(screen.contains("Approving Laptop"), "approve feedback missing:\n{screen}");
+        // The engine answer replaces the in-flight status line.
+        w.set_remote_node_status("Node approved".to_string(), false);
+        let screen = super::tests::render(&mut w, &stats, 120, 30);
+        assert!(screen.contains("Node approved"), "result feedback missing:\n{screen}");
+        // Deny the same pending row (x/d both work).
+        assert_eq!(
+            w.dialog_key(key('d')),
+            Some(crate::hotkeys::Action::NodeDeny("pending-123456".to_string()))
+        );
+        let screen = super::tests::render(&mut w, &stats, 120, 30);
+        assert!(screen.contains("Denying Laptop"), "{screen}");
+        // Enter also approves a selected pending node.
+        assert_eq!(
+            w.dialog_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty())),
+            Some(crate::hotkeys::Action::NodeApprove("pending-123456".to_string()))
+        );
+    }
+
+    #[test]
+    fn remote_nodes_connect_form_validation_and_payload() {
+        let mut w = ModulesWindow::new();
+        let stats = GlobalStats::default();
+        w.open_remote_nodes_dialog();
+        w.apply_remote_node_list(remote_blob());
+        assert_eq!(w.dialog_key(key('n')), Some(crate::hotkeys::Action::Noop));
+        let screen = super::tests::render(&mut w, &stats, 120, 30);
+        assert!(screen.contains("Add Remote Node"), "{screen}");
+        assert!(screen.contains("127.0.0.1"), "default host missing:\n{screen}");
+        assert!(screen.contains("tts-rs"), "default modules missing:\n{screen}");
+        assert!(screen.contains("[x] yes"), "start default must be on:\n{screen}");
+
+        // Missing/invalid port must not submit.
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::empty());
+        assert_eq!(w.dialog_key(enter), Some(crate::hotkeys::Action::Noop));
+        let screen = super::tests::render(&mut w, &stats, 120, 30);
+        assert!(screen.contains("Port is required"), "{screen}");
+        assert!(screen.contains("Add Remote Node"), "form stays open:\n{screen}");
+
+        let tab = KeyEvent::new(KeyCode::Tab, KeyModifiers::empty());
+        w.dialog_key(tab); // focus port
+        for ch in "9000".chars() {
+            w.dialog_key(key(ch));
+        }
+        w.dialog_key(tab); // focus name
+        for ch in "Node A".chars() {
+            w.dialog_key(key(ch));
+        }
+        w.dialog_key(tab); // focus modules
+        for _ in 0..6 {
+            w.dialog_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::empty()));
+        }
+        for ch in "tts-rs, clip, tts-rs".chars() {
+            w.dialog_key(key(ch));
+        }
+        w.dialog_key(tab); // focus start immediately
+        w.dialog_key(key(' ')); // toggle off (default ON)
+        assert_eq!(
+            w.dialog_key(enter),
+            Some(crate::hotkeys::Action::NodeConnect {
+                host: "127.0.0.1".to_string(),
+                port: 9000,
+                name: "Node A".to_string(),
+                modules: vec!["tts-rs".to_string(), "clip".to_string()],
+                start: false,
+            })
+        );
+        let screen = super::tests::render(&mut w, &stats, 120, 30);
+        assert!(screen.contains("Connecting to 127.0.0.1:9000"), "{screen}");
+    }
+
+    #[test]
+    fn remote_nodes_form_validation_helpers() {
+        assert_eq!(super::validate_remote_host("  10.0.0.1 "), Ok("10.0.0.1".to_string()));
+        assert!(super::validate_remote_host("").is_err());
+        assert!(super::validate_remote_host("bad host").is_err());
+        assert_eq!(super::parse_remote_port(" 443 "), Ok(443));
+        assert!(super::parse_remote_port("").is_err());
+        assert!(super::parse_remote_port("abc").is_err());
+        assert!(super::parse_remote_port("0").is_err());
+        assert!(super::parse_remote_port("70000").is_err());
+        assert_eq!(
+            super::parse_remote_modules(" tts-rs, clip ,, tts-rs "),
+            vec!["tts-rs".to_string(), "clip".to_string()]
+        );
+        assert!(super::parse_remote_modules(" , ").is_empty());
+    }
+
+    #[test]
+    fn remote_nodes_listen_place_and_unplace_forms_emit_actions() {
+        let mut w = ModulesWindow::new();
+        let stats = GlobalStats::default();
+        w.open_remote_nodes_dialog();
+        w.apply_remote_node_list(remote_blob());
+        assert!(w.dialog_key(key('p')) == Some(crate::hotkeys::Action::Noop));
+        let screen = super::tests::render(&mut w, &stats, 120, 30);
+        assert!(screen.contains("Set Listen Port"), "{screen}");
+        assert!(screen.contains("0.0.0.0"), "default bind missing:\n{screen}");
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::empty());
+        // Port is required.
+        assert_eq!(w.dialog_key(enter), Some(crate::hotkeys::Action::Noop));
+        let tab = KeyEvent::new(KeyCode::Tab, KeyModifiers::empty());
+        w.dialog_key(tab);
+        for ch in "9443".chars() {
+            w.dialog_key(key(ch));
+        }
+        assert_eq!(
+            w.dialog_key(enter),
+            Some(crate::hotkeys::Action::NodeSetListen {
+                node_id: "abcdef1234567890".to_string(),
+                bind_addr: "0.0.0.0".to_string(),
+                port: 9443,
+                enabled: true,
+            })
+        );
+
+        // Place form defaults to tts-rs and the selected node.
+        w.dialog_key(key('m'));
+        let screen = super::tests::render(&mut w, &stats, 120, 30);
+        assert!(screen.contains("Place Module on Studio"), "{screen}");
+        assert_eq!(
+            w.dialog_key(enter),
+            Some(crate::hotkeys::Action::NodePlace {
+                module_name: "tts-rs".to_string(),
+                node_id: "abcdef1234567890".to_string(),
+            })
+        );
+
+        // Unplace form prefills the node's first placement.
+        w.dialog_key(key('u'));
+        let screen = super::tests::render(&mut w, &stats, 120, 30);
+        assert!(screen.contains("Unplace Module"), "{screen}");
+        assert_eq!(
+            w.dialog_key(enter),
+            Some(crate::hotkeys::Action::NodeUnplace("tts-rs".to_string()))
+        );
+
+        // Form Esc cancels the form but keeps the panel open; a second Esc closes it.
+        w.dialog_key(key('n'));
+        assert_eq!(
+            w.dialog_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::empty())),
+            Some(crate::hotkeys::Action::Noop)
+        );
+        assert!(w.in_dialog(), "cancelling a form keeps the panel open");
+        assert_eq!(
+            w.dialog_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::empty())),
+            Some(crate::hotkeys::Action::Noop)
+        );
+        assert!(!w.in_dialog());
     }
 
     #[test]

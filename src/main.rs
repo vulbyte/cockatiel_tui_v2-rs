@@ -834,6 +834,9 @@ fn poll_set_for(state: &AppState) -> Vec<(String, String)> {
             set.push((k.to_string(), v));
         }
     }
+    if state.tree.any_window(|w| w.wants_remote_nodes_poll()) {
+        set.push(("node_list".to_string(), "SELECT 1".to_string()));
+    }
     set
 }
 
@@ -1764,6 +1767,28 @@ fn handle_ws_event(
                         ),
                     );
                 }
+            }
+            if query_id == "node_list" {
+                if result.success {
+                    if let Some(w) = state.get_window_mut(WindowId::Modules) {
+                        w.apply_remote_node_list(&result.result_blob);
+                    }
+                } else {
+                    let msg = format!(
+                        "node_list failed: {}",
+                        if result.error.is_empty() { "no error detail" } else { &result.error }
+                    );
+                    if let Some(w) = state.get_window_mut(WindowId::Modules) {
+                        w.set_remote_node_status(msg, true);
+                    }
+                }
+            }
+            if query_id.starts_with("node_") && query_id != "node_list" {
+                let (msg, error) = node_control_feedback(&query_id, &result);
+                if let Some(w) = state.get_window_mut(WindowId::Modules) {
+                    w.set_remote_node_status(msg.clone(), error);
+                }
+                supervisor_log(state, format!("[nodes] {msg}"));
             }
             // The engine's answer to "shut down" — the second step of removing
             // it, and the only step that can finish the removal. The request is
@@ -3009,6 +3034,14 @@ fn is_dispatchable(action: &Action) -> bool {
             | Action::DbManagerRefresh
             | Action::DbCleanupPreview(_)
             | Action::DbCleanup(_)
+            | Action::OpenRemoteNodes
+            | Action::NodeRefresh
+            | Action::NodeConnect { .. }
+            | Action::NodeApprove(_)
+            | Action::NodeDeny(_)
+            | Action::NodeSetListen { .. }
+            | Action::NodePlace { .. }
+            | Action::NodeUnplace(_)
     )
 }
 
@@ -4397,6 +4430,92 @@ async fn dispatch_action(
             );
             return Ok(false);
         }
+        Action::OpenRemoteNodes => {
+            if let Some(w) = state.get_window_mut(WindowId::Modules) {
+                w.open_remote_nodes_dialog();
+                state.force_full_redraw = true;
+            } else {
+                supervisor_log(
+                    state,
+                    "[nodes] the modules window is not mounted".to_string(),
+                );
+                return Ok(false);
+            }
+            send_engine_query(ws_command_tx, "node_list".to_string(), "SELECT 1".to_string());
+            return Ok(false);
+        }
+        Action::NodeRefresh => {
+            send_engine_query(ws_command_tx, "node_list".to_string(), "SELECT 1".to_string());
+            return Ok(false);
+        }
+        Action::NodeConnect {
+            host,
+            port,
+            name,
+            modules,
+            start,
+        } => {
+            send_engine_query(
+                ws_command_tx,
+                "node_connect".to_string(),
+                node_connect_payload(&host, port, &name, &modules, start),
+            );
+            send_engine_query(ws_command_tx, "node_list".to_string(), "SELECT 1".to_string());
+            return Ok(false);
+        }
+        Action::NodeApprove(node_id) => {
+            send_node_mutation(
+                ws_command_tx,
+                "node_approve",
+                serde_json::json!({ "node_id": node_id }),
+            );
+            return Ok(false);
+        }
+        Action::NodeDeny(node_id) => {
+            send_node_mutation(
+                ws_command_tx,
+                "node_deny",
+                serde_json::json!({ "node_id": node_id }),
+            );
+            return Ok(false);
+        }
+        Action::NodeSetListen {
+            node_id,
+            bind_addr,
+            port,
+            enabled,
+        } => {
+            send_node_mutation(
+                ws_command_tx,
+                "node_set_listen",
+                serde_json::json!({
+                    "node_id": node_id,
+                    "bind_addr": bind_addr,
+                    "port": port,
+                    "enabled": enabled,
+                }),
+            );
+            return Ok(false);
+        }
+        Action::NodePlace {
+            module_name,
+            node_id,
+        } => {
+            send_node_mutation(
+                ws_command_tx,
+                "node_place",
+                serde_json::json!({ "module_name": module_name, "node_id": node_id }),
+            );
+            return Ok(false);
+        }
+        Action::NodeUnplace(module_name) => {
+            send_node_mutation(
+                ws_command_tx,
+                "node_unplace",
+                serde_json::json!({ "module_name": module_name }),
+            );
+            return Ok(false);
+        }
         Action::CreateProfile(name, abbr, color) => {
             let mut payload = serde_json::json!({ "name": name });
             if !abbr.is_empty() {
@@ -5270,6 +5389,145 @@ fn audit_action_blocked(connected: bool, uuid7: &str) -> Option<&'static str> {
         return Some("[supervisor] no held message selected to review");
     }
     None
+}
+
+/// The `node_connect` JSON payload. Optional fields are omitted when empty;
+/// `modules` is always sent as an array so the engine never has to guess.
+fn node_connect_payload(
+    host: &str,
+    port: u16,
+    name: &str,
+    modules: &[String],
+    start: bool,
+) -> String {
+    let mut payload = serde_json::json!({
+        "host": host,
+        "port": port,
+        "modules": modules,
+        "start": start,
+    });
+    if !name.trim().is_empty() {
+        payload["name"] = serde_json::json!(name.trim());
+    }
+    payload.to_string()
+}
+
+/// Send a remote-node mutation and immediately ask for a fresh `node_list`,
+/// so the panel reflects the change without waiting for the 2s poll.
+fn send_node_mutation(
+    ws_command_tx: &mpsc::UnboundedSender<WsCommand>,
+    query_id: &str,
+    payload: serde_json::Value,
+) {
+    send_engine_query(ws_command_tx, query_id.to_string(), payload.to_string());
+    send_engine_query(ws_command_tx, "node_list".to_string(), "SELECT 1".to_string());
+}
+
+fn json_string_array(value: Option<&serde_json::Value>) -> Vec<String> {
+    let Some(arr) = value.and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|item| match item {
+            serde_json::Value::String(s) if !s.trim().is_empty() => Some(s.clone()),
+            serde_json::Value::Object(_) => ["module_name", "name"]
+                .iter()
+                .find_map(|k| item.get(*k).and_then(|v| v.as_str()))
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| s.to_string()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Turn a remote-node mutation response into the panel's status line.
+/// Returns `(message, is_error)`.
+fn node_control_feedback(
+    query_id: &str,
+    result: &cockatiel_client::proto::DatabaseQueryResult,
+) -> (String, bool) {
+    if !result.success {
+        let detail = if result.error.is_empty() {
+            "no error detail"
+        } else {
+            result.error.as_str()
+        };
+        return (format!("{query_id} failed: {detail}"), true);
+    }
+    let value = serde_json::from_slice::<serde_json::Value>(&result.result_blob).ok();
+    match query_id {
+        "node_connect" => {
+            let Some(v) = value else {
+                return ("Connected to remote node".to_string(), false);
+            };
+            let accepted = v.get("accepted").and_then(|x| x.as_bool()).unwrap_or(true);
+            if !accepted {
+                let warning = v
+                    .get("warning")
+                    .and_then(|x| x.as_str())
+                    .filter(|s| !s.trim().is_empty());
+                let msg = match warning {
+                    Some(w) => format!("Connection was not accepted: {w}"),
+                    None => "Connection was not accepted".to_string(),
+                };
+                return (msg, true);
+            }
+            let address = v.get("address").and_then(|x| x.as_str()).unwrap_or("");
+            let node_id = v.get("node_id").and_then(|x| x.as_str()).unwrap_or("");
+            let label = if !address.trim().is_empty() {
+                address.trim()
+            } else if !node_id.trim().is_empty() {
+                node_id.trim()
+            } else {
+                "remote node"
+            };
+            let mut parts: Vec<String> = Vec::new();
+            if let Some(online) = v.get("online").and_then(|x| x.as_bool()) {
+                parts.push(if online { "online" } else { "offline" }.to_string());
+            }
+            let placements = json_string_array(v.get("placements"));
+            if !placements.is_empty() {
+                parts.push(format!("placed: {}", placements.join(", ")));
+            }
+            let started = json_string_array(v.get("started"));
+            if !started.is_empty() {
+                parts.push(format!("started: {}", started.join(", ")));
+            }
+            let mut msg = format!("Connected to {label}");
+            if !parts.is_empty() {
+                msg.push_str(&format!(" ({})", parts.join(", ")));
+            }
+            if let Some(warning) = v
+                .get("warning")
+                .and_then(|x| x.as_str())
+                .filter(|s| !s.trim().is_empty())
+            {
+                msg.push_str(&format!(" — warning: {warning}"));
+            }
+            (msg, false)
+        }
+        "node_set_listen" => {
+            if let Some(v) = value {
+                let bind = v.get("bind_addr").and_then(|x| x.as_str()).unwrap_or("");
+                let port = v.get("port").and_then(|x| x.as_u64()).unwrap_or(0);
+                let enabled = v.get("enabled").and_then(|x| x.as_bool());
+                let mut msg = String::from("Listen address accepted");
+                if !bind.is_empty() && port > 0 {
+                    msg.push_str(&format!(" ({bind}:{port})"));
+                }
+                if let Some(enabled) = enabled {
+                    msg.push_str(if enabled { " — enabled" } else { " — disabled" });
+                }
+                return (msg, false);
+            }
+            ("Listen address accepted".to_string(), false)
+        }
+        "node_approve" => ("Node approved".to_string(), false),
+        "node_deny" => ("Node denied".to_string(), false),
+        "node_place" => ("Module placement updated".to_string(), false),
+        "node_unplace" => ("Module placement removed".to_string(), false),
+        _ => (format!("{query_id} accepted"), false),
+    }
 }
 
 /// Send an approve/reject write for `uuid7` and immediately re-fetch the list,
@@ -8496,6 +8754,241 @@ mod module_stop_tests {
             }
             other => panic!("expected a module_start query, got {other:?}"),
         }
+    }
+
+    fn remote_node_state() -> AppState {
+        let mut s = AppState::new(
+            crate::colors::load_colors(&std::path::PathBuf::from("")),
+            crate::hotkeys::default_hotkeys(),
+        );
+        s.connected = true;
+        s.tree = crate::bsp::tree_with_window(
+            crate::bsp::ViewType::ModuleManager,
+            Box::new(crate::windows::ModulesWindow::new()),
+        );
+        s.active_window = WindowId::Modules;
+        s
+    }
+
+    fn recv_query(rx: &mut mpsc::UnboundedReceiver<WsCommand>) -> (String, String) {
+        match rx.try_recv() {
+            Ok(WsCommand::SendQuery { query_id, sql }) => (query_id, sql),
+            other => panic!("expected a query, got {other:?}"),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn remote_node_actions_send_contract_queries_and_refresh_node_list() {
+        let mut s = remote_node_state();
+        let mut table: supervisor::ProcessTable = Default::default();
+        let mut plugins: Vec<crate::plugins::Plugin> = Vec::new();
+        let (tx, mut rx) = mpsc::unbounded_channel::<WsCommand>();
+        let addr: std::net::SocketAddr = "127.0.0.1:1".parse().unwrap();
+
+        dispatch_action(
+            &mut s,
+            Action::OpenRemoteNodes,
+            &mut table,
+            &mut plugins,
+            0,
+            &tx,
+            addr,
+            "",
+        )
+        .await
+        .unwrap();
+        assert!(s
+            .window_by_id(WindowId::Modules)
+            .unwrap()
+            .wants_remote_nodes_poll());
+        assert_eq!(recv_query(&mut rx), ("node_list".to_string(), "SELECT 1".to_string()));
+        let poll_ids: Vec<String> = poll_set_for(&s).into_iter().map(|(k, _)| k).collect();
+        assert!(
+            poll_ids.iter().any(|k| k == "node_list"),
+            "the open panel must poll node_list: {:?}",
+            poll_ids
+        );
+
+        dispatch_action(
+            &mut s,
+            Action::NodeConnect {
+                host: "10.0.0.2".to_string(),
+                port: 9000,
+                name: "Studio".to_string(),
+                modules: vec!["tts-rs".to_string(), "clip".to_string()],
+                start: true,
+            },
+            &mut table,
+            &mut plugins,
+            0,
+            &tx,
+            addr,
+            "",
+        )
+        .await
+        .unwrap();
+        let (query_id, payload) = recv_query(&mut rx);
+        assert_eq!(query_id, "node_connect");
+        let parsed: serde_json::Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(parsed["host"], "10.0.0.2");
+        assert_eq!(parsed["port"], 9000);
+        assert_eq!(parsed["name"], "Studio");
+        assert_eq!(parsed["modules"], serde_json::json!(["tts-rs", "clip"]));
+        assert_eq!(parsed["start"], true);
+        assert_eq!(recv_query(&mut rx), ("node_list".to_string(), "SELECT 1".to_string()));
+
+        dispatch_action(
+            &mut s,
+            Action::NodeApprove("pending-1".to_string()),
+            &mut table,
+            &mut plugins,
+            0,
+            &tx,
+            addr,
+            "",
+        )
+        .await
+        .unwrap();
+        let (query_id, payload) = recv_query(&mut rx);
+        assert_eq!(query_id, "node_approve");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&payload).unwrap(),
+            serde_json::json!({"node_id": "pending-1"})
+        );
+        assert_eq!(recv_query(&mut rx), ("node_list".to_string(), "SELECT 1".to_string()));
+
+        dispatch_action(
+            &mut s,
+            Action::NodeDeny("pending-2".to_string()),
+            &mut table,
+            &mut plugins,
+            0,
+            &tx,
+            addr,
+            "",
+        )
+        .await
+        .unwrap();
+        let (query_id, payload) = recv_query(&mut rx);
+        assert_eq!(query_id, "node_deny");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&payload).unwrap(),
+            serde_json::json!({"node_id": "pending-2"})
+        );
+        assert_eq!(recv_query(&mut rx), ("node_list".to_string(), "SELECT 1".to_string()));
+
+        dispatch_action(
+            &mut s,
+            Action::NodeSetListen {
+                node_id: "node-1".to_string(),
+                bind_addr: "0.0.0.0".to_string(),
+                port: 9443,
+                enabled: true,
+            },
+            &mut table,
+            &mut plugins,
+            0,
+            &tx,
+            addr,
+            "",
+        )
+        .await
+        .unwrap();
+        let (query_id, payload) = recv_query(&mut rx);
+        assert_eq!(query_id, "node_set_listen");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&payload).unwrap(),
+            serde_json::json!({
+                "node_id": "node-1",
+                "bind_addr": "0.0.0.0",
+                "port": 9443,
+                "enabled": true
+            })
+        );
+        assert_eq!(recv_query(&mut rx), ("node_list".to_string(), "SELECT 1".to_string()));
+
+        dispatch_action(
+            &mut s,
+            Action::NodeRefresh,
+            &mut table,
+            &mut plugins,
+            0,
+            &tx,
+            addr,
+            "",
+        )
+        .await
+        .unwrap();
+        assert_eq!(recv_query(&mut rx), ("node_list".to_string(), "SELECT 1".to_string()));
+    }
+
+    #[test]
+    fn node_control_feedback_describes_connect_and_listen_results() {
+        let result = |query_id: &str, success: bool, error: &str, body: serde_json::Value| {
+            cockatiel_client::proto::DatabaseQueryResult {
+                query_id: query_id.to_string(),
+                success,
+                error: error.to_string(),
+                result_blob: body.to_string().into_bytes(),
+            }
+        };
+        let (msg, err) = node_control_feedback(
+            "node_connect",
+            &result(
+                "node_connect",
+                true,
+                "",
+                serde_json::json!({
+                    "node_id": "n1",
+                    "accepted": true,
+                    "online": true,
+                    "address": "10.0.0.2:9000",
+                    "placements": ["tts-rs"],
+                    "started": ["tts-rs"],
+                    "warning": "one instance is still starting"
+                }),
+            ),
+        );
+        assert!(!err, "{msg}");
+        assert!(msg.contains("Connected to 10.0.0.2:9000"), "{msg}");
+        assert!(msg.contains("online"), "{msg}");
+        assert!(msg.contains("placed: tts-rs"), "{msg}");
+        assert!(msg.contains("started: tts-rs"), "{msg}");
+        assert!(msg.contains("warning"), "{msg}");
+        for forbidden in ["certificate", "fingerprint", "token", "join"] {
+            assert!(!msg.to_lowercase().contains(forbidden), "{msg}");
+        }
+
+        let (msg, err) = node_control_feedback(
+            "node_connect",
+            &result(
+                "node_connect",
+                true,
+                "",
+                serde_json::json!({"accepted": false, "warning": "unreachable"}),
+            ),
+        );
+        assert!(err);
+        assert!(msg.contains("not accepted"), "{msg}");
+
+        let (msg, err) = node_control_feedback(
+            "node_set_listen",
+            &result(
+                "node_set_listen",
+                true,
+                "",
+                serde_json::json!({"bind_addr": "0.0.0.0", "port": 9443, "enabled": true}),
+            ),
+        );
+        assert!(!err);
+        assert!(msg.contains("0.0.0.0:9443") && msg.contains("enabled"), "{msg}");
+
+        let (msg, err) = node_control_feedback(
+            "node_approve",
+            &result("node_approve", false, "boom", serde_json::json!({})),
+        );
+        assert!(err);
+        assert!(msg.contains("node_approve failed: boom"), "{msg}");
     }
 
     #[test]

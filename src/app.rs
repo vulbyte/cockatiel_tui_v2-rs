@@ -545,6 +545,17 @@ pub trait Window {
     /// Open the database manager dialog. Only the modules window implements it;
     /// the caller fetches `db_info` alongside.
     fn open_db_manager_dialog(&mut self) {}
+    /// Open the Remote Nodes panel in the modules window. The caller fetches
+    /// `node_list` alongside.
+    fn open_remote_nodes_dialog(&mut self) {}
+    /// True while the Remote Nodes panel is open, so the poll set includes
+    /// `node_list` for live refreshes.
+    fn wants_remote_nodes_poll(&self) -> bool { false }
+    /// Feed a successful `node_list` JSON payload into the open Remote Nodes
+    /// panel.
+    fn apply_remote_node_list(&mut self, _blob: &[u8]) {}
+    /// Show a result/error line in the open Remote Nodes panel.
+    fn set_remote_node_status(&mut self, _message: String, _error: bool) {}
     /// The module whose config the editor most recently saved, if any (cleared
     /// when read). Lets the app warn that the module must be restarted.
     fn take_saved_module(&mut self) -> Option<String> { None }
