@@ -62,6 +62,9 @@ pub struct ModuleStatus {
     /// yet connected — i.e. it is mid-build (a `cargo run` compile) or still
     /// starting up. Reported by `module_list`'s `building`.
     pub building: bool,
+    /// Mid-build progress percentage (0-100) from `module_list`'s
+    /// `build_percent`. `None` when the engine does not report it.
+    pub build_percent: Option<u32>,
     /// The module's own semver, reported by the engine (`module_list`'s
     /// `version`). Empty when the engine does not know it.
     pub version: String,
@@ -1528,6 +1531,10 @@ pub fn update_stats_from_query(stats: &mut GlobalStats, query_id: &str, result: 
                         // The engine reports a live child that hasn't connected
                         // yet as "building" (a compile, or still starting up).
                         let building = row.get("building").and_then(|v| v.as_bool()).unwrap_or(false);
+                        let build_percent = row
+                            .get("build_percent")
+                            .and_then(|v| v.as_u64())
+                            .map(|v| v.min(100) as u32);
 
                         // A session is: offline if it never connected, connected if
                         // it connected and has NOT cleanly shut down (the engine sets
@@ -1646,6 +1653,7 @@ pub fn update_stats_from_query(stats: &mut GlobalStats, query_id: &str, result: 
                             is_control,
                             live_only,
                             building,
+                            build_percent,
                             version,
                             git_commit,
                             setup_url,
@@ -2795,6 +2803,7 @@ mod tests {
                 is_control: false,
                 live_only: false,
                 building: false,
+                build_percent: None,
                 version: String::new(),
                 git_commit: String::new(),
                 setup_url: String::new(),
@@ -3056,6 +3065,28 @@ mod tests {
         assert_eq!(stats.last_tick_ms, Some(10_000));
         assert_eq!(stats.last_seen_for("twitch"), Some(9_500));
         assert_eq!(stats.last_seen_for("clip"), Some(8_000));
+    }
+
+    #[test]
+    fn module_list_reads_build_percent() {
+        let mut stats = GlobalStats::default();
+        let envelope = serde_json::json!([
+            {"name": "tts", "building": true, "build_percent": 34},
+            {"name": "clamped", "building": true, "build_percent": 250},
+            {"name": "old-engine", "building": true},
+            {"name": "not-building"}
+        ]);
+        update_stats_from_query(
+            &mut stats,
+            "module_list",
+            &userdb_result("module_list", true, "", &envelope),
+        );
+        assert_eq!(stats.module_entries[0].building, true);
+        assert_eq!(stats.module_entries[0].build_percent, Some(34));
+        assert_eq!(stats.module_entries[1].build_percent, Some(100));
+        assert_eq!(stats.module_entries[2].build_percent, None);
+        assert_eq!(stats.module_entries[3].build_percent, None);
+        assert_eq!(stats.module_entries[3].status, "offline");
     }
 
     #[test]

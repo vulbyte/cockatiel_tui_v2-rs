@@ -562,7 +562,15 @@ fn natural_column_widths(
             module.status.as_str()
         };
         grow(Column::Module, &module.name);
-        grow(Column::Status, status);
+        if !prompts_waiting.contains(module.name.as_str()) && module_is_building(module) {
+            let pct = module.build_percent.unwrap_or(0).min(100);
+            grow(
+                Column::Status,
+                &format!("building {}% {}", pct, " ".repeat(BUILD_BAR_CELLS)),
+            );
+        } else {
+            grow(Column::Status, status);
+        }
         grow(Column::Role, authority_tag(module.authority));
         let rank = format_rank(module.min_rank);
         grow(Column::Rank, &rank);
@@ -665,6 +673,65 @@ fn semver_spans(text: &str, base: Style) -> Vec<Span<'static>> {
     }
     flush(&mut buf, part, &mut out);
     out
+}
+
+/// Width of the numeric build progress bar in terminal cells.
+pub const BUILD_BAR_CELLS: usize = 10;
+
+/// Whether a module row should render build progress. The engine's `building`
+/// flag is authoritative; the `building` status is kept as a fallback for older
+/// engines/overlays that only set the status.
+fn module_is_building(module: &ModuleStatus) -> bool {
+    module.building || module.status == "building"
+}
+
+/// Filled cells in the build progress bar: `floor(percent * 10 / 100)`.
+pub fn build_bar_filled(percent: u32) -> usize {
+    ((percent.min(100) as usize) * BUILD_BAR_CELLS / 100).min(BUILD_BAR_CELLS)
+}
+
+/// Render a building module's STATUS cell: optional `building NN%` label
+/// followed by a 10-cell bar whose first `filled` cells are REVERSED. Returns
+/// `None` when the column is narrower than the bar so the caller falls back to
+/// the plain status text. The spans always occupy exactly `width` cells.
+fn build_status_spans(
+    module: &ModuleStatus,
+    width: usize,
+    base_style: Style,
+) -> Option<Vec<Span<'static>>> {
+    if width < BUILD_BAR_CELLS {
+        return None;
+    }
+    let percent = module.build_percent.unwrap_or(0).min(100);
+    let filled = build_bar_filled(percent);
+    let full_label = format!("building {}% ", percent);
+    let pct_label = format!("{}% ", percent);
+    let label = if width >= module_columns::display_width(&full_label) + BUILD_BAR_CELLS {
+        full_label
+    } else if width >= module_columns::display_width(&pct_label) + BUILD_BAR_CELLS {
+        pct_label
+    } else {
+        String::new()
+    };
+    let label_width = module_columns::display_width(&label);
+    let bar_width = BUILD_BAR_CELLS.min(width.saturating_sub(label_width));
+    let mut spans = Vec::new();
+    if !label.is_empty() {
+        spans.push(Span::styled(label, base_style));
+    }
+    for i in 0..bar_width {
+        let style = if i < filled {
+            base_style.add_modifier(Modifier::REVERSED)
+        } else {
+            base_style
+        };
+        spans.push(Span::styled("█", style));
+    }
+    let used = label_width + bar_width;
+    if used < width {
+        spans.push(Span::styled(" ".repeat(width - used), base_style));
+    }
+    Some(spans)
 }
 
 /// The direction a Shift+arrow moves a module through the pipeline stages.
@@ -5363,13 +5430,21 @@ impl Window for ModulesWindow {
                         EntryKind::Module(mi) => {
                             let module = &stats.module_entries[mi];
                             let waiting = prompts_waiting.contains(module.name.as_str());
+                            let building = !waiting && module_is_building(module);
                             let status_text = if waiting {
-                                "waiting for prompt"
+                                "waiting for prompt".to_string()
+                            } else if building {
+                                format!(
+                                    "building {}%",
+                                    module.build_percent.unwrap_or(0).min(100)
+                                )
                             } else {
-                                module.status.as_str()
+                                module.status.clone()
                             };
                             let status_color = if waiting {
                                 Color::Cyan
+                            } else if building {
+                                colors.status_color("building")
                             } else {
                                 colors.status_color(&module.status)
                             };
@@ -5389,7 +5464,7 @@ impl Window for ModulesWindow {
                             // instead of moving the columns after it.
                             let mut spans = Vec::new();
                             let mut cursor = 0usize;
-                            for (column, x, _col_w) in columns.columns() {
+                            for (column, x, col_w) in columns.columns() {
                                 let (text, mut style) = match &column {
                                     Column::Module => (
                                         module.name.clone(),
@@ -5400,7 +5475,7 @@ impl Window for ModulesWindow {
                                         }),
                                     ),
                                     Column::Status => (
-                                        status_text.to_string(),
+                                        status_text.clone(),
                                         // Cyan-on-cyan is invisible on the
                                         // selected row, so selection keeps the
                                         // black foreground.
@@ -5556,6 +5631,23 @@ impl Window for ModulesWindow {
                                     let fitted = columns.cell(&column, &text);
                                     cursor = x + module_columns::display_width(&fitted);
                                     spans.extend(semver_spans(&fitted, style));
+                                } else if column == Column::Status && building {
+                                    if let Some(bar) = build_status_spans(module, col_w, style) {
+                                        if x > cursor {
+                                            spans.push(Span::styled(" ".repeat(x - cursor), row_style));
+                                        }
+                                        cursor = x + col_w;
+                                        spans.extend(bar);
+                                    } else {
+                                        push_cell_at(
+                                            &mut spans,
+                                            &mut cursor,
+                                            x,
+                                            row_style,
+                                            columns.cell(&column, &text),
+                                            style,
+                                        );
+                                    }
                                 } else {
                                     push_cell_at(
                                         &mut spans,
@@ -7120,6 +7212,7 @@ mod tests {
             is_control: false,
             live_only: false,
             building: false,
+            build_percent: None,
             version: String::new(),
             git_commit: String::new(),
             setup_url: String::new(),
@@ -11737,6 +11830,75 @@ mod browser_tests {
         assert!(w.browser.is_none());
 
         let _ = std::fs::remove_dir_all(&t);
+    }
+
+    fn building_stats(percent: Option<u32>) -> GlobalStats {
+        let mut stats = super::tests::stats_with_modules(1);
+        let m = &mut stats.module_entries[0];
+        m.name = "buildy".to_string();
+        m.status = "building".to_string();
+        m.building = true;
+        m.build_percent = percent;
+        stats
+    }
+
+    fn bar_cells_for(buf: &ratatui::buffer::Buffer, needle: &str) -> (usize, usize) {
+        let y = (buf.area.y..buf.area.y + buf.area.height)
+            .find(|&y| {
+                (buf.area.x..buf.area.x + buf.area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+                    .contains(needle)
+            })
+            .unwrap_or_else(|| panic!("row containing {needle:?} not found"));
+        let cells: Vec<_> = (buf.area.x..buf.area.x + buf.area.width)
+            .map(|x| &buf[(x, y)])
+            .filter(|c| c.symbol() == "█")
+            .collect();
+        let reversed = cells
+            .iter()
+            .filter(|c| c.modifier.contains(ratatui::style::Modifier::REVERSED))
+            .count();
+        (cells.len(), reversed)
+    }
+
+    #[test]
+    fn building_status_bar_fills_floor_percent_of_ten_cells() {
+        let mut w = ModulesWindow::new();
+        for (percent, expected_reversed) in [(34u32, 3usize), (100, 10), (0, 0)] {
+            let stats = building_stats(Some(percent));
+            let buf = super::tests::render_buffer_with_prompts(&mut w, &stats, 160, 34, &[]);
+            let needle = format!("building {percent}%");
+            let (bar_cells, reversed) = bar_cells_for(&buf, &needle);
+            assert_eq!(bar_cells, 10, "expected a 10-cell bar at {percent}%");
+            assert_eq!(
+                reversed, expected_reversed,
+                "wrong number of reversed cells at {percent}%"
+            );
+        }
+    }
+
+    #[test]
+    fn building_status_bar_with_missing_percent_falls_back_to_zero() {
+        let mut w = ModulesWindow::new();
+        let stats = building_stats(None);
+        let buf = super::tests::render_buffer_with_prompts(&mut w, &stats, 160, 34, &[]);
+        let (bar_cells, reversed) = bar_cells_for(&buf, "building 0%");
+        assert_eq!(bar_cells, 10);
+        assert_eq!(reversed, 0, "missing build_percent must render as 0%");
+    }
+
+    #[test]
+    fn building_status_bar_omits_the_bar_when_the_column_is_too_narrow() {
+        let mut module = super::tests::module("buildy");
+        module.building = true;
+        module.status = "building".to_string();
+        module.build_percent = Some(34);
+        let style = ratatui::style::Style::default();
+        assert!(super::build_status_spans(&module, 9, style).is_none());
+        let spans = super::build_status_spans(&module, 10, style).expect("10 cells fit a bar");
+        let bar: String = spans.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(bar, "██████████");
     }
 
     fn reversed_cells(buf: &ratatui::buffer::Buffer) -> usize {

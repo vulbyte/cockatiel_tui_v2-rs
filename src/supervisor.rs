@@ -5173,6 +5173,7 @@ mod tests {
             is_control: false,
             live_only: false,
             building: false,
+            build_percent: None,
             version: String::new(),
             git_commit: String::new(),
             setup_url: String::new(),
