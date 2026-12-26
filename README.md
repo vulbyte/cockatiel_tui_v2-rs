@@ -43,7 +43,7 @@ navigation.
 
 | Action | Key |
 |---|---|
-| Start module | `Shift+S` |
+| Start module | `Shift+Space` |
 | Stop module | `Shift+X` |
 | Delete module | `Shift+D` |
 | Toggle autostart | `Shift+A` |

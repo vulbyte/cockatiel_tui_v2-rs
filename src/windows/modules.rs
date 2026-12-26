@@ -151,6 +151,77 @@ pub fn derived_base_index(stats: &GlobalStats, index: usize) -> Option<usize> {
         .find_map(|(i, m)| (i != index && m.name == base_name).then_some(i))
 }
 
+/// The linked move unit for `name`: its root/base module followed by all
+/// transitive `derived_from` descendants. The root is found by following
+/// `derived_from` while the base is present in `stats` (a missing base or a
+/// cycle stops the walk). Descendants are emitted depth-first with siblings
+/// ordered deterministically by name, base first. Unknown names return
+/// `[name]`.
+pub fn linked_group_members(stats: &GlobalStats, name: &str) -> Vec<String> {
+    let Some(selected) = stats.module_entries.iter().position(|m| m.name == name) else {
+        return vec![name.to_string()];
+    };
+    let mut root = selected;
+    let mut seen = vec![selected];
+    while let Some(base_name) = stats.module_entries[root]
+        .derived_from
+        .as_deref()
+        .filter(|n| !n.is_empty())
+    {
+        let Some(base) = stats
+            .module_entries
+            .iter()
+            .position(|m| m.name == base_name)
+        else {
+            break;
+        };
+        if seen.contains(&base) {
+            break;
+        }
+        seen.push(base);
+        root = base;
+        if seen.len() > stats.module_entries.len() {
+            break;
+        }
+    }
+
+    fn collect(
+        stats: &GlobalStats,
+        index: usize,
+        emitted: &mut HashSet<usize>,
+        out: &mut Vec<String>,
+    ) {
+        if !emitted.insert(index) {
+            return;
+        }
+        let current = stats.module_entries[index].name.clone();
+        out.push(current.clone());
+        let mut children: Vec<usize> = stats
+            .module_entries
+            .iter()
+            .enumerate()
+            .filter(|(i, m)| {
+                *i != index && m.derived_from.as_deref() == Some(current.as_str())
+            })
+            .map(|(i, _)| i)
+            .collect();
+        children.sort_by(|a, b| {
+            stats.module_entries[*a]
+                .name
+                .cmp(&stats.module_entries[*b].name)
+                .then(a.cmp(b))
+        });
+        for child in children {
+            collect(stats, child, emitted, out);
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut emitted = HashSet::new();
+    collect(stats, root, &mut emitted, &mut out);
+    out
+}
+
 /// How many levels deep a module is in a derived chain. A base module is 0, a
 /// linked derivative is 1, a derivative of a derivative is 2, and so on. A
 /// missing base or a cycle stops the walk.
@@ -271,12 +342,12 @@ pub fn grouped_rows(stats: &GlobalStats) -> Vec<GroupedRow> {
             .filter(|(i, _)| effective_module_group(stats, *i) == group)
             .map(|(i, _)| i)
             .collect();
-        // Keep the engine's module_list order: it carries config chain order
-        // for in-process and config list order for the other stages, EXCEPT
-        // that a derived module is moved directly under its base (base first,
-        // siblings deterministically by name, then the base's own subtree).
-        // The groups are built HERE so render and `self.selected` index the
-        // same order.
+        // Fixed stages are alphabetical by root/base module name (derived
+        // modules follow their base, siblings by name). In-process preserves
+        // the engine's chain order while keeping each linked base + descendant
+        // subtree together as one contiguous block, ordered by the earliest
+        // chain position its members occupy. The groups are built HERE so
+        // render and `self.selected` index the same order.
         // [CONTROL] only appears when control surfaces exist; unlike the
         // pipeline stages, an empty control group adds no header.
         if group == Group::Control && members.is_empty() {
@@ -318,37 +389,71 @@ pub fn grouped_rows(stats: &GlobalStats) -> Vec<GroupedRow> {
                 emit_subtree(stats, members, emitted, child, out);
             }
         }
+        fn collect_subtree_indices(
+            stats: &GlobalStats,
+            members: &[usize],
+            mi: usize,
+            seen: &mut HashSet<usize>,
+            out: &mut Vec<usize>,
+        ) {
+            if !seen.insert(mi) {
+                return;
+            }
+            out.push(mi);
+            for candidate in members.iter().copied() {
+                if derived_base_index(stats, candidate) == Some(mi) {
+                    collect_subtree_indices(stats, members, candidate, seen, out);
+                }
+            }
+        }
+        let mut roots: Vec<usize> = members
+            .iter()
+            .copied()
+            .filter(|mi| {
+                derived_base_index(stats, *mi)
+                    .map(|parent| !member_set.contains(&parent))
+                    .unwrap_or(true)
+            })
+            .collect();
+        if group == Group::InProcess {
+            let chain_pos: HashMap<usize, usize> = members
+                .iter()
+                .enumerate()
+                .map(|(i, mi)| (*mi, i))
+                .collect();
+            let block_pos = |root: usize| -> usize {
+                let mut indices = Vec::new();
+                let mut seen = HashSet::new();
+                collect_subtree_indices(stats, &members, root, &mut seen, &mut indices);
+                indices
+                    .iter()
+                    .filter_map(|mi| chain_pos.get(mi).copied())
+                    .min()
+                    .unwrap_or(usize::MAX)
+            };
+            roots.sort_by(|a, b| {
+                block_pos(*a)
+                    .cmp(&block_pos(*b))
+                    .then_with(|| stats.module_entries[*a].name.cmp(&stats.module_entries[*b].name))
+                    .then(a.cmp(b))
+            });
+        } else {
+            roots.sort_by(|a, b| {
+                stats.module_entries[*a]
+                    .name
+                    .cmp(&stats.module_entries[*b].name)
+                    .then(a.cmp(b))
+            });
+        }
         let mut ordered: Vec<usize> = Vec::with_capacity(members.len());
-        for &mi in &members {
-            if emitted.contains(&mi) {
-                continue;
-            }
-            let parent_present = derived_base_index(stats, mi)
-                .map(|parent| member_set.contains(&parent) && !emitted.contains(&parent))
-                .unwrap_or(false);
-            if parent_present {
-                // Wait until its base has been emitted.
-                continue;
-            }
-            emit_subtree(
-                stats,
-                &members,
-                &mut emitted,
-                mi,
-                &mut ordered,
-            );
+        for mi in roots {
+            emit_subtree(stats, &members, &mut emitted, mi, &mut ordered);
         }
         // Cycles (or anything deferred without a root) still render once, in
         // engine order, rather than disappearing from the list.
         for &mi in &members {
             if !emitted.contains(&mi) {
-                emit_subtree(
-                    stats,
-                    &members,
-                    &mut emitted,
-                    mi,
-                    &mut ordered,
-                );
+                emit_subtree(stats, &members, &mut emitted, mi, &mut ordered);
             }
         }
         for mi in ordered {
@@ -579,6 +684,16 @@ fn engine_total_ms(stats: &GlobalStats) -> f32 {
         + group_total_ms(stats, Group::PreProcess)
         + group_total_ms(stats, Group::InProcess)
         + group_total_ms(stats, Group::PostProcess)
+}
+
+/// Colour for a module's NAME cell: selection stays black-on-cyan, otherwise
+/// the module's hex `color` when valid, falling back to white.
+fn module_name_color(color: &str, is_selected: bool) -> Color {
+    if is_selected {
+        Color::Black
+    } else {
+        parse_hex_color(color).unwrap_or(Color::White)
+    }
 }
 
 /// Parse a `#rrggbb` string into an RGB terminal colour, or `None` when the
@@ -4547,9 +4662,22 @@ impl ModulesWindow {
     /// module — a header, the engine — is a no-op here, and the key is still
     /// consumed so it does not fall through to navigation or another binding.
     fn stage_action(&self, stats: &GlobalStats, direction: StageDirection) -> Option<Action> {
-        let Some(name) = self.selected_row(stats).module_name(stats) else {
+        let row = self.selected_row(stats);
+        let Some(name) = row.module_name(stats) else {
             return Some(Action::Noop);
         };
+        if matches!(row.group, Group::Control | Group::Adapters) {
+            return Some(Action::Noop);
+        }
+        if stats
+            .module_entries
+            .iter()
+            .find(|m| m.name == name)
+            .map(|m| m.is_control || m.is_adapter)
+            .unwrap_or(false)
+        {
+            return Some(Action::Noop);
+        }
         Some(Action::MoveModuleStage(name, direction))
     }
 }
@@ -5605,11 +5733,7 @@ impl Window for ModulesWindow {
                                 let (text, mut style) = match &column {
                                     Column::Module => (
                                         module_display_name(stats, mi),
-                                        row_style.fg(if is_selected {
-                                            Color::Black
-                                        } else {
-                                            Color::White
-                                        }),
+                                        row_style.fg(module_name_color(&module.color, is_selected)),
                                     ),
                                     Column::Status => (
                                         status_text.clone(),
@@ -9746,8 +9870,9 @@ mod derived_module_tests {
 
     #[test]
     fn derivative_follows_its_base_even_when_engine_returns_it_first() {
-        // Engine order has the derivative before its base; grouped_rows moves
-        // it directly under the base without reordering unrelated modules.
+        // Engine order has the derivative before its base; grouped_rows puts
+        // the derivative directly under the base, and fixed stages order the
+        // root blocks alphabetically by base name.
         let stats = stats(&[
             ("sr4-fish", "preprocess", Some("fish")),
             ("other", "preprocess", None),
@@ -9755,9 +9880,85 @@ mod derived_module_tests {
         ]);
         assert_eq!(
             module_names_in_group(&stats, Group::PreProcess),
-            vec!["other", "fish", "sr4-fish"],
+            vec!["fish", "sr4-fish", "other"],
             "the derivative must sit directly beneath its base"
         );
+    }
+
+    #[test]
+    fn inprocess_groups_linked_modules_into_one_contiguous_block() {
+        let stats = stats(&[
+            ("alpha", "inprocess", None),
+            ("sr4-fish", "inprocess", Some("fish")),
+            ("middle", "inprocess", None),
+            ("fish", "inprocess", None),
+            ("beta-fish", "inprocess", Some("fish")),
+        ]);
+        assert_eq!(
+            module_names_in_group(&stats, Group::InProcess),
+            vec!["alpha", "fish", "beta-fish", "sr4-fish", "middle"],
+            "a linked base + descendants move to the base/first-occurrence block position as one contiguous unit"
+        );
+    }
+
+    #[test]
+    fn fixed_stages_sort_control_adapters_pre_and_post_alphabetically_by_root() {
+        let mut stats = stats(&[
+            ("zebra", "preprocess", None),
+            ("alpha", "preprocess", None),
+            ("zeta-adapter", "input", None),
+            ("alpha-adapter", "input", None),
+            ("post-z", "postprocess", None),
+            ("post-a", "postprocess", None),
+        ]);
+        stats.module_entries[2].is_adapter = true;
+        stats.module_entries[3].is_adapter = true;
+        stats.module_entries.push({
+            let mut m = module("z-control");
+            m.position = "control".to_string();
+            m.is_control = true;
+            m
+        });
+        stats.module_entries.push({
+            let mut m = module("a-control");
+            m.position = "control".to_string();
+            m.is_control = true;
+            m
+        });
+        assert_eq!(
+            module_names_in_group(&stats, Group::Control),
+            vec!["a-control", "z-control"]
+        );
+        assert_eq!(
+            module_names_in_group(&stats, Group::Adapters),
+            vec!["alpha-adapter", "zeta-adapter"]
+        );
+        assert_eq!(
+            module_names_in_group(&stats, Group::PreProcess),
+            vec!["alpha", "zebra"]
+        );
+        assert_eq!(
+            module_names_in_group(&stats, Group::PostProcess),
+            vec!["post-a", "post-z"]
+        );
+    }
+
+    #[test]
+    fn linked_group_members_walks_to_the_root_and_collects_descendants() {
+        let stats = stats(&[
+            ("base", "inprocess", None),
+            ("zeta", "inprocess", Some("base")),
+            ("alpha", "inprocess", Some("base")),
+            ("deep", "inprocess", Some("alpha")),
+            ("other", "inprocess", None),
+        ]);
+        assert_eq!(
+            super::linked_group_members(&stats, "deep"),
+            vec!["base", "alpha", "deep", "zeta"]
+        );
+        assert_eq!(super::linked_group_members(&stats, "base"), vec!["base", "alpha", "deep", "zeta"]);
+        assert_eq!(super::linked_group_members(&stats, "other"), vec!["other"]);
+        assert_eq!(super::linked_group_members(&stats, "missing"), vec!["missing"]);
     }
 
     #[test]
@@ -9976,13 +10177,11 @@ mod engine_row_tests {
         );
     }
 
-    /// Modules keep the engine's `module_list` order within each stage group,
-    /// and the selection indexes that same order — so the highlighted row
+    /// Fixed stages sort alphabetically; in-process preserves the engine's
+    /// chain order. Selection indexes that same order — so the highlighted row
     /// always names the module the action fires on.
     #[test]
-    fn grouped_rows_preserves_engine_order_within_each_group() {
-        // Deliberately unsorted input, with a case difference to prove the
-        // comparison is case-insensitive.
+    fn grouped_rows_sorts_fixed_groups_alphabetically_and_preserves_inprocess_order() {
         let stats = stats_with(&[
             ("Zebra", "preprocess"),
             ("alpha", "preprocess"),
@@ -9993,7 +10192,7 @@ mod engine_row_tests {
         ]);
         let rows = grouped_rows(&stats);
 
-        // Headers still come first, and names are sorted within each group.
+        // Headers still come first, and names are sorted within fixed groups.
         let names_in = |group: Group| -> Vec<String> {
             let mut out = Vec::new();
             let mut seen_header = false;
@@ -10018,22 +10217,22 @@ mod engine_row_tests {
 
         assert_eq!(
             names_in(Group::PreProcess),
-            vec!["Zebra", "alpha", "Mike", "bravo"],
-            "pre-process modules must preserve engine order, not re-sort alphabetically"
+            vec!["Mike", "Zebra", "alpha", "bravo"],
+            "pre-process modules must sort alphabetically"
         );
         assert_eq!(
             names_in(Group::InProcess),
             vec!["delta", "charlie"],
-            "each group preserves the engine's relative order"
+            "in-process preserves the engine's chain order"
         );
 
-        // The selection indexes the same engine order: the first module row in
-        // a group resolves to the first engine-reported module.
+        // The selection indexes the same order: the first module row in a group
+        // resolves to the first rendered module.
         let first_pre = rows
             .iter()
             .find(|r| r.group == Group::PreProcess && matches!(r.kind, EntryKind::Module(_)))
             .and_then(|r| r.module_name(&stats));
-        assert_eq!(first_pre.as_deref(), Some("Zebra"));
+        assert_eq!(first_pre.as_deref(), Some("Mike"));
     }
 
     #[test]
@@ -10681,7 +10880,7 @@ mod engine_row_tests {
         }
         assert!(!bar.contains("creds:"), "the engine has no credentials form:\n{}", bar);
         // The engine-specific keys, named so the failure is legible.
-        assert!(bar.contains("start:[S]"), "engine bar:\n{}", bar);
+        assert!(bar.contains("start:[space]"), "engine bar:\n{}", bar);
         assert!(bar.contains("stop:[X]"), "engine bar:\n{}", bar);
         assert!(bar.contains("restart:[ctrl+r]"), "engine bar:\n{}", bar);
         assert!(bar.contains("detach:[Z]"), "engine bar:\n{}", bar);
@@ -10726,7 +10925,7 @@ mod engine_row_tests {
             "a header names no module and no engine:\n{}",
             bar
         );
-        for gone in ["start:[S]", "del:[D]", "restart:[ctrl+r]", "detach:[Z]", "edit:[E]"] {
+        for gone in ["start:[space]", "del:[D]", "restart:[ctrl+r]", "detach:[Z]", "edit:[E]"] {
             assert!(!bar.contains(gone), "a header must not advertise {:?}:\n{}", gone, bar);
         }
     }
@@ -11089,14 +11288,12 @@ mod engine_row_tests {
         );
     }
 
-    /// A module at the requested edge, or an input adapter, is refused by the
-    /// RESOLVER (which sees the config order), not by the window — the window
-    /// cannot know a post module is already last, or that an adapter feeds the
-    /// pipeline rather than running inside it, so it keeps emitting the
-    /// direction and the dispatcher no-ops.
+    /// Post-process still emits a direction at its edge (the resolver no-ops
+    /// Later), but control/adapters are a no-op in the window itself.
     #[test]
-    fn shift_on_an_adapter_or_a_stage_edge_still_emits_the_direction() {
-        // A post-process module shifted down is already last.
+    fn shift_on_an_adapter_is_a_noop_and_a_stage_edge_emits_the_direction() {
+        // A post-process module shifted down is already last; the resolver
+        // refuses it. Earlier moves it into in-process.
         let mut stats = stats_with(&[("term", "postprocess")]);
         let mut w = super::ModulesWindow::new();
         w.handle_key(down(), &mut stats); // term (headers are skipped)
@@ -11104,24 +11301,18 @@ mod engine_row_tests {
             w.handle_key(shift_down(), &mut stats),
             Some(Action::MoveModuleStage("term".to_string(), StageDirection::Later))
         );
-        // ...and an earlier shift-up DOES move it into in-process.
+        // ...and an earlier shift-up moves it into in-process.
         assert_eq!(
             w.handle_key(shift_up(), &mut stats),
             Some(Action::MoveModuleStage("term".to_string(), StageDirection::Earlier))
         );
 
-        // An input adapter is emitted too; the resolver refuses it.
+        // An input adapter is a fixed group: no action from the window.
         let mut stats2 = stats_with(&[("discord", "input")]);
         let mut w2 = super::ModulesWindow::new();
         w2.handle_key(down(), &mut stats2); // discord (headers are skipped)
-        assert_eq!(
-            w2.handle_key(shift_down(), &mut stats2),
-            Some(Action::MoveModuleStage("discord".to_string(), StageDirection::Later))
-        );
-        assert_eq!(
-            w2.handle_key(shift_up(), &mut stats2),
-            Some(Action::MoveModuleStage("discord".to_string(), StageDirection::Earlier))
-        );
+        assert_eq!(w2.handle_key(shift_down(), &mut stats2), Some(Action::Noop));
+        assert_eq!(w2.handle_key(shift_up(), &mut stats2), Some(Action::Noop));
     }
 
     /// The Shift-move works with the j/k KEYBINDS, not only the arrow keys —
@@ -12928,6 +13119,14 @@ mod browser_tests {
                 ..
             }))
         ));
+    }
+
+    #[test]
+    fn module_name_uses_manifest_hex_color_unless_selected() {
+        assert_eq!(super::module_name_color("#7dff81", false), Color::Rgb(125, 255, 129));
+        assert_eq!(super::module_name_color("", false), Color::White);
+        assert_eq!(super::module_name_color("not-hex", false), Color::White);
+        assert_eq!(super::module_name_color("#7dff81", true), Color::Black);
     }
 
     #[test]

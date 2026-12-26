@@ -2914,230 +2914,174 @@ fn remove_from_ordering_at(path: &Path, name: &str) {
 /// also never invents a fancier one for an entry that was written bare.
 const DEFAULT_PRIORITY: i32 = 100;
 
-/// The recorded priority of `name` in the ordering list for `from`, if it has
-/// one. Read from the CURRENT stage's list so an operator-tuned priority
-/// survives a stage move rather than being reset to the default.
-fn read_priority(root: &serde_json::Value, name: &str, from: &str) -> Option<i32> {
-    root.get(config_list_key(from))?
-        .as_array()?
-        .iter()
-        .find(|e| e.get("name").and_then(|v| v.as_str()) == Some(name))
-        .and_then(|e| e.get("priority").and_then(|v| v.as_i64()).map(|p| p as i32))
-}
 
-/// The move one Shift+arrow resolves to, once the engine's config ordering is
-/// known. Split from the resolver so the two ways a move can end (a jump into a
-/// different stage, or a reorder within a stage list) are matchable on their
-/// own instead of as a bundle of strings.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum StageMove {
-    /// Move into a different stage. `to` is `preprocess`|`inprocess`|
-    /// `postprocess`.
-    JumpTo { to: &'static str },
-    /// Reorder within the current stage: place `name` immediately before
-    /// `other`.
-    Before { other: String },
-    /// Reorder within the current stage: place `name` immediately after
-    /// `other`.
-    After { other: String },
-}
 
-/// Resolve a Shift+arrow DIRECTION against the engine's config ordering.
-///
-/// Each stage's config list is ordered; Shift+arrow moves within it:
-///  - pre-process: reorder within `preprocessModules`; shifting later at the
-///    tail jumps into in-process (appended at the tail). Earlier at the head is
-///    a no-op.
-///  - post-process: reorder within `postprocessModules`; shifting earlier at
-///    the head jumps into in-process (at the end). Later at the tail is a no-op.
-///  - in-process: reorder within the chain; head/up falls out to pre-process,
-///    tail/down falls out to post-process (inserted alphabetically).
-///  - inputs: reorder within `inputs`; both edges are no-ops.
-///
-/// `from` is the module's CURRENT position as the engine reports it (`output`
-/// is the engine's alias for post-process, the same mapping the modules
-/// window's `group_for_position` uses). Returns `None` for a no-op.
-fn resolve_stage_move(
-    root: &serde_json::Value,
-    name: &str,
-    from: &str,
-    direction: StageDirection,
-) -> Option<StageMove> {
-    let from = if from == "output" { "postprocess" } else { from };
-    let members = |key: &str| -> Vec<String> {
-        root.get(key)
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|e| e.get("name").and_then(|n| n.as_str()).map(String::from))
-                    .collect()
-            })
-            .unwrap_or_default()
-    };
-    let adjacent = |key: &str, earlier: bool| -> Option<StageMove> {
-        let list = members(key);
-        let idx = list.iter().position(|m| m == name)?;
-        if earlier {
-            if idx > 0 {
-                Some(StageMove::Before { other: list[idx - 1].clone() })
-            } else {
-                None
-            }
-        } else if idx + 1 < list.len() {
-            Some(StageMove::After { other: list[idx + 1].clone() })
-        } else {
-            None
-        }
-    };
-    match (from, direction) {
-        ("input", StageDirection::Earlier) => adjacent("inputs", true),
-        ("input", StageDirection::Later) => adjacent("inputs", false),
-        ("preprocess", StageDirection::Earlier) => adjacent("preprocessModules", true),
-        ("preprocess", StageDirection::Later) => {
-            let list = members("preprocessModules");
-            let idx = list.iter().position(|m| m == name)?;
-            if idx + 1 < list.len() {
-                Some(StageMove::After { other: list[idx + 1].clone() })
-            } else {
-                Some(StageMove::JumpTo { to: "inprocess" })
-            }
-        }
-        ("postprocess", StageDirection::Earlier) => {
-            let list = members("postprocessModules");
-            let idx = list.iter().position(|m| m == name)?;
-            if idx > 0 {
-                Some(StageMove::Before { other: list[idx - 1].clone() })
-            } else {
-                Some(StageMove::JumpTo { to: "inprocess" })
-            }
-        }
-        ("postprocess", StageDirection::Later) => adjacent("postprocessModules", false),
-        ("inprocess", StageDirection::Earlier) => {
-            let chain = members("inprocessModules");
-            let idx = chain.iter().position(|m| m == name)?;
-            if idx == 0 {
-                Some(StageMove::JumpTo { to: "preprocess" })
-            } else {
-                Some(StageMove::Before { other: chain[idx - 1].clone() })
-            }
-        }
-        ("inprocess", StageDirection::Later) => {
-            let chain = members("inprocessModules");
-            let idx = chain.iter().position(|m| m == name)?;
-            if idx + 1 >= chain.len() {
-                Some(StageMove::JumpTo { to: "postprocess" })
-            } else {
-                Some(StageMove::After { other: chain[idx + 1].clone() })
-            }
-        }
+/// The ordering-list key for a *movable* pipeline stage. Inputs/control and
+/// adapters are fixed groups, so they map to `None` here and are rejected as
+/// moves.
+fn movable_stage_key(stage: &str) -> Option<&'static str> {
+    match stage {
+        "preprocess" => Some("preprocessModules"),
+        "inprocess" => Some("inprocessModules"),
+        "postprocess" | "output" => Some("postprocessModules"),
         _ => None,
     }
 }
 
-/// Apply a stage JUMP: remove `name` from every ordering list, then insert it
-/// into the target stage's list, keeping its recorded priority. In-process is
-/// appended (the chain grows at the end); pre/post are inserted alphabetically
-/// because those stages are unordered and alphabetical is the deterministic
-/// order.
-fn apply_stage_jump(root: &mut serde_json::Value, name: &str, from: &str, to: &str) {
-    let priority = read_priority(root, name, from).unwrap_or(DEFAULT_PRIORITY);
+fn ordering_names(list: Option<&serde_json::Value>) -> Vec<String> {
+    list.and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|e| e.get("name").and_then(|n| n.as_str()).map(String::from))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn remove_group_from_ordering(root: &mut serde_json::Value, names: &[String]) {
     for key in ["inputs", "preprocessModules", "inprocessModules", "postprocessModules"] {
         if let Some(list) = root.get_mut(key).and_then(|v| v.as_array_mut()) {
-            list.retain(|e| e.get("name").and_then(|v| v.as_str()) != Some(name));
+            list.retain(|e| {
+                let name = e.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                !names.iter().any(|member| member == name)
+            });
         }
     }
-    let key = config_list_key(to);
+}
+
+/// Clone each group member's existing ordering entry (in group order) so its
+/// priority and any other fields survive the move. Missing entries fall back to
+/// the default priority.
+fn group_entries_with_priority(
+    root: &serde_json::Value,
+    names: &[String],
+) -> Vec<serde_json::Value> {
+    names
+        .iter()
+        .map(|name| {
+            let mut found = None;
+            for key in ["inputs", "preprocessModules", "inprocessModules", "postprocessModules"] {
+                if let Some(list) = root.get(key).and_then(|v| v.as_array()) {
+                    if let Some(entry) = list.iter().find(|e| {
+                        e.get("name").and_then(|v| v.as_str()) == Some(name.as_str())
+                    }) {
+                        found = Some(entry.clone());
+                        break;
+                    }
+                }
+            }
+            found.unwrap_or_else(|| {
+                serde_json::json!({ "name": name, "priority": DEFAULT_PRIORITY })
+            })
+        })
+        .collect()
+}
+
+fn insert_entries_at(
+    root: &mut serde_json::Value,
+    key: &'static str,
+    insert_at: usize,
+    entries: Vec<serde_json::Value>,
+) {
     if root.get(key).is_none() {
         root[key] = serde_json::json!([]);
     }
     if let Some(list) = root[key].as_array_mut() {
-        let entry = serde_json::json!({ "name": name, "priority": priority });
-        if to == "preprocess" || to == "postprocess" {
-            let pos = list.iter().position(|e| {
-                e.get("name")
-                    .and_then(|n| n.as_str())
-                    .map(|n| n > name)
-                    .unwrap_or(false)
-            });
-            match pos {
-                Some(i) => list.insert(i, entry),
-                None => list.push(entry),
-            }
-        } else if from == "preprocess" {
-            // Moving INTO in-process from pre-process: the module is earlier in
-            // the pipeline, so it joins the chain at the HEAD — it runs first,
-            // right after pre-process hands off. (A post->in move appends at the
-            // tail: it was later, so it runs last, just before post-process.)
-            list.insert(0, entry);
-        } else {
-            list.push(entry);
+        let at = insert_at.min(list.len());
+        for (offset, entry) in entries.into_iter().enumerate() {
+            list.insert((at + offset).min(list.len()), entry);
         }
     }
 }
 
-/// Apply a reorder within `list_key`: move `name` so it sits immediately before
-/// (`before`) or after (`after`) `other`. The entry itself is moved, so its
-/// recorded fields (priority) survive untouched.
-fn reorder_in_list(
+/// Insert a block into an alphabetical stage list (pre/post) anchored by the
+/// group's root name. The block stays contiguous and in group order.
+fn insert_entries_alphabetically(
     root: &mut serde_json::Value,
-    list_key: &str,
-    name: &str,
-    other: &str,
-    before: bool,
+    key: &'static str,
+    root_name: &str,
+    entries: Vec<serde_json::Value>,
 ) {
-    let Some(list) = root.get_mut(list_key).and_then(|v| v.as_array_mut()) else {
-        return;
-    };
-    let Some(idx) = list
-        .iter()
-        .position(|e| e.get("name").and_then(|v| v.as_str()) == Some(name))
-    else {
-        return;
-    };
-    let entry = list.remove(idx);
-    // `other`'s position is found AFTER the removal, so the reorder is relative
-    // to the post-removal list (removing `name` can shift `other` by one).
-    if let Some(oi) = list
-        .iter()
-        .position(|e| e.get("name").and_then(|v| v.as_str()) == Some(other))
-    {
-        let insert_at = if before { oi } else { oi + 1 };
-        list.insert(insert_at.min(list.len()), entry);
-    } else {
-        // `other` vanished (defensive — a concurrent rewrite); put `name` back
-        // where it was rather than dropping it.
-        list.insert(idx.min(list.len()), entry);
+    if root.get(key).is_none() {
+        root[key] = serde_json::json!([]);
+    }
+    if let Some(list) = root[key].as_array_mut() {
+        let pos = list
+            .iter()
+            .position(|e| {
+                e.get("name")
+                    .and_then(|n| n.as_str())
+                    .map(|n| n > root_name)
+                    .unwrap_or(false)
+            })
+            .unwrap_or(list.len());
+        for (offset, entry) in entries.into_iter().enumerate() {
+            list.insert((pos + offset).min(list.len()), entry);
+        }
     }
 }
 
-/// Apply an in-process REORDER: move `name` so it sits immediately before
-/// (`before`) or after (`after`) `other` within the in-process chain.
-#[allow(dead_code)]
-fn apply_inprocess_reorder(root: &mut serde_json::Value, name: &str, other: &str, before: bool) {
-    reorder_in_list(root, "inprocessModules", name, other, before);
+fn append_entries(root: &mut serde_json::Value, key: &'static str, entries: Vec<serde_json::Value>) {
+    if root.get(key).is_none() {
+        root[key] = serde_json::json!([]);
+    }
+    if let Some(list) = root[key].as_array_mut() {
+        list.extend(entries);
+    }
 }
 
-/// Move a module between/within pipeline stages by a Shift+arrow DIRECTION
-/// rather than by a pre-computed target stage.
+fn write_config_root(path: &Path, root: &serde_json::Value) {
+    if let Ok(pretty) = serde_json::to_string_pretty(root) {
+        let _ = write_atomic_0600(path, &pretty);
+    }
+}
+
+/// Move a module (or linked group block) between/within pipeline stages by a
+/// Shift+arrow DIRECTION.
 ///
-/// `path: None` targets the live engine `config.json` (`engine_config_path()`);
-/// `Some` points at a temp file so unit tests never touch the real engine. `from`
-/// is the module's CURRENT position as the engine reports it. Reads the four
-/// ordering lists, resolves the move against them, rewrites `config.json`, and
-/// returns the module's NEW position — `None` when the requested move is a
-/// no-op (an `input` adapter, or a module already at the requested stage edge).
+/// Rules:
+/// - pre-process: Earlier is a no-op; Later moves the whole block into
+///   in-process at the HEAD.
+/// - post-process: Later is a no-op; Earlier moves the whole block into
+///   in-process at the TAIL.
+/// - in-process: Earlier/Later swap the block with the adjacent module one
+///   step; at the head Earlier falls out to pre-process, at the tail Later
+///   falls out to post-process.
+/// - inputs/control/adapters: rejected (no-op).
 ///
-/// This is the ONLY place the Shift+arrow move is decided. The in-process
-/// order lives in the `inprocessModules` list, and the window has no access to
-/// it, so the window sends the direction and this resolver does the rest. The
-/// engine's config-poll task re-reads the three pipeline lists on change, so a
-/// running engine picks the move up live.
-pub fn move_module_by_direction(
+/// `members` is the linked move unit ordered base-first (see
+/// `windows::modules::linked_group_members`); `root_name` anchors alphabetical
+/// insertion into pre/post. A linked block stays contiguous and in member order.
+pub fn move_module_group_by_direction(
     path: Option<&Path>,
-    name: &str,
+    root_name: &str,
+    members: &[String],
     from: &str,
     direction: StageDirection,
 ) -> Result<Option<String>, String> {
+    let from_stage = if from == "output" { "postprocess" } else { from };
+    let Some(stage_key) = movable_stage_key(from_stage) else {
+        return Ok(None);
+    };
+    if (from_stage == "preprocess" && direction == StageDirection::Earlier)
+        || (from_stage == "postprocess" && direction == StageDirection::Later)
+    {
+        return Ok(None);
+    }
+
+    let mut group: Vec<String> = Vec::with_capacity(members.len() + 1);
+    if !root_name.is_empty() {
+        group.push(root_name.to_string());
+    }
+    for member in members {
+        if !member.is_empty() && !group.contains(member) {
+            group.push(member.clone());
+        }
+    }
+    if group.is_empty() {
+        return Ok(None);
+    }
+
     let live_path;
     let path: &Path = match path {
         Some(p) => p,
@@ -3151,34 +3095,116 @@ pub fn move_module_by_direction(
     let mut root: serde_json::Value =
         serde_json::from_str(&data).map_err(|e| format!("cannot parse {}: {}", path.display(), e))?;
 
-    let Some(move_) = resolve_stage_move(&root, name, from, direction) else {
+    let current_names = ordering_names(root.get(stage_key));
+    if !current_names
+        .iter()
+        .any(|name| group.iter().any(|member| member == name))
+    {
         return Ok(None);
-    };
-    let from_stage = if from == "output" { "postprocess" } else { from };
-    let stage_key = config_list_key(from_stage);
-    match move_ {
-        StageMove::JumpTo { to } => {
-            apply_stage_jump(&mut root, name, from, to);
-            if let Ok(pretty) = serde_json::to_string_pretty(&root) {
-                let _ = write_atomic_0600(path, &pretty);
-            }
-            Ok(Some(to.to_string()))
-        }
-        StageMove::Before { other } => {
-            reorder_in_list(&mut root, stage_key, name, &other, true);
-            if let Ok(pretty) = serde_json::to_string_pretty(&root) {
-                let _ = write_atomic_0600(path, &pretty);
-            }
-            Ok(Some(from_stage.to_string()))
-        }
-        StageMove::After { other } => {
-            reorder_in_list(&mut root, stage_key, name, &other, false);
-            if let Ok(pretty) = serde_json::to_string_pretty(&root) {
-                let _ = write_atomic_0600(path, &pretty);
-            }
-            Ok(Some(from_stage.to_string()))
-        }
     }
+
+    match (from_stage, direction) {
+        ("preprocess", StageDirection::Later) => {
+            let entries = group_entries_with_priority(&root, &group);
+            remove_group_from_ordering(&mut root, &group);
+            insert_entries_at(&mut root, "inprocessModules", 0, entries);
+            write_config_root(path, &root);
+            Ok(Some("inprocess".to_string()))
+        }
+        ("postprocess", StageDirection::Earlier) => {
+            let entries = group_entries_with_priority(&root, &group);
+            remove_group_from_ordering(&mut root, &group);
+            append_entries(&mut root, "inprocessModules", entries);
+            write_config_root(path, &root);
+            Ok(Some("inprocess".to_string()))
+        }
+        ("inprocess", direction) => {
+            let chain = ordering_names(root.get("inprocessModules"));
+            let positions: Vec<usize> = chain
+                .iter()
+                .enumerate()
+                .filter(|(_, name)| group.iter().any(|member| member == *name))
+                .map(|(i, _)| i)
+                .collect();
+            if positions.is_empty() {
+                return Ok(None);
+            }
+            let start = positions[0];
+            let end = *positions.last().unwrap_or(&start);
+
+            if direction == StageDirection::Earlier && start == 0 {
+                let entries = group_entries_with_priority(&root, &group);
+                remove_group_from_ordering(&mut root, &group);
+                insert_entries_alphabetically(
+                    &mut root,
+                    "preprocessModules",
+                    root_name,
+                    entries,
+                );
+                write_config_root(path, &root);
+                return Ok(Some("preprocess".to_string()));
+            }
+            if direction == StageDirection::Later && end + 1 >= chain.len() {
+                let entries = group_entries_with_priority(&root, &group);
+                remove_group_from_ordering(&mut root, &group);
+                insert_entries_alphabetically(
+                    &mut root,
+                    "postprocessModules",
+                    root_name,
+                    entries,
+                );
+                write_config_root(path, &root);
+                return Ok(Some("postprocess".to_string()));
+            }
+
+            let neighbor = if direction == StageDirection::Earlier {
+                chain[start.saturating_sub(1)].clone()
+            } else {
+                chain[end + 1].clone()
+            };
+            let entries = group_entries_with_priority(&root, &group);
+            if let Some(list) = root
+                .get_mut("inprocessModules")
+                .and_then(|v| v.as_array_mut())
+            {
+                list.retain(|e| {
+                    let name = e.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                    !group.iter().any(|member| member == name)
+                });
+                if let Some(ni) = list.iter().position(|e| {
+                    e.get("name").and_then(|v| v.as_str()) == Some(neighbor.as_str())
+                }) {
+                    let insert_at = if direction == StageDirection::Earlier {
+                        ni
+                    } else {
+                        ni + 1
+                    };
+                    let insert_at = insert_at.min(list.len());
+                    for (offset, entry) in entries.into_iter().enumerate() {
+                        list.insert((insert_at + offset).min(list.len()), entry);
+                    }
+                } else {
+                    list.extend(entries);
+                }
+            }
+            write_config_root(path, &root);
+            Ok(Some("inprocess".to_string()))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Single-module compatibility wrapper around
+/// [`move_module_group_by_direction`] (a one-member linked group).
+#[allow(dead_code)]
+pub fn move_module_by_direction(
+    path: Option<&Path>,
+    name: &str,
+    from: &str,
+    direction: StageDirection,
+) -> Result<Option<String>, String> {
+    let members = [name.to_string()];
+    move_module_group_by_direction(path, name, &members, from, direction)
 }
 
 /// Re-read the engine's config.json and re-apply the authoritative ordering +
@@ -3209,20 +3235,10 @@ fn reorder_module_entries_at(path_override: Option<&Path>, stats: &mut crate::db
     let Ok(root) = serde_json::from_str::<serde_json::Value>(&data) else {
         return;
     };
-    let list = |key: &str| -> Vec<String> {
-        root.get(key)
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|e| e.get("name").and_then(|n| n.as_str()).map(String::from))
-                    .collect()
-            })
-            .unwrap_or_default()
-    };
-    let inputs = list("inputs");
-    let pre = list("preprocessModules");
-    let chain = list("inprocessModules");
-    let post = list("postprocessModules");
+    let inputs = ordering_names(root.get("inputs"));
+    let pre = ordering_names(root.get("preprocessModules"));
+    let chain = ordering_names(root.get("inprocessModules"));
+    let post = ordering_names(root.get("postprocessModules"));
     // Position by name, checked in the same precedence the engine uses.
     let position_of = |name: &str| -> Option<String> {
         if pre.iter().any(|n| n == name) {
@@ -3239,39 +3255,83 @@ fn reorder_module_entries_at(path_override: Option<&Path>, stats: &mut crate::db
         }
         None
     };
-    // Where a module sits in config list order: stage rank then index. Stage
-    // order is pipeline order (inputs, pre, in, post).
-    let locate = |name: &str| -> Option<(usize, usize)> {
-        if let Some(i) = inputs.iter().position(|n| n == name) {
-            return Some((0, i));
+    let root_name = |name: &str| -> String {
+        let mut current = name;
+        let mut seen = vec![current];
+        while let Some(entry) = stats.module_entries.iter().find(|m| m.name == current) {
+            let Some(base) = entry
+                .derived_from
+                .as_deref()
+                .filter(|n| !n.is_empty())
+            else {
+                break;
+            };
+            if seen.contains(&base) || !stats.module_entries.iter().any(|m| m.name == base) {
+                break;
+            }
+            seen.push(base);
+            current = base;
         }
-        if let Some(i) = pre.iter().position(|n| n == name) {
-            return Some((1, i));
+        current.to_string()
+    };
+    // Sort key for a module: (stage rank, within-stage key). Fixed stages sort
+    // alphabetically by root name; in-process follows the config chain order.
+    let locate = |name: &str| -> Option<(usize, usize)> {
+        if inputs.iter().any(|n| n == name) {
+            return Some((0, 0));
+        }
+        if pre.iter().any(|n| n == name) {
+            return Some((1, 0));
         }
         if let Some(i) = chain.iter().position(|n| n == name) {
             return Some((2, i));
         }
-        if let Some(i) = post.iter().position(|n| n == name) {
-            return Some((3, i));
+        if chain.iter().any(|n| n == name) {
+            return Some((2, usize::MAX));
+        }
+        if post.iter().any(|n| n == name) {
+            return Some((3, 0));
         }
         None
     };
 
+    type ReorderKey = (String, String, Option<(usize, usize)>);
+    let keys: Vec<ReorderKey> = stats
+        .module_entries
+        .iter()
+        .map(|m| (m.name.clone(), root_name(&m.name), locate(&m.name)))
+        .collect();
     for m in stats.module_entries.iter_mut() {
         if let Some(pos) = position_of(&m.name) {
             m.position = pos;
         }
     }
-    // Every stage follows config list order; unknown modules fall back to
-    // alphabetical after the known ones.
-    stats
-        .module_entries
-        .sort_by(|a, b| match (locate(&a.name), locate(&b.name)) {
-            (Some(x), Some(y)) => x.cmp(&y),
+    let mut order: Vec<usize> = (0..stats.module_entries.len()).collect();
+    order.sort_by(|&a, &b| {
+        let (aname, aroot, aloc) = &keys[a];
+        let (bname, broot, bloc) = &keys[b];
+        match (aloc, bloc) {
+            (Some((ar, ai)), Some((br, bi))) => ar
+                .cmp(br)
+                .then_with(|| {
+                    if *ar == 2 {
+                        ai.cmp(bi)
+                    } else {
+                        aroot.cmp(broot)
+                    }
+                })
+                .then_with(|| aname.cmp(bname)),
             (Some(_), None) => std::cmp::Ordering::Less,
             (None, Some(_)) => std::cmp::Ordering::Greater,
-            (None, None) => a.name.cmp(&b.name),
-        });
+            (None, None) => aname.cmp(bname),
+        }
+    });
+    let mut entries: Vec<Option<crate::db::ModuleStatus>> =
+        stats.module_entries.drain(..).map(Some).collect();
+    stats.module_entries = order
+        .into_iter()
+        .filter_map(|i| entries.get_mut(i).and_then(Option::take))
+        .collect();
 }
 
 /// A managed running process (module or engine).
@@ -3795,67 +3855,234 @@ mod tests {
     }
 
     #[test]
-    fn preprocess_modules_reorder_within_the_stage_list() {
+    fn preprocess_modules_are_fixed_and_shift_down_moves_to_inprocess_head() {
         let (tmp, path) = scratch_config(
             "pre-reorder",
             r#"{"preprocessModules":[{"name":"alpha","priority":100},{"name":"bravo","priority":50},{"name":"charlie","priority":10}],"inprocessModules":[{"name":"chain","priority":100}]}"#,
         );
         let new = move_module_by_direction(Some(&path), "bravo", "preprocess", StageDirection::Later).unwrap();
-        assert_eq!(new.as_deref(), Some("preprocess"));
+        assert_eq!(new.as_deref(), Some("inprocess"));
         let root: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(names(&root["preprocessModules"]), vec!["alpha", "charlie", "bravo"]);
-        assert_eq!(root["preprocessModules"][2]["priority"], 50);
+        assert_eq!(names(&root["preprocessModules"]), vec!["alpha", "charlie"]);
+        assert_eq!(names(&root["inprocessModules"]), vec!["bravo", "chain"]);
+        assert_eq!(root["inprocessModules"][0]["priority"], 50);
 
+        let before = std::fs::read_to_string(&path).unwrap();
         let new = move_module_by_direction(Some(&path), "charlie", "preprocess", StageDirection::Earlier).unwrap();
-        assert_eq!(new.as_deref(), Some("preprocess"));
-        let root: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(names(&root["preprocessModules"]), vec!["charlie", "alpha", "bravo"]);
-        assert_eq!(names(&root["inprocessModules"]), vec!["chain"]);
+        assert_eq!(new, None);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
-    fn postprocess_modules_reorder_within_the_stage_list() {
+    fn postprocess_modules_are_fixed_and_shift_up_moves_to_inprocess_tail() {
         let (tmp, path) = scratch_config(
             "post-reorder",
             r#"{"postprocessModules":[{"name":"alpha","priority":100},{"name":"bravo","priority":50},{"name":"charlie","priority":10}],"inprocessModules":[{"name":"chain","priority":100}]}"#,
         );
         let new = move_module_by_direction(Some(&path), "bravo", "postprocess", StageDirection::Earlier).unwrap();
-        assert_eq!(new.as_deref(), Some("postprocess"));
+        assert_eq!(new.as_deref(), Some("inprocess"));
         let root: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(names(&root["postprocessModules"]), vec!["bravo", "alpha", "charlie"]);
-        assert_eq!(root["postprocessModules"][0]["priority"], 50);
+        assert_eq!(names(&root["postprocessModules"]), vec!["alpha", "charlie"]);
+        assert_eq!(names(&root["inprocessModules"]), vec!["chain", "bravo"]);
+        assert_eq!(root["inprocessModules"][1]["priority"], 50);
 
+        let before = std::fs::read_to_string(&path).unwrap();
         let new = move_module_by_direction(Some(&path), "bravo", "postprocess", StageDirection::Later).unwrap();
-        assert_eq!(new.as_deref(), Some("postprocess"));
-        let root: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(names(&root["postprocessModules"]), vec!["alpha", "bravo", "charlie"]);
-        assert_eq!(names(&root["inprocessModules"]), vec!["chain"]);
+        assert_eq!(new, None);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
-    fn input_adapters_reorder_within_the_inputs_list() {
+    fn input_adapters_are_fixed_and_never_move() {
         let (tmp, path) = scratch_config(
             "input-reorder",
             r#"{"inputs":[{"name":"alpha","priority":100},{"name":"bravo","priority":50},{"name":"charlie","priority":10}]}"#,
         );
-        let new = move_module_by_direction(Some(&path), "bravo", "input", StageDirection::Later).unwrap();
-        assert_eq!(new.as_deref(), Some("input"));
-        let root: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(names(&root["inputs"]), vec!["alpha", "charlie", "bravo"]);
-        assert_eq!(root["inputs"][2]["priority"], 50);
+        let before = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            move_module_by_direction(Some(&path), "bravo", "input", StageDirection::Later).unwrap(),
+            None
+        );
+        assert_eq!(
+            move_module_by_direction(Some(&path), "bravo", "input", StageDirection::Earlier).unwrap(),
+            None
+        );
+        assert_eq!(
+            move_module_by_direction(Some(&path), "bravo", "control", StageDirection::Later).unwrap(),
+            None
+        );
+        assert_eq!(
+            move_module_by_direction(Some(&path), "bravo", "adapter", StageDirection::Earlier).unwrap(),
+            None
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 
-        let new = move_module_by_direction(Some(&path), "bravo", "input", StageDirection::Earlier).unwrap();
-        assert_eq!(new.as_deref(), Some("input"));
+    #[test]
+    fn linked_group_swaps_as_one_block_with_the_adjacent_module() {
+        let (tmp, path) = scratch_config(
+            "group-swap",
+            r#"{"inprocessModules":[
+                {"name":"alpha","priority":100},
+                {"name":"base","priority":50},
+                {"name":"child","priority":60},
+                {"name":"bravo","priority":10}
+            ]}"#,
+        );
+        let members = vec!["base".to_string(), "child".to_string()];
+        let new = move_module_group_by_direction(
+            Some(&path),
+            "base",
+            &members,
+            "inprocess",
+            StageDirection::Later,
+        )
+        .unwrap();
+        assert_eq!(new.as_deref(), Some("inprocess"));
         let root: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(names(&root["inputs"]), vec!["alpha", "bravo", "charlie"]);
+        assert_eq!(
+            names(&root["inprocessModules"]),
+            vec!["alpha", "bravo", "base", "child"]
+        );
+        assert_eq!(root["inprocessModules"][2]["priority"], 50);
+        assert_eq!(root["inprocessModules"][3]["priority"], 60);
+
+        let new = move_module_group_by_direction(
+            Some(&path),
+            "base",
+            &members,
+            "inprocess",
+            StageDirection::Earlier,
+        )
+        .unwrap();
+        assert_eq!(new.as_deref(), Some("inprocess"));
+        let root: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            names(&root["inprocessModules"]),
+            vec!["alpha", "base", "child", "bravo"]
+        );
+
+        // Reverse direction from the middle moves the block above alpha.
+        let new = move_module_group_by_direction(
+            Some(&path),
+            "base",
+            &members,
+            "inprocess",
+            StageDirection::Earlier,
+        )
+        .unwrap();
+        assert_eq!(new.as_deref(), Some("inprocess"));
+        let root: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            names(&root["inprocessModules"]),
+            vec!["base", "child", "alpha", "bravo"]
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn linked_group_crosses_stage_edges_as_a_block() {
+        // Tail of in-process → post-process as one block.
+        let (tmp, path) = scratch_config(
+            "group-tail",
+            r#"{"inprocessModules":[{"name":"alpha","priority":100},{"name":"base","priority":50},{"name":"child","priority":60}],"postprocessModules":[{"name":"zebra","priority":10}]}"#,
+        );
+        let members = vec!["base".to_string(), "child".to_string()];
+        let new = move_module_group_by_direction(
+            Some(&path),
+            "base",
+            &members,
+            "inprocess",
+            StageDirection::Later,
+        )
+        .unwrap();
+        assert_eq!(new.as_deref(), Some("postprocess"));
+        let root: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(names(&root["inprocessModules"]), vec!["alpha"]);
+        assert_eq!(
+            names(&root["postprocessModules"]),
+            vec!["base", "child", "zebra"]
+        );
+        assert_eq!(root["postprocessModules"][0]["priority"], 50);
+        assert_eq!(root["postprocessModules"][1]["priority"], 60);
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        // Head of in-process → pre-process as one block.
+        let (tmp, path) = scratch_config(
+            "group-head",
+            r#"{"preprocessModules":[{"name":"zebra","priority":10}],"inprocessModules":[{"name":"base","priority":50},{"name":"child","priority":60},{"name":"alpha","priority":100}]}"#,
+        );
+        let new = move_module_group_by_direction(
+            Some(&path),
+            "base",
+            &members,
+            "inprocess",
+            StageDirection::Earlier,
+        )
+        .unwrap();
+        assert_eq!(new.as_deref(), Some("preprocess"));
+        let root: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(names(&root["inprocessModules"]), vec!["alpha"]);
+        assert_eq!(
+            names(&root["preprocessModules"]),
+            vec!["base", "child", "zebra"]
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        // Pre-process Later → in-process HEAD as one block.
+        let (tmp, path) = scratch_config(
+            "group-pre-in",
+            r#"{"preprocessModules":[{"name":"base","priority":50},{"name":"child","priority":60},{"name":"zebra","priority":10}],"inprocessModules":[{"name":"alpha","priority":100}]}"#,
+        );
+        let new = move_module_group_by_direction(
+            Some(&path),
+            "base",
+            &members,
+            "preprocess",
+            StageDirection::Later,
+        )
+        .unwrap();
+        assert_eq!(new.as_deref(), Some("inprocess"));
+        let root: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(names(&root["preprocessModules"]), vec!["zebra"]);
+        assert_eq!(
+            names(&root["inprocessModules"]),
+            vec!["base", "child", "alpha"]
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        // Post-process Earlier → in-process TAIL as one block.
+        let (tmp, path) = scratch_config(
+            "group-post-in",
+            r#"{"postprocessModules":[{"name":"base","priority":50},{"name":"child","priority":60}],"inprocessModules":[{"name":"alpha","priority":100}]}"#,
+        );
+        let new = move_module_group_by_direction(
+            Some(&path),
+            "base",
+            &members,
+            "postprocess",
+            StageDirection::Earlier,
+        )
+        .unwrap();
+        assert_eq!(new.as_deref(), Some("inprocess"));
+        let root: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(names(&root["postprocessModules"]), Vec::<String>::new());
+        assert_eq!(
+            names(&root["inprocessModules"]),
+            vec!["alpha", "base", "child"]
+        );
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -5303,8 +5530,9 @@ mod tests {
             color: String::new(),
             derived_from: None,
         };
-        // Simulate the stale pre-poll state: alpha was moved to the head of the
-        // chain by a Shift+up, but the local entries still show the old order.
+        // Simulate the stale pre-poll state: local entries still show the old
+        // order. The config has inprocess bravo→alpha, and the fixed stages are
+        // displayed alphabetically.
         stats.module_entries = vec![
             mk("alpha", "inprocess"),
             mk("bravo", "inprocess"),
@@ -5319,8 +5547,8 @@ mod tests {
         let names: Vec<&str> = stats.module_entries.iter().map(|m| m.name.as_str()).collect();
         assert_eq!(
             names,
-            vec!["discord", "clip", "polling", "bravo", "alpha", "zebra", "apple", "zzz-unknown"],
-            "every stage must follow config list order; unknowns fall back alphabetically"
+            vec!["discord", "clip", "polling", "bravo", "alpha", "apple", "zebra", "zzz-unknown"],
+            "in-process follows the config chain order, fixed stages sort alphabetically, unknowns fall back alphabetically"
         );
         let pos = |n: &str| stats.module_entries.iter().find(|m| m.name == n).unwrap().position.as_str();
         assert_eq!(pos("bravo"), "inprocess");

@@ -5289,35 +5289,55 @@ async fn dispatch_action(
             supervisor_log(state, restart_note(&outcome));
         }
         Action::MoveModuleStage(name, direction) => {
-            // Shift+arrow in the modules window: rewrite the module's position
-            // in the engine's config.json ordering lists AND move it in the
-            // TUI's view so the row jumps to its new group immediately. The
-            // engine's config-poll task re-reads the ordering lists on change,
-            // so a running engine picks the move up live. The window sends only
-            // the DIRECTION plus the module's name; the resolver here reads the
-            // module's current stage and the engine's chain order and decides
-            // what the move actually is (a stage jump, or an in-process
-            // reorder), because the window has no access to the config.
-            let Some(from) = state
+            // Shift+arrow in the modules window: rewrite the module's (or its
+            // whole linked group's) position in the engine's config.json
+            // ordering lists AND move it in the TUI's view so the row jumps to
+            // its new group immediately. Control and adapter groups are fixed,
+            // so they are rejected here as well as in the window/resolver.
+            let Some(selected) = state
                 .stats
                 .module_entries
                 .iter()
                 .find(|m| m.name == name)
-                .map(|m| m.position.clone())
             else {
                 return Ok(false);
             };
-            match supervisor::move_module_by_direction(None, &name, &from, direction) {
+            if selected.is_control
+                || selected.is_adapter
+                || matches!(selected.position.as_str(), "input" | "control" | "adapter" | "adapters")
+            {
+                return Ok(false);
+            }
+            let members = crate::windows::modules::linked_group_members(&state.stats, &name);
+            let root = members.first().cloned().unwrap_or_else(|| name.clone());
+            if let Some(root_entry) = state.stats.module_entries.iter().find(|m| m.name == root) {
+                if root_entry.is_control || root_entry.is_adapter {
+                    return Ok(false);
+                }
+            }
+            let from = state
+                .stats
+                .module_entries
+                .iter()
+                .find(|m| m.name == root)
+                .or_else(|| state.stats.module_entries.iter().find(|m| m.name == name))
+                .map(|m| m.position.clone())
+                .unwrap_or_else(|| selected.position.clone());
+            match supervisor::move_module_group_by_direction(
+                None,
+                &root,
+                &members,
+                &from,
+                direction,
+            ) {
                 Ok(Some(new_pos)) => {
                     // Re-apply the config's authoritative ordering + positions
                     // locally so the moved row jumps to its new spot NOW — the
                     // engine's next module_list poll reports the same order, so
                     // the view and the poll agree and nothing flickers back.
                     supervisor::reorder_module_entries(&mut state.stats);
-                    // The cursor follows the moved module to its new row, so the
-                    // operator is not left looking at whatever row the old
-                    // index now names.
-                    let name_for_select = name.clone();
+                    // The cursor follows the moved block's root to its new row.
+                    let name_for_select = root.clone();
                     let stats_snapshot = state.stats.clone();
                     if let Some(win) = state.get_window_mut(WindowId::Modules) {
                         win.select_module_name(&name_for_select, &stats_snapshot);
@@ -5325,21 +5345,23 @@ async fn dispatch_action(
                     supervisor_log(
                         state,
                         format!(
-                            "[supervisor] moved {} {} → {} (config.json rewritten; a running engine re-reads the ordering live)",
-                            name, from, new_pos
+                            "[supervisor] moved {} (group: {}) {} → {} (config.json rewritten; a running engine re-reads the ordering live)",
+                            root,
+                            members.join(", "),
+                            from,
+                            new_pos
                         ),
                     );
                 }
                 Ok(None) => {
-                    // A no-op (an input adapter, or a module already at the
-                    // stage edge): nothing to rewrite. The press was still
-                    // consumed.
+                    // A no-op (a fixed group, or a module already at the stage
+                    // edge): nothing to rewrite. The press was still consumed.
                     return Ok(false);
                 }
                 Err(e) => {
                     supervisor_log(
                         state,
-                        format!("[supervisor] could not move {}: {}", name, e),
+                        format!("[supervisor] could not move {}: {}", root, e),
                     );
                     return Ok(false);
                 }

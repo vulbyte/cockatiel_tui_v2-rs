@@ -627,9 +627,12 @@ fn key_to_str(k: &KeyEvent, concise: bool) -> String {
             && (k.modifiers.contains(KeyModifiers::SHIFT) || c.is_uppercase())
     );
     let carries_shift = k.modifiers.contains(KeyModifiers::SHIFT) || shifted_letter;
+    // Space has no shifted glyph but is printed as `space` in concise mode and
+    // `shift+space` in explicit mode.
+    let concise_glyph = shifted_letter || matches!(k.code, KeyCode::Char(' '));
     if carries_shift
         && k.code != KeyCode::BackTab
-        && (!concise || !shifted_letter)
+        && (!concise || !concise_glyph)
     {
         prefix.push_str("shift+");
     }
@@ -852,6 +855,8 @@ pub fn default_hotkeys() -> HotkeyConfig {
     // Shift+W pops out the FOCUSED pane from anywhere, so every view (not just
     // log/chart/modules/logo) gets the same keyboard path the header [W] uses.
     insert_shifted(&mut global, 'W', Action::PopOut(String::new()));
+    // Shift+N opens the add-module/window browser from any window.
+    insert_shifted(&mut global, 'N', Action::OpenModuleBrowser);
     // `U` opens the user database's own config editor (its rank decay / score
     // divisor). Global, like the pause toggle, so it works from any window; `U`
     // is free (not bound elsewhere) and reads as "User DB".
@@ -868,9 +873,11 @@ pub fn default_hotkeys() -> HotkeyConfig {
     // free for navigation, so they must never trigger a module action.
     let mut module_actions = HashMap::new();
     // Every module action is Shift+<letter> so lowercase letters stay free for
-    // navigation. Start is `S`, stop is `X` (its old lowercase `x`); `Z` is the
-    // detach/remove-engine key, freeing `X` for stop.
-    insert_shifted(&mut module_actions, 'S', Action::StartModule(String::new()));
+    // navigation. Start is Shift+Space (freeing Shift+S), stop is `X`.
+    module_actions.insert(
+        KeyEvent::new(KeyCode::Char(' '), KeyModifiers::SHIFT),
+        Action::StartModule(String::new()),
+    );
     insert_shifted(&mut module_actions, 'X', Action::StopModule(String::new()));
     insert_shifted(&mut module_actions, 'D', Action::DeleteModule(String::new()));
     insert_shifted(&mut module_actions, 'A', Action::ToggleAutostart(String::new()));
@@ -1122,16 +1129,19 @@ mod tests {
     #[test]
     fn shifted_module_hotkeys_match_lowercase_with_shift_too() {
         let cfg = default_hotkeys();
-        let lower_shift_s = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::SHIFT);
+        let shift_space = KeyEvent::new(KeyCode::Char(' '), KeyModifiers::SHIFT);
         assert!(matches!(
-            cfg.window_action("modules", &lower_shift_s),
+            cfg.window_action("modules", &shift_space),
             Some(Action::StartModule(_))
         ));
-        let bare_upper_s = KeyEvent::new(KeyCode::Char('S'), KeyModifiers::empty());
-        assert!(matches!(
-            cfg.window_action("modules", &bare_upper_s),
-            Some(Action::StartModule(_))
-        ));
+        // Shift+S is free now that start moved to Shift+Space.
+        for s in [
+            KeyEvent::new(KeyCode::Char('s'), KeyModifiers::SHIFT),
+            KeyEvent::new(KeyCode::Char('S'), KeyModifiers::empty()),
+            KeyEvent::new(KeyCode::Char('S'), KeyModifiers::SHIFT),
+        ] {
+            assert_eq!(cfg.window_action("modules", &s), None);
+        }
         let upper_shift_x = KeyEvent::new(KeyCode::Char('X'), KeyModifiers::SHIFT);
         assert!(matches!(
             cfg.window_action("modules", &upper_shift_x),
@@ -1157,28 +1167,35 @@ mod tests {
                 ch
             );
         }
-        // Uppercase S and lowercase s+SHIFT still resolve to StartModule.
+        // Shift+Space starts; Shift+S is free.
         assert!(matches!(
             cfg.window_action(
                 "modules",
-                &KeyEvent::new(KeyCode::Char('S'), KeyModifiers::empty())
+                &KeyEvent::new(KeyCode::Char(' '), KeyModifiers::SHIFT)
             ),
             Some(Action::StartModule(_))
         ));
-        assert!(matches!(
+        assert_eq!(
             cfg.window_action(
                 "modules",
                 &KeyEvent::new(KeyCode::Char('S'), KeyModifiers::SHIFT)
             ),
-            Some(Action::StartModule(_))
-        ));
-        assert!(matches!(
+            None
+        );
+        assert_eq!(
+            cfg.window_action(
+                "modules",
+                &KeyEvent::new(KeyCode::Char('S'), KeyModifiers::empty())
+            ),
+            None
+        );
+        assert_eq!(
             cfg.window_action(
                 "modules",
                 &KeyEvent::new(KeyCode::Char('s'), KeyModifiers::SHIFT)
             ),
-            Some(Action::StartModule(_))
-        ));
+            None
+        );
         // Raw uppercase Shift+W still pops out; lowercase w navigates.
         assert_eq!(
             cfg.global_action(&KeyEvent::new(KeyCode::Char('W'), KeyModifiers::empty())),
@@ -1233,8 +1250,13 @@ mod tests {
                 );
             }
         };
-        check('S', |a| matches!(a, Action::StartModule(_)));
         check('X', |a| matches!(a, Action::StopModule(_)));
+        assert!(matches!(
+            modules.get(&KeyEvent::new(KeyCode::Char(' '), KeyModifiers::SHIFT)),
+            Some(Action::StartModule(_))
+        ));
+        assert!(!modules.contains_key(&KeyEvent::new(KeyCode::Char('S'), KeyModifiers::SHIFT)));
+        assert!(!modules.contains_key(&KeyEvent::new(KeyCode::Char('S'), KeyModifiers::empty())));
         check('D', |a| matches!(a, Action::DeleteModule(_)));
         check('A', |a| matches!(a, Action::ToggleAutostart(_)));
         check('L', |a| matches!(a, Action::ToggleLiveOnly(_)));
@@ -1287,6 +1309,10 @@ mod tests {
             Some(Action::OpenModuleBrowser)
         ));
         assert!(matches!(
+            defaults.global.get(&KeyEvent::new(KeyCode::Char('N'), KeyModifiers::SHIFT)),
+            Some(Action::OpenModuleBrowser)
+        ));
+        assert!(matches!(
             d.get(&KeyEvent::new(KeyCode::Char('O'), KeyModifiers::SHIFT)),
             Some(Action::OpenUsers)
         ));
@@ -1320,11 +1346,10 @@ mod tests {
     #[test]
     fn the_shifted_keys_collide_with_nothing() {
         let cfg = keymap();
-        for ch in ['E', 'R', 'X', 'Z', 'V', 'N', 'O', 'P', 'S', 'D', 'A', 'L', 'C', 'G', 'K', 'W'] {
+        for ch in ['E', 'R', 'X', 'Z', 'V', 'O', 'P', 'S', 'D', 'A', 'L', 'C', 'G', 'K', 'W'] {
             for mods in [KeyModifiers::SHIFT, KeyModifiers::empty()] {
                 let k = KeyEvent::new(KeyCode::Char(ch), mods);
-                // `W` is the one intentional global shifted key: it pops out the
-                // focused pane from every view.
+                // `W` pops out globally; `N` opens the module browser globally.
                 if ch != 'W' {
                     assert_eq!(cfg.global.get(&k), None, "'{}' is bound globally", ch);
                 }
@@ -1379,12 +1404,35 @@ mod tests {
         let labels = ["start", "stop", "edit"];
         let all = cfg.format_window_selected("modules", &labels, &[]);
         assert!(all.contains("edit:[E]"), "bar: {}", all);
-        assert!(all.contains("start:[S]"), "bar: {}", all);
+        assert!(all.contains("start:[space]"), "bar: {}", all);
         let one = cfg.format_window_selected("modules", &labels, &[("edit", "E")]);
         assert!(one.contains("edit:[E]"), "bar: {}", one);
         // A primary NOT bound to the label still prints the real key.
         let stale = cfg.format_window_selected("modules", &labels, &[("edit", "ctrl+alt+q")]);
         assert!(stale.contains("edit:[E]"), "bar: {}", stale);
+    }
+
+    #[test]
+    fn shift_n_opens_module_browser_globally_and_in_modules() {
+        let cfg = default_hotkeys();
+        for mods in [KeyModifiers::empty(), KeyModifiers::SHIFT] {
+            let n = KeyEvent::new(KeyCode::Char('N'), mods);
+            assert_eq!(cfg.global.get(&n), Some(&Action::OpenModuleBrowser));
+            assert_eq!(
+                cfg.window_actions.get("modules").and_then(|m| m.get(&n)),
+                Some(&Action::OpenModuleBrowser)
+            );
+            assert_eq!(cfg.global_action(&n), Some(&Action::OpenModuleBrowser));
+        }
+        // Lowercase n stays free.
+        let lower = KeyEvent::new(KeyCode::Char('n'), KeyModifiers::empty());
+        assert_eq!(cfg.global_action(&lower), None);
+        assert_eq!(cfg.window_action("modules", &lower), None);
+        // The file keymap keeps both the global and module N bindings.
+        let file = keymap();
+        let n = KeyEvent::new(KeyCode::Char('N'), KeyModifiers::empty());
+        assert_eq!(file.global_action(&n), Some(&Action::OpenModuleBrowser));
+        assert_eq!(file.window_action("modules", &n), Some(&Action::OpenModuleBrowser));
     }
 
     #[test]
@@ -1405,16 +1453,17 @@ mod tests {
         cfg.concise_hotkeys = true;
         let concise = cfg.format_window("modules", &["edit", "start"]);
         assert!(concise.contains("edit:[E]"), "concise: {}", concise);
-        assert!(concise.contains("start:[S]"), "concise: {}", concise);
+        assert!(concise.contains("start:[space]"), "concise: {}", concise);
         // Shifted LETTERS collapse to their capital (no `shift+`); arrow keys
         // with Shift (the column-resize bindings) have no concise glyph, so
-        // they still spell out `shift+left`/`shift+right`.
-        assert!(!concise.contains("shift+E") && !concise.contains("shift+S"), "concise: {}", concise);
+        // they still spell out `shift+left`/`shift+right`. Shift+Space is
+        // concise as `space`.
+        assert!(!concise.contains("shift+E") && !concise.contains("shift+space"), "concise: {}", concise);
 
         cfg.concise_hotkeys = false;
         let explicit = cfg.format_window("modules", &["edit", "start"]);
         assert!(explicit.contains("edit:[shift+E]"), "explicit: {}", explicit);
-        assert!(explicit.contains("start:[shift+S]"), "explicit: {}", explicit);
+        assert!(explicit.contains("start:[shift+space]"), "explicit: {}", explicit);
 
         // A lower-case character carrying SHIFT also spells out the modifier.
         let mut map = HashMap::new();
