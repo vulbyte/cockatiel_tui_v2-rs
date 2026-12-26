@@ -116,6 +116,25 @@ This is a full TUI module: it supervises the engine + user database + all
 modules, exactly like the v1 TUI (same supervisor/WS machinery), but renders
 them through the BSP pane model instead of a fixed grid.
 
+### Remote Nodes
+
+`Shift+F` (the `F` binding in the modules window) opens the Remote Nodes panel.
+It uses the same navigation/activation keys as the config editor (`j`/`k`/`w`/`s`
+or arrows to move, `Enter` to edit/activate, `Esc` to cancel/close; `Tab` jumps
+between the node list and the action rows on the panel). Actions are selectable
+rows: Add Remote Node, Refresh, Approve Pending, Deny Pending, Set Listen Port,
+and Close.
+
+- **Add Remote Node** asks only Host/IP, Port, and optional Name, then its
+  bottom `[Confirm]` row sends `node_connect`.
+- On a successful connect the engine's discovered modules are shown as a
+  checklist (`[ ] no` / `[x] yes`, toggled with `Space`). The bottom `[Confirm]`
+  row sends `node_add_modules` with `{ node_id, system_name, modules, start: true }`;
+  `Esc`/`[Cancel]` aborts. Modules then appear in the normal module manager as
+  `<system_name>-<module_name>` via `module_list`.
+- **Set Listen Port** uses the same form with a bottom `[Confirm]`/`[Cancel]`.
+- Placements are shown from `node_list` (engine returns module aliases).
+
 ## Building
 
 ```sh

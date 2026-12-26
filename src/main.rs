@@ -1786,6 +1786,9 @@ fn handle_ws_event(
             if query_id.starts_with("node_") && query_id != "node_list" {
                 let (msg, error) = node_control_feedback(&query_id, &result);
                 if let Some(w) = state.get_window_mut(WindowId::Modules) {
+                    if query_id == "node_connect" && result.success {
+                        w.apply_node_connect_result(&result.result_blob);
+                    }
                     w.set_remote_node_status(msg.clone(), error);
                 }
                 supervisor_log(state, format!("[nodes] {msg}"));
@@ -1926,7 +1929,7 @@ async fn handle_input_event(
             // (like the browser above). Resolve the action inside the window
             // borrow, then dispatch it outside.
             let (in_dialog, dialog_action) = match state.get_window_mut(state.active_window) {
-                Some(w) if w.in_dialog() => (true, w.dialog_key(key)),
+                Some(w) if w.in_dialog() => (true, w.dialog_key_with_hotkeys(key, &hotkeys)),
                 _ => (false, None),
             };
             if in_dialog {
@@ -3037,11 +3040,10 @@ fn is_dispatchable(action: &Action) -> bool {
             | Action::OpenRemoteNodes
             | Action::NodeRefresh
             | Action::NodeConnect { .. }
+            | Action::NodeAddModules { .. }
             | Action::NodeApprove(_)
             | Action::NodeDeny(_)
             | Action::NodeSetListen { .. }
-            | Action::NodePlace { .. }
-            | Action::NodeUnplace(_)
     )
 }
 
@@ -4448,19 +4450,34 @@ async fn dispatch_action(
             send_engine_query(ws_command_tx, "node_list".to_string(), "SELECT 1".to_string());
             return Ok(false);
         }
-        Action::NodeConnect {
-            host,
-            port,
-            name,
+        Action::NodeConnect { host, port, name } => {
+            send_engine_query(
+                ws_command_tx,
+                "node_connect".to_string(),
+                node_connect_payload(&host, port, &name),
+            );
+            send_engine_query(ws_command_tx, "node_list".to_string(), "SELECT 1".to_string());
+            return Ok(false);
+        }
+        Action::NodeAddModules {
+            node_id,
+            system_name,
             modules,
             start,
         } => {
             send_engine_query(
                 ws_command_tx,
-                "node_connect".to_string(),
-                node_connect_payload(&host, port, &name, &modules, start),
+                "node_add_modules".to_string(),
+                serde_json::json!({
+                    "node_id": node_id,
+                    "system_name": system_name,
+                    "modules": modules,
+                    "start": start,
+                })
+                .to_string(),
             );
             send_engine_query(ws_command_tx, "node_list".to_string(), "SELECT 1".to_string());
+            send_engine_query(ws_command_tx, "module_list".to_string(), "SELECT 1".to_string());
             return Ok(false);
         }
         Action::NodeApprove(node_id) => {
@@ -4494,25 +4511,6 @@ async fn dispatch_action(
                     "port": port,
                     "enabled": enabled,
                 }),
-            );
-            return Ok(false);
-        }
-        Action::NodePlace {
-            module_name,
-            node_id,
-        } => {
-            send_node_mutation(
-                ws_command_tx,
-                "node_place",
-                serde_json::json!({ "module_name": module_name, "node_id": node_id }),
-            );
-            return Ok(false);
-        }
-        Action::NodeUnplace(module_name) => {
-            send_node_mutation(
-                ws_command_tx,
-                "node_unplace",
-                serde_json::json!({ "module_name": module_name }),
             );
             return Ok(false);
         }
@@ -5393,18 +5391,11 @@ fn audit_action_blocked(connected: bool, uuid7: &str) -> Option<&'static str> {
 
 /// The `node_connect` JSON payload. Optional fields are omitted when empty;
 /// `modules` is always sent as an array so the engine never has to guess.
-fn node_connect_payload(
-    host: &str,
-    port: u16,
-    name: &str,
-    modules: &[String],
-    start: bool,
-) -> String {
+fn node_connect_payload(host: &str, port: u16, name: &str) -> String {
     let mut payload = serde_json::json!({
         "host": host,
         "port": port,
-        "modules": modules,
-        "start": start,
+        "start": true,
     });
     if !name.trim().is_empty() {
         payload["name"] = serde_json::json!(name.trim());
@@ -5522,10 +5513,19 @@ fn node_control_feedback(
             }
             ("Listen address accepted".to_string(), false)
         }
+        "node_add_modules" => {
+            let modules = value
+                .as_ref()
+                .map(|v| json_string_array(v.get("modules")))
+                .unwrap_or_default();
+            if modules.is_empty() {
+                ("Remote modules added".to_string(), false)
+            } else {
+                (format!("Remote modules added: {}", modules.join(", ")), false)
+            }
+        }
         "node_approve" => ("Node approved".to_string(), false),
         "node_deny" => ("Node denied".to_string(), false),
-        "node_place" => ("Module placement updated".to_string(), false),
-        "node_unplace" => ("Module placement removed".to_string(), false),
         _ => (format!("{query_id} accepted"), false),
     }
 }
@@ -8815,8 +8815,6 @@ mod module_stop_tests {
                 host: "10.0.0.2".to_string(),
                 port: 9000,
                 name: "Studio".to_string(),
-                modules: vec!["tts-rs".to_string(), "clip".to_string()],
-                start: true,
             },
             &mut table,
             &mut plugins,
@@ -8833,9 +8831,40 @@ mod module_stop_tests {
         assert_eq!(parsed["host"], "10.0.0.2");
         assert_eq!(parsed["port"], 9000);
         assert_eq!(parsed["name"], "Studio");
-        assert_eq!(parsed["modules"], serde_json::json!(["tts-rs", "clip"]));
+        assert!(parsed.get("modules").is_none(), "connect must not send module names: {parsed}");
         assert_eq!(parsed["start"], true);
         assert_eq!(recv_query(&mut rx), ("node_list".to_string(), "SELECT 1".to_string()));
+
+        dispatch_action(
+            &mut s,
+            Action::NodeAddModules {
+                node_id: "node-1".to_string(),
+                system_name: "Studio".to_string(),
+                modules: vec!["tts-rs".to_string(), "clip-rs".to_string()],
+                start: true,
+            },
+            &mut table,
+            &mut plugins,
+            0,
+            &tx,
+            addr,
+            "",
+        )
+        .await
+        .unwrap();
+        let (query_id, payload) = recv_query(&mut rx);
+        assert_eq!(query_id, "node_add_modules");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&payload).unwrap(),
+            serde_json::json!({
+                "node_id": "node-1",
+                "system_name": "Studio",
+                "modules": ["tts-rs", "clip-rs"],
+                "start": true
+            })
+        );
+        assert_eq!(recv_query(&mut rx), ("node_list".to_string(), "SELECT 1".to_string()));
+        assert_eq!(recv_query(&mut rx), ("module_list".to_string(), "SELECT 1".to_string()));
 
         dispatch_action(
             &mut s,
@@ -8982,6 +9011,19 @@ mod module_stop_tests {
         );
         assert!(!err);
         assert!(msg.contains("0.0.0.0:9443") && msg.contains("enabled"), "{msg}");
+
+        let (msg, err) = node_control_feedback(
+            "node_add_modules",
+            &result(
+                "node_add_modules",
+                true,
+                "",
+                serde_json::json!({"modules": ["Studio-tts-rs", "Studio-clip-rs"]}),
+            ),
+        );
+        assert!(!err, "{msg}");
+        assert!(msg.contains("Studio-tts-rs"), "{msg}");
+        assert!(msg.contains("Studio-clip-rs"), "{msg}");
 
         let (msg, err) = node_control_feedback(
             "node_approve",

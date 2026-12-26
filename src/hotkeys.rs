@@ -193,10 +193,12 @@ pub enum Action {
     /// Re-fetch `node_list` for the open Remote Nodes panel.
     NodeRefresh,
     /// Ask the engine to connect to a remote node (`node_connect`).
-    NodeConnect {
-        host: String,
-        port: u16,
-        name: String,
+    NodeConnect { host: String, port: u16, name: String },
+    /// Add selected discovered modules from a remote node as normal modules
+    /// (`node_add_modules`). Produced by the discovered-module checklist.
+    NodeAddModules {
+        node_id: String,
+        system_name: String,
         modules: Vec<String>,
         start: bool,
     },
@@ -211,10 +213,6 @@ pub enum Action {
         port: u16,
         enabled: bool,
     },
-    /// Place a module on a remote node (`node_place`).
-    NodePlace { module_name: String, node_id: String },
-    /// Remove a module's remote placement (`node_unplace`).
-    NodeUnplace(String),
     Noop,
 }
 
@@ -440,6 +438,12 @@ fn parse_action(s: &str) -> Action {
         "DbCleanup" => Action::DbCleanup(0),
         "OpenRemoteNodes" => Action::OpenRemoteNodes,
         "NodeRefresh" => Action::NodeRefresh,
+        "NodeAddModules" => Action::NodeAddModules {
+            node_id: String::new(),
+            system_name: String::new(),
+            modules: Vec::new(),
+            start: true,
+        },
         _ => Action::Noop,
     }
 }
@@ -577,11 +581,10 @@ pub fn action_label(action: &Action) -> &'static str {
         Action::OpenRemoteNodes => "nodes",
         Action::NodeRefresh => "nodes-refresh",
         Action::NodeConnect { .. } => "node-connect",
+        Action::NodeAddModules { .. } => "node-add-modules",
         Action::NodeApprove(_) => "node-approve",
         Action::NodeDeny(_) => "node-deny",
         Action::NodeSetListen { .. } => "node-listen",
-        Action::NodePlace { .. } => "node-place",
-        Action::NodeUnplace(_) => "node-unplace",
         Action::Quit => "quit",
         Action::FocusNext => "window-next",
         Action::FocusPrev => "window-prev",

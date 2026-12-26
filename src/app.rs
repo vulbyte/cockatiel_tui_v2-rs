@@ -513,6 +513,16 @@ pub trait Window {
     /// resolved (e.g. `SetAutostart`), or `Some(Action::Noop)` when the key was
     /// consumed without resolving anything. `None` when no dialog is open.
     fn dialog_key(&mut self, _key: KeyEvent) -> Option<Action> { None }
+    /// Dialog key handling with the configured key map available (Remote Nodes
+    /// reuses the config editor's navigation/commit bindings). Defaults to the
+    /// plain [`Window::dialog_key`] for windows that do not need the map.
+    fn dialog_key_with_hotkeys(
+        &mut self,
+        key: KeyEvent,
+        _hotkeys: &HotkeyConfig,
+    ) -> Option<Action> {
+        self.dialog_key(key)
+    }
     /// Open the autostart confirmation dialog for `module`, targeting the
     /// opposite of its current (`current`) state. Only the modules window
     /// implements it.
@@ -554,6 +564,10 @@ pub trait Window {
     /// Feed a successful `node_list` JSON payload into the open Remote Nodes
     /// panel.
     fn apply_remote_node_list(&mut self, _blob: &[u8]) {}
+    /// Feed a successful `node_connect` JSON payload into the open Remote Nodes
+    /// panel, opening the discovered-module checklist when the response carries
+    /// a module catalog.
+    fn apply_node_connect_result(&mut self, _blob: &[u8]) {}
     /// Show a result/error line in the open Remote Nodes panel.
     fn set_remote_node_status(&mut self, _message: String, _error: bool) {}
     /// The module whose config the editor most recently saved, if any (cleared
