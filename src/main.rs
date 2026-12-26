@@ -1271,7 +1271,10 @@ async fn run_app(
                     continue;
                 }
                 // TUI-local prompts (e.g. "disable autostart?") just expire.
+                // A share-settings prompt expiring counts as "no" so the
+                // queued node_add_modules still gets sent (without sharing).
                 if prompt_is_local(&prompt_id) {
+                    resolve_share_settings_prompt(state, &prompt_id, false, &ws_command_tx);
                     state.pending_prompt.retain(|p| p.prompt.prompt_id_uuid7 != prompt_id);
                     continue;
                 }
@@ -2573,7 +2576,9 @@ fn handle_prompt_key(
             }
         } else if prompt_is_local(&prompt_id) {
             // TUI-local prompts are resolved here (no engine round-trip).
-            if let Some(mod_name) = prompt_id.strip_prefix("tui-local:disable-autostart:") {
+            if resolve_share_settings_prompt(state, &prompt_id, accepted, ws_command_tx) {
+                // The final answer (if any) sends `node_add_modules`.
+            } else if let Some(mod_name) = prompt_id.strip_prefix("tui-local:disable-autostart:") {
                 // "Yes" disables autostart AND stops the crash loop — the
                 // module stays dead instead of being relaunched over and over.
                 if accepted {
@@ -4465,19 +4470,14 @@ async fn dispatch_action(
             modules,
             start,
         } => {
-            send_engine_query(
+            queue_node_add_modules(
+                state,
+                node_id,
+                system_name,
+                modules,
+                start,
                 ws_command_tx,
-                "node_add_modules".to_string(),
-                serde_json::json!({
-                    "node_id": node_id,
-                    "system_name": system_name,
-                    "modules": modules,
-                    "start": start,
-                })
-                .to_string(),
             );
-            send_engine_query(ws_command_tx, "node_list".to_string(), "SELECT 1".to_string());
-            send_engine_query(ws_command_tx, "module_list".to_string(), "SELECT 1".to_string());
             return Ok(false);
         }
         Action::NodeApprove(node_id) => {
@@ -5361,6 +5361,171 @@ fn pipeline_pause_toggle_sql(paused: bool) -> String {
 /// Send a one-shot query to the engine (via the WebSocket command channel).
 fn send_engine_query(ws_command_tx: &mpsc::UnboundedSender<WsCommand>, query_id: String, sql: String) {
     let _ = ws_command_tx.send(WsCommand::SendQuery { query_id, sql });
+}
+
+/// The existing local base module name to share settings with for a remote
+/// source module, if one is present in the current snapshot. A module whose
+/// own name matches, or whose `derived_from` names the source, counts.
+fn find_share_base_module(stats: &crate::db::GlobalStats, source: &str) -> Option<String> {
+    stats.module_entries.iter().find_map(|m| {
+        if m.name == source {
+            Some(m.name.clone())
+        } else if m.derived_from.as_deref() == Some(source) {
+            Some(source.to_string())
+        } else {
+            None
+        }
+    })
+}
+
+fn send_node_add_modules_query(
+    ws_command_tx: &mpsc::UnboundedSender<WsCommand>,
+    node_id: &str,
+    system_name: &str,
+    modules: &[String],
+    start: bool,
+    share_settings: &HashMap<String, String>,
+) {
+    let mut payload = serde_json::json!({
+        "node_id": node_id,
+        "system_name": system_name,
+        "modules": modules,
+        "start": start,
+    });
+    if !share_settings.is_empty() {
+        payload["share_settings"] = serde_json::json!(share_settings);
+    }
+    send_engine_query(ws_command_tx, "node_add_modules".to_string(), payload.to_string());
+    send_engine_query(ws_command_tx, "node_list".to_string(), "SELECT 1".to_string());
+    send_engine_query(ws_command_tx, "module_list".to_string(), "SELECT 1".to_string());
+}
+
+/// Handle `Action::NodeAddModules`: if any selected source module has a local
+/// base with the same name, queue one TUI-local "Share settings?" prompt per
+/// match and hold the engine request until they are answered. With no matches
+/// the request goes out immediately, exactly as before.
+fn queue_node_add_modules(
+    state: &mut AppState,
+    node_id: String,
+    system_name: String,
+    modules: Vec<String>,
+    start: bool,
+    ws_command_tx: &mpsc::UnboundedSender<WsCommand>,
+) {
+    let matches: Vec<(String, String)> = modules
+        .iter()
+        .filter_map(|source| {
+            find_share_base_module(&state.stats, source)
+                .map(|base| (source.clone(), base))
+        })
+        .collect();
+    if matches.is_empty() {
+        send_node_add_modules_query(
+            ws_command_tx,
+            &node_id,
+            &system_name,
+            &modules,
+            start,
+            &HashMap::new(),
+        );
+        return;
+    }
+
+    let mut request = crate::app::PendingNodeAddModules {
+        node_id,
+        system_name: system_name.clone(),
+        modules,
+        start,
+        share_settings: HashMap::new(),
+        choices: Vec::new(),
+    };
+    for (source, base) in matches {
+        state.local_prompt_seq = state.local_prompt_seq.wrapping_add(1);
+        let prompt_id = format!(
+            "tui-local:share-settings:{}:{}",
+            state.local_prompt_seq, source
+        );
+        let alias = format!("{}-{}", system_name, source);
+        let prompt = cockatiel_client::proto::Prompt {
+            prompt_id_uuid7: prompt_id.clone(),
+            prompt: "Share settings?".to_string(),
+            details: format!(
+                "{} looks like it's the {} module, would you like to use the same settings?",
+                alias, base
+            ),
+            yes_dialog: "Yes — use same settings".to_string(),
+            no_dialog: "No — keep separate".to_string(),
+            timeout: 60,
+            origin: "tui".to_string(),
+            origin_uuid7: String::new(),
+            instructions: String::new(),
+            link: String::new(),
+            input_label: String::new(),
+            prompt_type: 0,
+            fields: Vec::new(),
+        };
+        state.pending_prompt.push_back(crate::app::PendingPrompt {
+            deadline: Instant::now() + Duration::from_secs(60),
+            prompt,
+            text_input: String::new(),
+            form_values: Vec::new(),
+            form_focus: 0,
+        });
+        request.choices.push(crate::app::PendingShareChoice {
+            source,
+            base,
+            prompt_id,
+        });
+    }
+    state.pending_node_adds.push_back(request);
+    state.active_window = WindowId::Prompts;
+}
+
+/// Resolve one queued "Share settings?" prompt (yes/no or timeout/none).
+/// Returns true when `prompt_id` belonged to a pending node-add request. Once
+/// the request has no unanswered choices left, the `node_add_modules` query is
+/// finally sent with the collected `share_settings` (omitted when empty).
+fn resolve_share_settings_prompt(
+    state: &mut AppState,
+    prompt_id: &str,
+    accepted: bool,
+    ws_command_tx: &mpsc::UnboundedSender<WsCommand>,
+) -> bool {
+    let mut found = false;
+    let mut completed_index = None;
+    for (idx, request) in state.pending_node_adds.iter_mut().enumerate() {
+        let Some(pos) = request
+            .choices
+            .iter()
+            .position(|choice| choice.prompt_id == prompt_id)
+        else {
+            continue;
+        };
+        let choice = request.choices.remove(pos);
+        if accepted {
+            request
+                .share_settings
+                .insert(choice.source, choice.base);
+        }
+        if request.choices.is_empty() {
+            completed_index = Some(idx);
+        }
+        found = true;
+        break;
+    }
+    if let Some(idx) = completed_index {
+        if let Some(request) = state.pending_node_adds.remove(idx) {
+            send_node_add_modules_query(
+                ws_command_tx,
+                &request.node_id,
+                &request.system_name,
+                &request.modules,
+                request.start,
+                &request.share_settings,
+            );
+        }
+    }
+    found
 }
 
 /// Send a profile write when the engine is connected; a dropped write cannot
@@ -6484,6 +6649,7 @@ mod tests {
                     price: 0,
                     min_rank: 0.0,
                     color: String::new(),
+                    derived_from: None,
                 })
                 .collect();
             s
@@ -6646,6 +6812,7 @@ mod tests {
                 price: 0,
                 min_rank: 0.0,
                 color: String::new(),
+                derived_from: None,
             }];
 
             // Filled in by `fill_window_action` for a real keypress. With the
@@ -6801,7 +6968,7 @@ mod tests {
         assert!(is_dispatchable(&Action::TogglePipelinePause));
     }
 
-    fn status_module(
+    pub(super) fn status_module(
         name: &str,
         config_complete: bool,
         credentials: Vec<crate::db::CredentialField>,
@@ -6836,6 +7003,7 @@ mod tests {
             price: 0,
             min_rank: 0.0,
             color: String::new(),
+            derived_from: None,
         }
     }
 
@@ -7526,6 +7694,7 @@ mod engine_lifecycle_tests {
             price: 0,
             min_rank: 0.0,
             color: String::new(),
+            derived_from: None,
         }];
         s.stats.connection = db::ConnectionInfo { ip: "127.0.0.1".into(), port: 9734, pin: 4242 };
         s
@@ -8707,6 +8876,7 @@ mod module_stop_tests {
             price: 0,
             min_rank: 0.0,
             color: String::new(),
+            derived_from: None,
         }];
 
         // The modules window opens on the engine row; move the cursor down onto
@@ -9063,6 +9233,272 @@ mod module_stop_tests {
         .await
         .unwrap();
         assert_eq!(recv_query(&mut rx), ("node_list".to_string(), "SELECT 1".to_string()));
+    }
+
+    fn key_for(c: char) -> KeyEvent {
+        KeyEvent::new(KeyCode::Char(c), KeyModifiers::empty())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn node_add_modules_with_a_local_base_queues_share_prompt_and_yes_sends_share_settings() {
+        let mut s = remote_node_state();
+        s.stats.module_entries = vec![super::tests::status_module("fish", true, Vec::new())];
+        let mut table: supervisor::ProcessTable = Default::default();
+        let mut plugins: Vec<crate::plugins::Plugin> = Vec::new();
+        let (tx, mut rx) = mpsc::unbounded_channel::<WsCommand>();
+        let addr: std::net::SocketAddr = "127.0.0.1:1".parse().unwrap();
+
+        dispatch_action(
+            &mut s,
+            Action::NodeAddModules {
+                node_id: "node-1".to_string(),
+                system_name: "sr4".to_string(),
+                modules: vec!["fish".to_string()],
+                start: true,
+            },
+            &mut table,
+            &mut plugins,
+            0,
+            &tx,
+            addr,
+            "",
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            rx.try_recv().is_err(),
+            "node_add_modules must wait for the local share prompt"
+        );
+        assert_eq!(s.pending_prompt.len(), 1);
+        let prompt = &s.pending_prompt[0].prompt;
+        assert_eq!(prompt.prompt, "Share settings?");
+        assert!(
+            prompt.details.contains("sr4-fish")
+                && prompt.details.contains("fish module")
+                && prompt.details.contains("same settings"),
+            "prompt details must name the alias and base module: {}",
+            prompt.details
+        );
+        assert!(prompt.yes_dialog.contains("use same settings"));
+        assert!(prompt.no_dialog.contains("keep separate"));
+        assert!(prompt.prompt_id_uuid7.starts_with("tui-local:"));
+        assert_eq!(s.active_window, WindowId::Prompts);
+
+        // The Prompts subwindow renders this local prompt like any other.
+        {
+            let mut win = crate::windows::PromptsWindow::new();
+            let area = ratatui::layout::Rect::new(0, 0, 140, 30);
+            let mut buf = ratatui::buffer::Buffer::empty(area);
+            let colors = crate::colors::load_colors(&std::path::PathBuf::from(""));
+            win.render(
+                area,
+                &mut buf,
+                true,
+                &s.stats,
+                &colors,
+                &crate::hotkeys::default_hotkeys(),
+                s.pending_prompt.make_contiguous(),
+            );
+            let mut screen = String::new();
+            for y in 0..area.height {
+                for x in 0..area.width {
+                    screen.push_str(buf[(x, y)].symbol());
+                }
+                screen.push('\n');
+            }
+            assert!(screen.contains("Share settings?"), "{screen}");
+            assert!(screen.contains("sr4-fish"), "{screen}");
+            assert!(screen.contains("fish module"), "{screen}");
+        }
+
+        assert!(handle_prompt_key(
+            &mut s,
+            key_for('y'),
+            &plugins,
+            &mut table,
+            &tx,
+        ));
+        assert!(s.pending_prompt.is_empty());
+        assert!(s.pending_node_adds.is_empty());
+        let (query_id, payload) = recv_query(&mut rx);
+        assert_eq!(query_id, "node_add_modules");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&payload).unwrap(),
+            serde_json::json!({
+                "node_id": "node-1",
+                "system_name": "sr4",
+                "modules": ["fish"],
+                "start": true,
+                "share_settings": {"fish": "fish"}
+            })
+        );
+        assert_eq!(recv_query(&mut rx), ("node_list".to_string(), "SELECT 1".to_string()));
+        assert_eq!(recv_query(&mut rx), ("module_list".to_string(), "SELECT 1".to_string()));
+        assert!(
+            rx.try_recv().is_err(),
+            "a TUI-local prompt must never send a PromptResponse to the engine"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn node_add_modules_share_prompt_no_omits_share_settings() {
+        let mut s = remote_node_state();
+        s.stats.module_entries = vec![super::tests::status_module("fish", true, Vec::new())];
+        let mut table: supervisor::ProcessTable = Default::default();
+        let mut plugins: Vec<crate::plugins::Plugin> = Vec::new();
+        let (tx, mut rx) = mpsc::unbounded_channel::<WsCommand>();
+        let addr: std::net::SocketAddr = "127.0.0.1:1".parse().unwrap();
+
+        dispatch_action(
+            &mut s,
+            Action::NodeAddModules {
+                node_id: "node-1".to_string(),
+                system_name: "sr4".to_string(),
+                modules: vec!["fish".to_string()],
+                start: true,
+            },
+            &mut table,
+            &mut plugins,
+            0,
+            &tx,
+            addr,
+            "",
+        )
+        .await
+        .unwrap();
+        assert!(handle_prompt_key(
+            &mut s,
+            key_for('n'),
+            &plugins,
+            &mut table,
+            &tx,
+        ));
+        let (query_id, payload) = recv_query(&mut rx);
+        assert_eq!(query_id, "node_add_modules");
+        let parsed: serde_json::Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(parsed["modules"], serde_json::json!(["fish"]));
+        assert!(
+            parsed.get("share_settings").is_none(),
+            "no must omit share_settings entirely: {parsed}"
+        );
+        assert_eq!(recv_query(&mut rx), ("node_list".to_string(), "SELECT 1".to_string()));
+        assert_eq!(recv_query(&mut rx), ("module_list".to_string(), "SELECT 1".to_string()));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn node_add_modules_queues_one_prompt_per_matching_source_and_waits_for_all() {
+        let mut s = remote_node_state();
+        s.stats.module_entries = vec![
+            super::tests::status_module("fish", true, Vec::new()),
+            super::tests::status_module("tts-rs", true, Vec::new()),
+            super::tests::status_module("clip-rs", true, Vec::new()),
+        ];
+        let mut table: supervisor::ProcessTable = Default::default();
+        let mut plugins: Vec<crate::plugins::Plugin> = Vec::new();
+        let (tx, mut rx) = mpsc::unbounded_channel::<WsCommand>();
+        let addr: std::net::SocketAddr = "127.0.0.1:1".parse().unwrap();
+
+        dispatch_action(
+            &mut s,
+            Action::NodeAddModules {
+                node_id: "node-1".to_string(),
+                system_name: "sr4".to_string(),
+                modules: vec![
+                    "fish".to_string(),
+                    "tts-rs".to_string(),
+                    "unmatched".to_string(),
+                ],
+                start: true,
+            },
+            &mut table,
+            &mut plugins,
+            0,
+            &tx,
+            addr,
+            "",
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(s.pending_prompt.len(), 2, "one prompt per matching source only");
+        let ids: Vec<String> = s
+            .pending_prompt
+            .iter()
+            .map(|p| p.prompt.prompt_id_uuid7.clone())
+            .collect();
+        assert_ne!(ids[0], ids[1], "each queued prompt id must be unique");
+        assert!(s.pending_prompt[0].prompt.details.contains("sr4-fish"));
+        assert!(s.pending_prompt[1].prompt.details.contains("sr4-tts-rs"));
+
+        // Answering the first prompt must not send yet.
+        assert!(handle_prompt_key(
+            &mut s,
+            key_for('y'),
+            &plugins,
+            &mut table,
+            &tx,
+        ));
+        assert_eq!(s.pending_prompt.len(), 1);
+        assert!(rx.try_recv().is_err(), "still waiting on the second prompt");
+
+        // The second answer (no) finishes the request.
+        assert!(handle_prompt_key(
+            &mut s,
+            key_for('n'),
+            &plugins,
+            &mut table,
+            &tx,
+        ));
+        assert!(s.pending_prompt.is_empty());
+        let (query_id, payload) = recv_query(&mut rx);
+        assert_eq!(query_id, "node_add_modules");
+        let parsed: serde_json::Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(
+            parsed["share_settings"],
+            serde_json::json!({"fish": "fish"}),
+            "only the accepted source is shared: {parsed}"
+        );
+        assert_eq!(parsed["modules"], serde_json::json!(["fish", "tts-rs", "unmatched"]));
+        assert_eq!(recv_query(&mut rx), ("node_list".to_string(), "SELECT 1".to_string()));
+        assert_eq!(recv_query(&mut rx), ("module_list".to_string(), "SELECT 1".to_string()));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn node_add_modules_with_no_matching_local_module_sends_immediately() {
+        let mut s = remote_node_state();
+        s.stats.module_entries = vec![super::tests::status_module("unrelated", true, Vec::new())];
+        let mut table: supervisor::ProcessTable = Default::default();
+        let mut plugins: Vec<crate::plugins::Plugin> = Vec::new();
+        let (tx, mut rx) = mpsc::unbounded_channel::<WsCommand>();
+        let addr: std::net::SocketAddr = "127.0.0.1:1".parse().unwrap();
+
+        dispatch_action(
+            &mut s,
+            Action::NodeAddModules {
+                node_id: "node-1".to_string(),
+                system_name: "sr4".to_string(),
+                modules: vec!["fish".to_string()],
+                start: true,
+            },
+            &mut table,
+            &mut plugins,
+            0,
+            &tx,
+            addr,
+            "",
+        )
+        .await
+        .unwrap();
+        assert!(s.pending_prompt.is_empty());
+        assert!(s.pending_node_adds.is_empty());
+        let (query_id, payload) = recv_query(&mut rx);
+        assert_eq!(query_id, "node_add_modules");
+        let parsed: serde_json::Value = serde_json::from_str(&payload).unwrap();
+        assert!(parsed.get("share_settings").is_none());
+        assert_eq!(recv_query(&mut rx), ("node_list".to_string(), "SELECT 1".to_string()));
+        assert_eq!(recv_query(&mut rx), ("module_list".to_string(), "SELECT 1".to_string()));
     }
 
     #[test]

@@ -1038,6 +1038,7 @@ mod tests {
             price: 0,
             min_rank: 0.0,
             color: "#ff0000".into(),
+            derived_from: None,
         });
         assert_eq!(
             ChartWindow::platform_color(&stats, &colors, "twitch"),

@@ -5301,6 +5301,7 @@ mod tests {
             price: 0,
             min_rank: 0.0,
             color: String::new(),
+            derived_from: None,
         };
         // Simulate the stale pre-poll state: alpha was moved to the head of the
         // chain by a Shift+up, but the local entries still show the old order.

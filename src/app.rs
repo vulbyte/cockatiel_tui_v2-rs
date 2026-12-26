@@ -404,6 +404,32 @@ pub struct CredentialSession {
     pub collected: HashMap<String, String>,
 }
 
+/// One "Share settings?" question queued while adding remote modules. The
+/// TUI-local prompt asks whether the remote alias should share settings with
+/// an existing local base module.
+#[derive(Debug, Clone)]
+pub struct PendingShareChoice {
+    /// Selected remote source module name (e.g. `fish`).
+    pub source: String,
+    /// Existing local base module name to share with.
+    pub base: String,
+    /// TUI-local prompt id awaiting the yes/no answer.
+    pub prompt_id: String,
+}
+
+/// A `node_add_modules` request held in the TUI until every matching
+/// "Share settings?" prompt has been answered. On yes the source->base pair is
+/// added to `share_settings`; on no it is omitted.
+#[derive(Debug, Clone)]
+pub struct PendingNodeAddModules {
+    pub node_id: String,
+    pub system_name: String,
+    pub modules: Vec<String>,
+    pub start: bool,
+    pub share_settings: HashMap<String, String>,
+    pub choices: Vec<PendingShareChoice>,
+}
+
 /// Which config a config-editor session is pointed at.
 ///
 /// The engine owns a `.env` + `config.json` exactly like a module does, but it
@@ -770,6 +796,11 @@ pub struct AppState {
     /// Index into `pending_prompt` of the prompt currently focused in the
     /// prompts window (cycled with the left/right arrow keys).
     pub selected_prompt: usize,
+    /// Remote-module add requests waiting on TUI-local share-settings prompts.
+    pub pending_node_adds: VecDeque<PendingNodeAddModules>,
+    /// Monotonic counter for TUI-local prompt ids that need to stay unique
+    /// across multiple queued requests.
+    pub local_prompt_seq: u64,
     /// When the user last pressed Esc outside a prompt/form (used to detect a
     /// double-Esc quit). Ctrl+C is deliberately NOT bound to quit so that
     /// copy/paste stays safe.
@@ -1007,6 +1038,8 @@ impl AppState {
             launch_tx: None,
             pending_prompt: VecDeque::new(),
             selected_prompt: 0,
+            pending_node_adds: VecDeque::new(),
+            local_prompt_seq: 0,
             last_esc_press: None,
             module_logs: Arc::new(Mutex::new(VecDeque::new())),
             module_errors: Arc::new(Mutex::new(HashMap::new())),
@@ -2819,6 +2852,7 @@ mod shared_snapshot_tests {
             price: 0,
             min_rank: 0.0,
             color: String::new(),
+            derived_from: None,
         }
     }
 

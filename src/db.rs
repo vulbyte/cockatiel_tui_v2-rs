@@ -92,6 +92,9 @@ pub struct ModuleStatus {
     /// the module does not advertise one; an invalid value falls back to the
     /// built-in platform colour.
     pub color: String,
+    /// Base module name this module is derived from (`module_list`'s
+    /// `derived_from`). `None` for a normal/base module.
+    pub derived_from: Option<String>,
 }
 
 /// One module profile reported by the engine's `profile_list` query.
@@ -1637,6 +1640,11 @@ pub fn update_stats_from_query(stats: &mut GlobalStats, query_id: &str, result: 
                         let price = row.get("price").and_then(|v| v.as_u64()).map(|x| x as u32).unwrap_or(0);
                         let min_rank = row.get("min_rank").and_then(|v| v.as_f64()).map(|x| x as f32).unwrap_or(0.0);
                         let color = row.get("color").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                        let derived_from = row
+                            .get("derived_from")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
                         let last_seen_ms = row.get("last_seen").and_then(|v| v.as_i64());
 
                         stats.module_last_seen.insert(name.to_string(), last_seen_ms);
@@ -1670,6 +1678,7 @@ pub fn update_stats_from_query(stats: &mut GlobalStats, query_id: &str, result: 
                             price,
                             min_rank,
                             color,
+                            derived_from,
                         });
                     }
                 }
@@ -2398,6 +2407,25 @@ mod tests {
     }
 
     #[test]
+    fn module_list_parses_derived_from_as_optional() {
+        let mut stats = GlobalStats::default();
+        let envelope = serde_json::json!([
+            {"name": "fish", "position": "preprocess", "derived_from": null},
+            {"name": "sr4-fish", "position": "preprocess", "derived_from": "fish"},
+            {"name": "plain", "position": "preprocess"}
+        ]);
+        update_stats_from_query(
+            &mut stats,
+            "module_list",
+            &userdb_result("module_list", true, "", &envelope),
+        );
+        assert_eq!(stats.module_entries.len(), 3);
+        assert_eq!(stats.module_entries[0].derived_from, None);
+        assert_eq!(stats.module_entries[1].derived_from.as_deref(), Some("fish"));
+        assert_eq!(stats.module_entries[2].derived_from, None);
+    }
+
+    #[test]
     fn profile_list_parses_the_profiles_and_effective_active() {
         let mut stats = GlobalStats::default();
         let blob = serde_json::json!({
@@ -2822,6 +2850,7 @@ mod tests {
                 price: 0,
                 min_rank: 0.0,
                 color: String::new(),
+                derived_from: None,
             }],
             connection: ConnectionInfo { ip: "10.0.0.1".into(), port: 9734, pin: 123456 },
             pipeline_paused: false,

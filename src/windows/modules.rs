@@ -134,6 +134,76 @@ pub fn group_for_position(position: &str) -> Group {
     }
 }
 
+/// The index of the module this module is derived from, when its base is
+/// present in the same snapshot. A missing/filtered base yields `None`, so the
+/// derivative renders at the normal indent in its own stage group.
+pub fn derived_base_index(stats: &GlobalStats, index: usize) -> Option<usize> {
+    let base_name = stats
+        .module_entries
+        .get(index)?
+        .derived_from
+        .as_deref()
+        .filter(|name| !name.is_empty())?;
+    stats
+        .module_entries
+        .iter()
+        .enumerate()
+        .find_map(|(i, m)| (i != index && m.name == base_name).then_some(i))
+}
+
+/// How many levels deep a module is in a derived chain. A base module is 0, a
+/// linked derivative is 1, a derivative of a derivative is 2, and so on. A
+/// missing base or a cycle stops the walk.
+pub fn module_depth(stats: &GlobalStats, index: usize) -> usize {
+    let mut depth = 0usize;
+    let mut current = index;
+    let mut seen = vec![index];
+    while let Some(base) = derived_base_index(stats, current) {
+        if seen.contains(&base) {
+            break;
+        }
+        seen.push(base);
+        depth += 1;
+        current = base;
+        if depth > stats.module_entries.len() {
+            break;
+        }
+    }
+    depth
+}
+
+/// The module-column text for a row: linked derivatives are indented two
+/// spaces per level under their base. The underlying module name (used for
+/// actions and lookups) is unchanged.
+pub fn module_display_name(stats: &GlobalStats, index: usize) -> String {
+    let name = stats
+        .module_entries
+        .get(index)
+        .map(|m| m.name.as_str())
+        .unwrap_or("");
+    format!("{}{}", "  ".repeat(module_depth(stats, index)), name)
+}
+
+/// The group a module is displayed in. A linked derivative follows its base
+/// into the base's stage group; an unlinked one uses its own reported stage.
+fn effective_module_group(stats: &GlobalStats, index: usize) -> Group {
+    let mut root = index;
+    let mut seen = vec![index];
+    while let Some(base) = derived_base_index(stats, root) {
+        if seen.contains(&base) {
+            break;
+        }
+        seen.push(base);
+        root = base;
+    }
+    let module = &stats.module_entries[root];
+    if module.is_control {
+        Group::Control
+    } else {
+        group_for_position(&module.position)
+    }
+}
+
 /// The non-engine groups, in pipeline order.
 const PIPELINE_GROUPS: [Group; 5] = [
     Group::Control,
@@ -198,20 +268,15 @@ pub fn grouped_rows(stats: &GlobalStats) -> Vec<GroupedRow> {
             .module_entries
             .iter()
             .enumerate()
-            .filter(|(_, m)| {
-                let effective = if m.is_control {
-                    Group::Control
-                } else {
-                    group_for_position(&m.position)
-                };
-                effective == group
-            })
+            .filter(|(i, _)| effective_module_group(stats, *i) == group)
             .map(|(i, _)| i)
             .collect();
         // Keep the engine's module_list order: it carries config chain order
-        // for in-process and config list order for the other stages. The
-        // groups are built HERE so render and `self.selected` index the same
-        // order.
+        // for in-process and config list order for the other stages, EXCEPT
+        // that a derived module is moved directly under its base (base first,
+        // siblings deterministically by name, then the base's own subtree).
+        // The groups are built HERE so render and `self.selected` index the
+        // same order.
         // [CONTROL] only appears when control surfaces exist; unlike the
         // pipeline stages, an empty control group adds no header.
         if group == Group::Control && members.is_empty() {
@@ -221,7 +286,72 @@ pub fn grouped_rows(stats: &GlobalStats) -> Vec<GroupedRow> {
             group,
             kind: EntryKind::Header,
         });
-        for mi in members {
+        let member_set: HashSet<usize> = members.iter().copied().collect();
+        let mut emitted: HashSet<usize> = HashSet::new();
+        fn emit_subtree(
+            stats: &GlobalStats,
+            members: &[usize],
+            emitted: &mut HashSet<usize>,
+            mi: usize,
+            out: &mut Vec<usize>,
+        ) {
+            if !emitted.insert(mi) {
+                return;
+            }
+            out.push(mi);
+            let mut children: Vec<usize> = members
+                .iter()
+                .copied()
+                .filter(|candidate| {
+                    *candidate != mi
+                        && !emitted.contains(candidate)
+                        && derived_base_index(stats, *candidate) == Some(mi)
+                })
+                .collect();
+            children.sort_by(|a, b| {
+                stats.module_entries[*a]
+                    .name
+                    .cmp(&stats.module_entries[*b].name)
+                    .then(a.cmp(b))
+            });
+            for child in children {
+                emit_subtree(stats, members, emitted, child, out);
+            }
+        }
+        let mut ordered: Vec<usize> = Vec::with_capacity(members.len());
+        for &mi in &members {
+            if emitted.contains(&mi) {
+                continue;
+            }
+            let parent_present = derived_base_index(stats, mi)
+                .map(|parent| member_set.contains(&parent) && !emitted.contains(&parent))
+                .unwrap_or(false);
+            if parent_present {
+                // Wait until its base has been emitted.
+                continue;
+            }
+            emit_subtree(
+                stats,
+                &members,
+                &mut emitted,
+                mi,
+                &mut ordered,
+            );
+        }
+        // Cycles (or anything deferred without a root) still render once, in
+        // engine order, rather than disappearing from the list.
+        for &mi in &members {
+            if !emitted.contains(&mi) {
+                emit_subtree(
+                    stats,
+                    &members,
+                    &mut emitted,
+                    mi,
+                    &mut ordered,
+                );
+            }
+        }
+        for mi in ordered {
             rows.push(GroupedRow {
                 group,
                 kind: EntryKind::Module(mi),
@@ -553,13 +683,14 @@ fn natural_column_widths(
         *entry = (*entry).max(width);
     };
 
-    for module in &stats.module_entries {
+    for (mi, module) in stats.module_entries.iter().enumerate() {
         let status = if prompts_waiting.contains(module.name.as_str()) {
             "waiting for prompt"
         } else {
             module.status.as_str()
         };
-        grow(Column::Module, &module.name);
+        let display_name = module_display_name(stats, mi);
+        grow(Column::Module, &display_name);
         if !prompts_waiting.contains(module.name.as_str()) && module_is_building(module) {
             let pct = module.build_percent.unwrap_or(0).min(100);
             grow(
@@ -5473,7 +5604,7 @@ impl Window for ModulesWindow {
                             for (column, x, col_w) in columns.columns() {
                                 let (text, mut style) = match &column {
                                     Column::Module => (
-                                        module.name.clone(),
+                                        module_display_name(stats, mi),
                                         row_style.fg(if is_selected {
                                             Color::Black
                                         } else {
@@ -7241,6 +7372,7 @@ mod tests {
             price: 0,
             min_rank: 0.0,
             color: String::new(),
+            derived_from: None,
         }
     }
 
@@ -9576,6 +9708,151 @@ mod editor_shape_tests {
         // leaving the editor drops back to the same fingerprint.
         assert_eq!(app_with(ModulesWindow::new()).screen_shape(80, 24), idle);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod derived_module_tests {
+    use super::tests::{module, render};
+    use super::{
+        clamp_selected, grouped_rows, module_display_name, next_selectable, EntryKind, Group,
+        ModulesWindow,
+    };
+    use crate::db::GlobalStats;
+
+    fn stats(entries: &[(&str, &str, Option<&str>)]) -> GlobalStats {
+        GlobalStats {
+            module_entries: entries
+                .iter()
+                .map(|(name, position, derived_from)| {
+                    let mut m = module(name);
+                    m.position = position.to_string();
+                    m.derived_from = derived_from.map(str::to_string);
+                    m
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    fn module_names_in_group(stats: &GlobalStats, group: Group) -> Vec<String> {
+        grouped_rows(stats)
+            .iter()
+            .filter(|r| r.group == group)
+            .filter_map(|r| r.module_index())
+            .map(|i| stats.module_entries[i].name.clone())
+            .collect()
+    }
+
+    #[test]
+    fn derivative_follows_its_base_even_when_engine_returns_it_first() {
+        // Engine order has the derivative before its base; grouped_rows moves
+        // it directly under the base without reordering unrelated modules.
+        let stats = stats(&[
+            ("sr4-fish", "preprocess", Some("fish")),
+            ("other", "preprocess", None),
+            ("fish", "preprocess", None),
+        ]);
+        assert_eq!(
+            module_names_in_group(&stats, Group::PreProcess),
+            vec!["other", "fish", "sr4-fish"],
+            "the derivative must sit directly beneath its base"
+        );
+    }
+
+    #[test]
+    fn siblings_sort_by_name_after_the_base_and_chains_stay_together() {
+        let stats = stats(&[
+            ("fish", "preprocess", None),
+            ("zeta-fish", "preprocess", Some("fish")),
+            ("alpha-fish", "preprocess", Some("fish")),
+            ("alpha-fish-deep", "preprocess", Some("alpha-fish")),
+        ]);
+        assert_eq!(
+            module_names_in_group(&stats, Group::PreProcess),
+            vec!["fish", "alpha-fish", "alpha-fish-deep", "zeta-fish"],
+            "base first, then derivative subtrees by name"
+        );
+        assert_eq!(module_display_name(&stats, 1), "  zeta-fish");
+        assert_eq!(module_display_name(&stats, 2), "  alpha-fish");
+        assert_eq!(module_display_name(&stats, 3), "    alpha-fish-deep");
+    }
+
+    #[test]
+    fn missing_base_leaves_the_derivative_at_normal_indent_in_its_own_group() {
+        let stats = stats(&[
+            ("sr4-fish", "inprocess", Some("fish")),
+            ("clip", "preprocess", None),
+        ]);
+        assert_eq!(
+            module_names_in_group(&stats, Group::InProcess),
+            vec!["sr4-fish"]
+        );
+        assert_eq!(module_display_name(&stats, 0), "sr4-fish");
+        let rows = grouped_rows(&stats);
+        let row = rows
+            .iter()
+            .position(|r| r.kind == EntryKind::Module(0))
+            .expect("derivative row");
+        assert_eq!(rows[row].group, Group::InProcess);
+    }
+
+    #[test]
+    fn derivative_is_grouped_with_its_base_stage_even_if_its_position_differs() {
+        let stats = stats(&[
+            ("fish", "preprocess", None),
+            ("sr4-fish", "inprocess", Some("fish")),
+        ]);
+        assert_eq!(
+            module_names_in_group(&stats, Group::PreProcess),
+            vec!["fish", "sr4-fish"]
+        );
+        assert!(module_names_in_group(&stats, Group::InProcess).is_empty());
+    }
+
+    #[test]
+    fn render_indents_derived_module_in_the_module_column_and_last_seen_selection_matches() {
+        let stats = stats(&[
+            ("sr4-fish", "preprocess", Some("fish")),
+            ("fish", "preprocess", None),
+        ]);
+        let mut win = ModulesWindow::new();
+        let screen = render(&mut win, &stats, 120, 24);
+        let base_line = screen
+            .lines()
+            .find(|line| {
+                line.contains("fish")
+                    && !line.contains("sr4-fish")
+                    && line.contains("connected")
+            })
+            .unwrap_or_else(|| panic!("base fish row not found in:\n{screen}"));
+        let derived_line = screen
+            .lines()
+            .find(|line| line.contains("sr4-fish") && line.contains("connected"))
+            .expect("derived row rendered");
+        assert_eq!(
+            derived_line.find("sr4-fish").unwrap(),
+            base_line.find("fish").unwrap() + 2,
+            "derived row must be indented two extra cells in the module column:\n{derived_line}"
+        );
+        assert!(
+            derived_line.find("sr4-fish").unwrap() < derived_line.find("connected").unwrap()
+        );
+
+        // Selection/navigation indexes the reordered rows: the module row
+        // directly after the base is the derivative.
+        let rows = grouped_rows(&stats);
+        let base_row = rows
+            .iter()
+            .position(|r| r.kind == EntryKind::Module(1))
+            .unwrap();
+        let next = next_selectable(base_row, rows.len(), &rows, 1);
+        assert_eq!(next, base_row + 1);
+        assert_eq!(
+            rows[next].module_name(&stats).as_deref(),
+            Some("sr4-fish")
+        );
+        assert_eq!(clamp_selected(next, rows.len()), next);
     }
 }
 
