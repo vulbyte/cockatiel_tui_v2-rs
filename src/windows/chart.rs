@@ -1018,6 +1018,7 @@ mod tests {
             config_complete: true,
             alive: true,
             avg_ms: None,
+            ping_ms: None,
             ram_bytes: None,
             autostart: false,
             profiles: Vec::new(),

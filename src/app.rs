@@ -491,6 +491,9 @@ pub trait Window {
     fn config_editor_target(&self, _stats: &GlobalStats) -> Option<(ConfigTarget, String, std::path::PathBuf)> { None }
     /// True when the window's config editor is active (it consumes all keys).
     fn in_editor(&self) -> bool { false }
+    /// Directory the open config editor writes to (None when not editing).
+    #[allow(dead_code)]
+    fn editing_dir(&self) -> Option<&std::path::Path> { None }
     /// Handle a key while the config editor is active. Returns true when the
     /// key was consumed by the editor.
     fn editor_key(&mut self, _key: KeyEvent, _hotkeys: &HotkeyConfig) -> bool { false }
@@ -2796,6 +2799,7 @@ mod shared_snapshot_tests {
             config_complete: false,
             alive: true,
             avg_ms: None,
+            ping_ms: None,
             ram_bytes: None,
             autostart: false,
             profiles: Vec::new(),

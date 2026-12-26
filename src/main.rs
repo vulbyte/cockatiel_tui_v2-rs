@@ -5072,6 +5072,22 @@ async fn dispatch_action(
                     .iter()
                     .find(|p| p.manifest.name == name)
                     .map(|p| (crate::app::ConfigTarget::Module, name.clone(), p.directory.clone()))
+            }).or_else(|| {
+                // Remote module aliases are not local plugins, but the engine
+                // still reports them in module_list; their config lives in the
+                // TUI data dir, so use that for both install and data dir.
+                state
+                    .stats
+                    .module_entries
+                    .iter()
+                    .any(|m| m.name == name)
+                    .then(|| {
+                        (
+                            crate::app::ConfigTarget::Module,
+                            name.clone(),
+                            crate::paths::module_data_dir(&name),
+                        )
+                    })
             });
             match target {
                 Some((crate::app::ConfigTarget::Module, label, install_dir)) => {
@@ -5291,9 +5307,6 @@ async fn dispatch_action(
             else {
                 return Ok(false);
             };
-            if from == "input" {
-                return Ok(false);
-            }
             match supervisor::move_module_by_direction(None, &name, &from, direction) {
                 Ok(Some(new_pos)) => {
                     // Re-apply the config's authoritative ordering + positions
@@ -6450,6 +6463,7 @@ mod tests {
                     config_complete: true,
                     alive: true,
                     avg_ms: None,
+                    ping_ms: None,
                     ram_bytes: None,
                     autostart: false,
                     profiles: Vec::new(),
@@ -6611,6 +6625,7 @@ mod tests {
                 config_complete: true,
                 alive: true,
                 avg_ms: None,
+                ping_ms: None,
                 ram_bytes: None,
                 autostart: false,
                 profiles: Vec::new(),
@@ -6657,6 +6672,97 @@ mod tests {
             assert_eq!(s.active_window, WindowId::Modules);
             let window = s.get_window_mut(WindowId::Modules).expect("modules window");
             assert!(window.in_editor(), "the edit key must open the config editor");
+        });
+    }
+
+    /// `E` on a remote module alias: the alias is absent from the local plugin
+    /// list but present in the engine's module_list, so the module editor opens
+    /// against the alias's data dir (where its config.json/.env live).
+    #[test]
+    fn the_edit_key_opens_remote_alias_config_from_the_module_data_dir() {
+        use crate::app::WindowId;
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let mut s = AppState::new(
+                crate::colors::load_colors(&std::path::PathBuf::from("")),
+                crate::hotkeys::default_hotkeys(),
+            );
+            s.tree = crate::bsp::single_tree(crate::bsp::ViewType::ModuleManager);
+            s.active_window = WindowId::Modules;
+            let alias = format!("remote-alias-{}", uuid::Uuid::now_v7());
+            let mut module = status_module(&alias, true, Vec::new());
+            module.status = "connected".into();
+            s.stats.module_entries = vec![module];
+            let data_dir = crate::paths::module_data_dir(&alias);
+            {
+                let stats = s.stats.clone();
+                let window = s.get_window_mut(WindowId::Modules).unwrap();
+                window.select_module_name(&alias, &stats);
+            }
+            let mut supervisor: supervisor::ProcessTable = Default::default();
+            let mut plugins: Vec<crate::plugins::Plugin> = Vec::new();
+            let (tx, _rx) = mpsc::unbounded_channel::<WsCommand>();
+
+            dispatch_action(
+                &mut s,
+                Action::EditConfig(alias.clone()),
+                &mut supervisor,
+                &mut plugins,
+                0,
+                &tx,
+                "127.0.0.1:1".parse().unwrap(),
+                "",
+            )
+            .await
+            .unwrap();
+
+            let window = s.get_window_mut(WindowId::Modules).expect("modules window");
+            assert!(window.in_editor(), "remote alias must open the config editor");
+            assert_eq!(window.editing_dir(), Some(data_dir.as_path()));
+            let _ = std::fs::remove_dir_all(&data_dir);
+        });
+    }
+
+    #[test]
+    fn the_edit_key_refuses_a_name_absent_from_plugins_and_stats() {
+        use crate::app::WindowId;
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let mut s = AppState::new(
+                crate::colors::load_colors(&std::path::PathBuf::from("")),
+                crate::hotkeys::default_hotkeys(),
+            );
+            s.tree = crate::bsp::single_tree(crate::bsp::ViewType::ModuleManager);
+            s.active_window = WindowId::Modules;
+            let mut module = status_module("m0", true, Vec::new());
+            module.status = "connected".into();
+            s.stats.module_entries = vec![module];
+            {
+                let stats = s.stats.clone();
+                let window = s.get_window_mut(WindowId::Modules).unwrap();
+                window.select_module_name("m0", &stats);
+            }
+            let mut supervisor: supervisor::ProcessTable = Default::default();
+            let mut plugins: Vec<crate::plugins::Plugin> = Vec::new();
+            let (tx, _rx) = mpsc::unbounded_channel::<WsCommand>();
+
+            dispatch_action(
+                &mut s,
+                Action::EditConfig("absent-module".into()),
+                &mut supervisor,
+                &mut plugins,
+                0,
+                &tx,
+                "127.0.0.1:1".parse().unwrap(),
+                "",
+            )
+            .await
+            .unwrap();
+
+            let window = s.get_window_mut(WindowId::Modules).expect("modules window");
+            assert!(!window.in_editor(), "absent module must not open an editor");
         });
     }
 
@@ -6710,6 +6816,7 @@ mod tests {
             config_complete,
             alive: true,
             avg_ms: None,
+            ping_ms: None,
             ram_bytes: None,
             autostart: true,
             profiles: Vec::new(),
@@ -7398,6 +7505,7 @@ mod engine_lifecycle_tests {
             config_complete: true,
             alive: true,
             avg_ms: None,
+            ping_ms: None,
             ram_bytes: None,
             autostart: false,
             profiles: Vec::new(),
@@ -8579,6 +8687,7 @@ mod module_stop_tests {
             config_complete: true,
             alive: true,
             avg_ms: None,
+            ping_ms: None,
             ram_bytes: None,
             autostart: true,
             profiles: Vec::new(),

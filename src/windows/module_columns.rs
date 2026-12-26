@@ -43,6 +43,7 @@ pub enum Column {
     Status,
     Time,
     LastContact,
+    Ping,
     Ram,
     LiveOnly,
     Role,
@@ -93,6 +94,7 @@ impl Column {
             Column::Status,
             Column::Time,
             Column::LastContact,
+            Column::Ping,
             Column::Ram,
             Column::LiveOnly,
             Column::Role,
@@ -110,13 +112,14 @@ impl Column {
             Column::Status => 1,
             Column::Time => 2,
             Column::LastContact => 3,
-            Column::Ram => 4,
-            Column::LiveOnly => 5,
-            Column::Role => 6,
-            Column::Rank => 7,
-            Column::Cost => 8,
-            Column::Semver => 9,
-            Column::Git => 10,
+            Column::Ping => 4,
+            Column::Ram => 5,
+            Column::LiveOnly => 6,
+            Column::Role => 7,
+            Column::Rank => 8,
+            Column::Cost => 9,
+            Column::Semver => 10,
+            Column::Git => 11,
             Column::Profile(_) => return None,
         })
     }
@@ -173,14 +176,15 @@ impl Column {
             Column::Semver => 1,
             Column::LiveOnly => 2,
             Column::Cost => 3,
-            Column::LastContact => 4,
-            Column::Rank => 5,
-            Column::Ram => 6,
-            Column::Role => 7,
-            Column::Status => 8,
-            Column::Time => 9,
-            Column::Profile(_) => 10,
-            Column::Module => 11,
+            Column::Ping => 4,
+            Column::LastContact => 5,
+            Column::Rank => 6,
+            Column::Ram => 7,
+            Column::Role => 8,
+            Column::Status => 9,
+            Column::Time => 10,
+            Column::Profile(_) => 11,
+            Column::Module => 12,
         }
     }
 }
@@ -201,11 +205,12 @@ pub struct ColumnSpec {
 
 /// The fixed columns' specs. `min_width` is a *content* floor; the header width
 /// is folded in by [`Column::min_width`], so a header can never clip.
-const FIXED_SPECS: [ColumnSpec; 11] = [
+const FIXED_SPECS: [ColumnSpec; 12] = [
     ColumnSpec { header: "MODULE", min_width: 20, weight: 3, align: Align::Left },
     ColumnSpec { header: "STATUS", min_width: 9, weight: 2, align: Align::Left },
     ColumnSpec { header: "TIME", min_width: 6, weight: 2, align: Align::Right },
     ColumnSpec { header: "CONTACT", min_width: 4, weight: 1, align: Align::Right },
+    ColumnSpec { header: "PING", min_width: 4, weight: 1, align: Align::Right },
     ColumnSpec { header: "RAM", min_width: 4, weight: 1, align: Align::Right },
     ColumnSpec { header: "LIVE", min_width: 4, weight: 1, align: Align::Left },
     ColumnSpec { header: "ROLE", min_width: 4, weight: 1, align: Align::Left },
@@ -722,6 +727,7 @@ mod tests {
                 Column::Status,
                 Column::Time,
                 Column::LastContact,
+                Column::Ping,
                 Column::Ram,
                 Column::LiveOnly,
                 Column::Role,
@@ -732,6 +738,8 @@ mod tests {
             ]
         );
         assert_eq!(Column::LastContact.header(), "CONTACT");
+        assert_eq!(Column::Ping.header(), "PING");
+        assert_eq!(Column::Ping.min_width(), 4);
         assert_eq!(Column::Ram.header(), "RAM");
     }
 

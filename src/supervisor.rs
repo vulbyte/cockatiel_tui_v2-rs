@@ -2927,41 +2927,36 @@ fn read_priority(root: &serde_json::Value, name: &str, from: &str) -> Option<i32
 
 /// The move one Shift+arrow resolves to, once the engine's config ordering is
 /// known. Split from the resolver so the two ways a move can end (a jump into a
-/// different stage, or a reorder within the in-process chain) are matchable on
-/// their own instead of as a bundle of strings.
+/// different stage, or a reorder within a stage list) are matchable on their
+/// own instead of as a bundle of strings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum StageMove {
     /// Move into a different stage. `to` is `preprocess`|`inprocess`|
     /// `postprocess`.
     JumpTo { to: &'static str },
-    /// Reorder within in-process: place `name` immediately before `other`.
+    /// Reorder within the current stage: place `name` immediately before
+    /// `other`.
     Before { other: String },
-    /// Reorder within in-process: place `name` immediately after `other`.
+    /// Reorder within the current stage: place `name` immediately after
+    /// `other`.
     After { other: String },
 }
 
 /// Resolve a Shift+arrow DIRECTION against the engine's config ordering.
 ///
-/// The semantics come from what each stage IS:
-///  - pre-process and post-process are UNORDERED async fanouts, so a shift
-///    toward in-process from either is a single JUMP into in-process (appended
-///    at the end), and the reverse direction is a no-op — there is nothing
-///    earlier than pre, nothing later than post.
-///  - in-process is an ORDERED sequential chain, so within it a shift
-///    REORDERS: shifted up swaps with the module directly above it, shifted
-///    down swaps with the module directly below it. A module already at the
-///    chain's head (up) or tail (down) falls out into the neighbouring
-///    UNORDERED stage, where it is inserted alphabetically (the only
-///    deterministic order an unordered stage has).
-///  - an `input` adapter feeds the pipeline rather than running inside it, so
-///    it is never moved in either direction.
+/// Each stage's config list is ordered; Shift+arrow moves within it:
+///  - pre-process: reorder within `preprocessModules`; shifting later at the
+///    tail jumps into in-process (appended at the tail). Earlier at the head is
+///    a no-op.
+///  - post-process: reorder within `postprocessModules`; shifting earlier at
+///    the head jumps into in-process (at the end). Later at the tail is a no-op.
+///  - in-process: reorder within the chain; head/up falls out to pre-process,
+///    tail/down falls out to post-process (inserted alphabetically).
+///  - inputs: reorder within `inputs`; both edges are no-ops.
 ///
 /// `from` is the module's CURRENT position as the engine reports it (`output`
 /// is the engine's alias for post-process, the same mapping the modules
-/// window's `group_for_position` uses). The in-process ORDER comes from the
-/// `inprocessModules` list, which is why this lives here and not in the window:
-/// the window's `module_entries` are alphabetical and have no chain order.
-/// Returns `None` for a no-op.
+/// window's `group_for_position` uses). Returns `None` for a no-op.
 fn resolve_stage_move(
     root: &serde_json::Value,
     name: &str,
@@ -2969,9 +2964,6 @@ fn resolve_stage_move(
     direction: StageDirection,
 ) -> Option<StageMove> {
     let from = if from == "output" { "postprocess" } else { from };
-    if from == "input" {
-        return None;
-    }
     let members = |key: &str| -> Vec<String> {
         root.get(key)
             .and_then(|v| v.as_array())
@@ -2982,21 +2974,50 @@ fn resolve_stage_move(
             })
             .unwrap_or_default()
     };
+    let adjacent = |key: &str, earlier: bool| -> Option<StageMove> {
+        let list = members(key);
+        let idx = list.iter().position(|m| m == name)?;
+        if earlier {
+            if idx > 0 {
+                Some(StageMove::Before { other: list[idx - 1].clone() })
+            } else {
+                None
+            }
+        } else if idx + 1 < list.len() {
+            Some(StageMove::After { other: list[idx + 1].clone() })
+        } else {
+            None
+        }
+    };
     match (from, direction) {
-        ("preprocess", StageDirection::Earlier) => None,
-        ("postprocess", StageDirection::Later) => None,
-        ("preprocess", StageDirection::Later) => Some(StageMove::JumpTo { to: "inprocess" }),
-        ("postprocess", StageDirection::Earlier) => Some(StageMove::JumpTo { to: "inprocess" }),
+        ("input", StageDirection::Earlier) => adjacent("inputs", true),
+        ("input", StageDirection::Later) => adjacent("inputs", false),
+        ("preprocess", StageDirection::Earlier) => adjacent("preprocessModules", true),
+        ("preprocess", StageDirection::Later) => {
+            let list = members("preprocessModules");
+            let idx = list.iter().position(|m| m == name)?;
+            if idx + 1 < list.len() {
+                Some(StageMove::After { other: list[idx + 1].clone() })
+            } else {
+                Some(StageMove::JumpTo { to: "inprocess" })
+            }
+        }
+        ("postprocess", StageDirection::Earlier) => {
+            let list = members("postprocessModules");
+            let idx = list.iter().position(|m| m == name)?;
+            if idx > 0 {
+                Some(StageMove::Before { other: list[idx - 1].clone() })
+            } else {
+                Some(StageMove::JumpTo { to: "inprocess" })
+            }
+        }
+        ("postprocess", StageDirection::Later) => adjacent("postprocessModules", false),
         ("inprocess", StageDirection::Earlier) => {
             let chain = members("inprocessModules");
             let idx = chain.iter().position(|m| m == name)?;
             if idx == 0 {
-                // At the head of the chain: fall out into the unordered
-                // pre-process stage (alphabetical insertion).
                 Some(StageMove::JumpTo { to: "preprocess" })
             } else {
-                // Swap with the module directly above: `name` ends up
-                // immediately BEFORE the module that was above it.
                 Some(StageMove::Before { other: chain[idx - 1].clone() })
             }
         }
@@ -3004,12 +3025,8 @@ fn resolve_stage_move(
             let chain = members("inprocessModules");
             let idx = chain.iter().position(|m| m == name)?;
             if idx + 1 >= chain.len() {
-                // At the tail of the chain: fall out into the unordered
-                // post-process stage (alphabetical insertion).
                 Some(StageMove::JumpTo { to: "postprocess" })
             } else {
-                // Swap with the module directly below: `name` ends up
-                // immediately AFTER the module that was below it.
                 Some(StageMove::After { other: chain[idx + 1].clone() })
             }
         }
@@ -3058,11 +3075,17 @@ fn apply_stage_jump(root: &mut serde_json::Value, name: &str, from: &str, to: &s
     }
 }
 
-/// Apply an in-process REORDER: move `name` so it sits immediately before
-/// (`before`) or after (`after`) `other` within the in-process chain. The entry
-/// itself is moved, so its recorded fields (priority) survive untouched.
-fn apply_inprocess_reorder(root: &mut serde_json::Value, name: &str, other: &str, before: bool) {
-    let Some(list) = root.get_mut("inprocessModules").and_then(|v| v.as_array_mut()) else {
+/// Apply a reorder within `list_key`: move `name` so it sits immediately before
+/// (`before`) or after (`after`) `other`. The entry itself is moved, so its
+/// recorded fields (priority) survive untouched.
+fn reorder_in_list(
+    root: &mut serde_json::Value,
+    list_key: &str,
+    name: &str,
+    other: &str,
+    before: bool,
+) {
+    let Some(list) = root.get_mut(list_key).and_then(|v| v.as_array_mut()) else {
         return;
     };
     let Some(idx) = list
@@ -3073,7 +3096,7 @@ fn apply_inprocess_reorder(root: &mut serde_json::Value, name: &str, other: &str
     };
     let entry = list.remove(idx);
     // `other`'s position is found AFTER the removal, so the reorder is relative
-    // to the post-removal chain (removing `name` can shift `other` by one).
+    // to the post-removal list (removing `name` can shift `other` by one).
     if let Some(oi) = list
         .iter()
         .position(|e| e.get("name").and_then(|v| v.as_str()) == Some(other))
@@ -3085,6 +3108,13 @@ fn apply_inprocess_reorder(root: &mut serde_json::Value, name: &str, other: &str
         // where it was rather than dropping it.
         list.insert(idx.min(list.len()), entry);
     }
+}
+
+/// Apply an in-process REORDER: move `name` so it sits immediately before
+/// (`before`) or after (`after`) `other` within the in-process chain.
+#[allow(dead_code)]
+fn apply_inprocess_reorder(root: &mut serde_json::Value, name: &str, other: &str, before: bool) {
+    reorder_in_list(root, "inprocessModules", name, other, before);
 }
 
 /// Move a module between/within pipeline stages by a Shift+arrow DIRECTION
@@ -3124,6 +3154,8 @@ pub fn move_module_by_direction(
     let Some(move_) = resolve_stage_move(&root, name, from, direction) else {
         return Ok(None);
     };
+    let from_stage = if from == "output" { "postprocess" } else { from };
+    let stage_key = config_list_key(from_stage);
     match move_ {
         StageMove::JumpTo { to } => {
             apply_stage_jump(&mut root, name, from, to);
@@ -3133,18 +3165,18 @@ pub fn move_module_by_direction(
             Ok(Some(to.to_string()))
         }
         StageMove::Before { other } => {
-            apply_inprocess_reorder(&mut root, name, &other, true);
+            reorder_in_list(&mut root, stage_key, name, &other, true);
             if let Ok(pretty) = serde_json::to_string_pretty(&root) {
                 let _ = write_atomic_0600(path, &pretty);
             }
-            Ok(Some("inprocess".to_string()))
+            Ok(Some(from_stage.to_string()))
         }
         StageMove::After { other } => {
-            apply_inprocess_reorder(&mut root, name, &other, false);
+            reorder_in_list(&mut root, stage_key, name, &other, false);
             if let Ok(pretty) = serde_json::to_string_pretty(&root) {
                 let _ = write_atomic_0600(path, &pretty);
             }
-            Ok(Some("inprocess".to_string()))
+            Ok(Some(from_stage.to_string()))
         }
     }
 }
@@ -3187,37 +3219,55 @@ fn reorder_module_entries_at(path_override: Option<&Path>, stats: &mut crate::db
             })
             .unwrap_or_default()
     };
+    let inputs = list("inputs");
+    let pre = list("preprocessModules");
     let chain = list("inprocessModules");
+    let post = list("postprocessModules");
     // Position by name, checked in the same precedence the engine uses.
     let position_of = |name: &str| -> Option<String> {
-        if list("preprocessModules").iter().any(|n| n == name) {
+        if pre.iter().any(|n| n == name) {
             return Some("preprocess".to_string());
         }
         if chain.iter().any(|n| n == name) {
             return Some("inprocess".to_string());
         }
-        if list("postprocessModules").iter().any(|n| n == name) {
+        if post.iter().any(|n| n == name) {
             return Some("postprocess".to_string());
         }
-        if list("inputs").iter().any(|n| n == name) {
+        if inputs.iter().any(|n| n == name) {
             return Some("input".to_string());
         }
         None
     };
-    let chain_idx = |name: &str| -> Option<usize> { chain.iter().position(|n| n == name) };
+    // Where a module sits in config list order: stage rank then index. Stage
+    // order is pipeline order (inputs, pre, in, post).
+    let locate = |name: &str| -> Option<(usize, usize)> {
+        if let Some(i) = inputs.iter().position(|n| n == name) {
+            return Some((0, i));
+        }
+        if let Some(i) = pre.iter().position(|n| n == name) {
+            return Some((1, i));
+        }
+        if let Some(i) = chain.iter().position(|n| n == name) {
+            return Some((2, i));
+        }
+        if let Some(i) = post.iter().position(|n| n == name) {
+            return Some((3, i));
+        }
+        None
+    };
 
     for m in stats.module_entries.iter_mut() {
         if let Some(pos) = position_of(&m.name) {
             m.position = pos;
         }
     }
-    // In-process modules by chain order; everything else alphabetical (the
-    // same sort the engine's module_list applies, so the view matches what the
-    // next poll will report).
+    // Every stage follows config list order; unknown modules fall back to
+    // alphabetical after the known ones.
     stats
         .module_entries
-        .sort_by(|a, b| match (chain_idx(&a.name), chain_idx(&b.name)) {
-            (Some(i), Some(j)) => i.cmp(&j),
+        .sort_by(|a, b| match (locate(&a.name), locate(&b.name)) {
+            (Some(x), Some(y)) => x.cmp(&y),
             (Some(_), None) => std::cmp::Ordering::Less,
             (None, Some(_)) => std::cmp::Ordering::Greater,
             (None, None) => a.name.cmp(&b.name),
@@ -3729,10 +3779,10 @@ mod tests {
     }
 
     #[test]
-    fn a_post_module_shifted_earlier_jumps_into_inprocess_at_the_end() {
+    fn a_post_module_shifted_earlier_at_the_head_jumps_into_inprocess_at_the_end() {
         let (tmp, path) = scratch_config(
             "post-earlier",
-            r#"{"postprocessModules":[{"name":"clip","priority":100},{"name":"term","priority":10}],"inprocessModules":[{"name":"banned-words","priority":100}]}"#,
+            r#"{"postprocessModules":[{"name":"term","priority":10},{"name":"clip","priority":100}],"inprocessModules":[{"name":"banned-words","priority":100}]}"#,
         );
         let new = move_module_by_direction(Some(&path), "term", "postprocess", StageDirection::Earlier).unwrap();
         assert_eq!(new.as_deref(), Some("inprocess"));
@@ -3741,6 +3791,71 @@ mod tests {
         assert_eq!(names(&root["postprocessModules"]), vec!["clip"]);
         assert_eq!(names(&root["inprocessModules"]), vec!["banned-words", "term"]);
         assert_eq!(root["inprocessModules"][1]["priority"], 10);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn preprocess_modules_reorder_within_the_stage_list() {
+        let (tmp, path) = scratch_config(
+            "pre-reorder",
+            r#"{"preprocessModules":[{"name":"alpha","priority":100},{"name":"bravo","priority":50},{"name":"charlie","priority":10}],"inprocessModules":[{"name":"chain","priority":100}]}"#,
+        );
+        let new = move_module_by_direction(Some(&path), "bravo", "preprocess", StageDirection::Later).unwrap();
+        assert_eq!(new.as_deref(), Some("preprocess"));
+        let root: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(names(&root["preprocessModules"]), vec!["alpha", "charlie", "bravo"]);
+        assert_eq!(root["preprocessModules"][2]["priority"], 50);
+
+        let new = move_module_by_direction(Some(&path), "charlie", "preprocess", StageDirection::Earlier).unwrap();
+        assert_eq!(new.as_deref(), Some("preprocess"));
+        let root: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(names(&root["preprocessModules"]), vec!["charlie", "alpha", "bravo"]);
+        assert_eq!(names(&root["inprocessModules"]), vec!["chain"]);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn postprocess_modules_reorder_within_the_stage_list() {
+        let (tmp, path) = scratch_config(
+            "post-reorder",
+            r#"{"postprocessModules":[{"name":"alpha","priority":100},{"name":"bravo","priority":50},{"name":"charlie","priority":10}],"inprocessModules":[{"name":"chain","priority":100}]}"#,
+        );
+        let new = move_module_by_direction(Some(&path), "bravo", "postprocess", StageDirection::Earlier).unwrap();
+        assert_eq!(new.as_deref(), Some("postprocess"));
+        let root: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(names(&root["postprocessModules"]), vec!["bravo", "alpha", "charlie"]);
+        assert_eq!(root["postprocessModules"][0]["priority"], 50);
+
+        let new = move_module_by_direction(Some(&path), "bravo", "postprocess", StageDirection::Later).unwrap();
+        assert_eq!(new.as_deref(), Some("postprocess"));
+        let root: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(names(&root["postprocessModules"]), vec!["alpha", "bravo", "charlie"]);
+        assert_eq!(names(&root["inprocessModules"]), vec!["chain"]);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn input_adapters_reorder_within_the_inputs_list() {
+        let (tmp, path) = scratch_config(
+            "input-reorder",
+            r#"{"inputs":[{"name":"alpha","priority":100},{"name":"bravo","priority":50},{"name":"charlie","priority":10}]}"#,
+        );
+        let new = move_module_by_direction(Some(&path), "bravo", "input", StageDirection::Later).unwrap();
+        assert_eq!(new.as_deref(), Some("input"));
+        let root: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(names(&root["inputs"]), vec!["alpha", "charlie", "bravo"]);
+        assert_eq!(root["inputs"][2]["priority"], 50);
+
+        let new = move_module_by_direction(Some(&path), "bravo", "input", StageDirection::Earlier).unwrap();
+        assert_eq!(new.as_deref(), Some("input"));
+        let root: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(names(&root["inputs"]), vec!["alpha", "bravo", "charlie"]);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -5152,7 +5267,7 @@ mod tests {
         // re-anchor lands on the wrong row.
         let (tmp, path) = scratch_config(
             "reorder",
-            r#"{"preprocessModules":[{"name":"clip","priority":100}],"inprocessModules":[{"name":"bravo","priority":100},{"name":"alpha","priority":100}],"postprocessModules":[{"name":"zebra","priority":100}]}"#,
+            r#"{"inputs":[{"name":"discord","priority":100}],"preprocessModules":[{"name":"clip","priority":100},{"name":"polling","priority":100}],"inprocessModules":[{"name":"bravo","priority":100},{"name":"alpha","priority":100}],"postprocessModules":[{"name":"zebra","priority":100},{"name":"apple","priority":100}]}"#,
         );
         let mut stats = crate::db::GlobalStats::default();
         let mk = |name: &str, pos: &str| crate::db::ModuleStatus {
@@ -5165,6 +5280,7 @@ mod tests {
             config_complete: false,
             alive: false,
             avg_ms: None,
+            ping_ms: None,
             ram_bytes: None,
             autostart: false,
             profiles: Vec::new(),
@@ -5193,18 +5309,23 @@ mod tests {
             mk("bravo", "inprocess"),
             mk("zebra", "postprocess"),
             mk("clip", "preprocess"),
+            mk("apple", "postprocess"),
+            mk("polling", "preprocess"),
+            mk("discord", "input"),
+            mk("zzz-unknown", "unknown"),
         ];
         reorder_module_entries_at(Some(&path), &mut stats);
         let names: Vec<&str> = stats.module_entries.iter().map(|m| m.name.as_str()).collect();
         assert_eq!(
             names,
-            vec!["bravo", "alpha", "clip", "zebra"],
-            "in-process must follow the config chain order (bravo before alpha), others alphabetical"
+            vec!["discord", "clip", "polling", "bravo", "alpha", "zebra", "apple", "zzz-unknown"],
+            "every stage must follow config list order; unknowns fall back alphabetically"
         );
         let pos = |n: &str| stats.module_entries.iter().find(|m| m.name == n).unwrap().position.as_str();
         assert_eq!(pos("bravo"), "inprocess");
         assert_eq!(pos("clip"), "preprocess");
         assert_eq!(pos("zebra"), "postprocess");
+        assert_eq!(pos("discord"), "input");
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

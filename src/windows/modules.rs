@@ -194,7 +194,7 @@ pub fn grouped_rows(stats: &GlobalStats) -> Vec<GroupedRow> {
         kind: EntryKind::Engine,
     });
     for group in PIPELINE_GROUPS {
-        let mut members: Vec<usize> = stats
+        let members: Vec<usize> = stats
             .module_entries
             .iter()
             .enumerate()
@@ -208,21 +208,10 @@ pub fn grouped_rows(stats: &GlobalStats) -> Vec<GroupedRow> {
             })
             .map(|(i, _)| i)
             .collect();
-        // Modules are listed ALPHABETICALLY by name within their stage, so the
-        // list is stable and scannable regardless of the order the engine
-        // reported them in. This is done HERE, where the groups are built, so
-        // the render AND `self.selected` index the same order (a sort at render
-        // time only would leave the selection pointing at the wrong row).
-        // Case-insensitive, with a case-sensitive tiebreak so two names that
-        // differ only in case still have a deterministic order; the sort is
-        // stable, so everything else keeps the engine's order.
-        members.sort_by(|a, b| {
-            let na = &stats.module_entries[*a].name;
-            let nb = &stats.module_entries[*b].name;
-            na.to_ascii_lowercase()
-                .cmp(&nb.to_ascii_lowercase())
-                .then_with(|| na.cmp(nb))
-        });
+        // Keep the engine's module_list order: it carries config chain order
+        // for in-process and config list order for the other stages. The
+        // groups are built HERE so render and `self.selected` index the same
+        // order.
         // [CONTROL] only appears when control surfaces exist; unlike the
         // pipeline stages, an empty control group adds no header.
         if group == Group::Control && members.is_empty() {
@@ -310,6 +299,15 @@ fn format_ms(avg_ms: Option<f32>) -> String {
         None => String::new(),
         Some(v) if v < 1.0 => "<1ms".to_string(),
         Some(v) => format!("{v:.1}ms"),
+    }
+}
+
+/// Format engine-reported round-trip latency for the PING column. Unknown,
+/// zero, or offline modules read as `-`; a positive value reads as `<n>ms`.
+fn format_ping(ping_ms: Option<u32>) -> String {
+    match ping_ms {
+        Some(v) if v > 0 => format!("{v}ms"),
+        _ => "-".to_string(),
     }
 }
 
@@ -583,6 +581,7 @@ fn natural_column_widths(
         grow(Column::Time, &ms);
         let contact = format_last_contact(stats.last_tick_ms, stats.last_seen_for(&module.name));
         grow(Column::LastContact, &contact);
+        grow(Column::Ping, &format_ping(module.ping_ms));
         grow(Column::Ram, &format_ram(module.ram_bytes));
     }
 
@@ -4826,7 +4825,7 @@ impl ModulesWindow {
         self.open_module_config_editor_at(label, install_dir, crate::paths::module_data_dir(label));
     }
 
-    fn open_module_config_editor_at(&mut self, label: &str, install_dir: &Path, data_dir: PathBuf) {
+    pub(crate) fn open_module_config_editor_at(&mut self, label: &str, install_dir: &Path, data_dir: PathBuf) {
         let _ = std::fs::create_dir_all(&data_dir);
         let env_read = crate::paths::resolve_module_file_for(&data_dir, install_dir, ".env");
         let json_read = crate::paths::resolve_module_file_for(&data_dir, install_dir, "config.json");
@@ -5355,6 +5354,13 @@ impl Window for ModulesWindow {
                                     row_style.fg(if is_selected { Color::Black } else { ms_color(Some(total_ms)) }),
                                 ));
                             }
+                            if columns.is_visible(&Column::Ping) {
+                                cells.push((
+                                    columns.x(&Column::Ping),
+                                    columns.cell(&Column::Ping, "-"),
+                                    row_style.fg(if is_selected { Color::Black } else { Color::DarkGray }),
+                                ));
+                            }
                             if columns.is_visible(&Column::Ram) {
                                 cells.push((
                                     columns.x(&Column::Ram),
@@ -5596,6 +5602,14 @@ impl Window for ModulesWindow {
                                             stats.last_tick_ms,
                                             stats.last_seen_for(&module.name),
                                         ),
+                                        row_style.fg(if is_selected {
+                                            Color::Black
+                                        } else {
+                                            Color::DarkGray
+                                        }),
+                                    ),
+                                    Column::Ping => (
+                                        format_ping(module.ping_ms),
                                         row_style.fg(if is_selected {
                                             Color::Black
                                         } else {
@@ -6035,6 +6049,7 @@ impl Window for ModulesWindow {
         ModulesWindow::open_module_config_editor(self, label, install_dir);
     }
 
+
     fn config_editor_target(&self, stats: &GlobalStats) -> Option<(crate::app::ConfigTarget, String, PathBuf)> {
         // Only the engine is answerable from in here: its files are its own and
         // no plugin list contains it, so `Action::EditConfig` would otherwise
@@ -6054,6 +6069,10 @@ impl Window for ModulesWindow {
 
     fn in_editor(&self) -> bool {
         self.editing.is_some()
+    }
+
+    fn editing_dir(&self) -> Option<&Path> {
+        self.editing.as_ref().map(|e| e.dir.as_path())
     }
 
     fn in_browser(&self) -> bool {
@@ -7201,6 +7220,7 @@ mod tests {
             config_complete: true,
             alive: true,
             avg_ms: None,
+            ping_ms: None,
             ram_bytes: None,
             autostart: false,
             profiles: Vec::new(),
@@ -7653,7 +7673,8 @@ SECRET=s3
         let stats = stats_with_modules(2);
         let screen = render(&mut w, &stats, 120, 30);
         for label in [
-            "MODULE", "STATUS", "TIME", "RAM", "ROLE", "RANK", "COST", "SEMVER", "GIT",
+            "MODULE", "STATUS", "TIME", "CONTACT", "PING", "RAM", "ROLE", "RANK", "COST",
+            "SEMVER", "GIT",
         ] {
             assert!(screen.contains(label), "missing column header {label:?}:\n{screen}");
         }
@@ -7707,6 +7728,90 @@ SECRET=s3
         };
         assert!(cell_at(&Column::Semver).trim().is_empty(), "{row:?}");
         assert!(cell_at(&Column::Git).trim().is_empty(), "{row:?}");
+    }
+
+    #[test]
+    fn format_ping_shows_ms_for_positive_values_and_dash_otherwise() {
+        assert_eq!(super::format_ping(Some(42)), "42ms");
+        assert_eq!(super::format_ping(Some(1)), "1ms");
+        assert_eq!(super::format_ping(Some(0)), "-");
+        assert_eq!(super::format_ping(None), "-");
+    }
+
+    #[test]
+    fn ping_column_sits_right_of_contact_and_renders_ms_or_dash() {
+        let mut stats = stats_with(&[("remote", "preprocess"), ("offline", "preprocess")]);
+        stats.engine_status = "connected".to_string();
+        stats.module_entries[0].ping_ms = Some(42);
+        stats.module_entries[1].ping_ms = None;
+        let width = 140u16;
+        let screen = render(&mut ModulesWindow::new(), &stats, width, 40);
+        let layout = layout_with_prompts(&stats, &[], width);
+
+        assert!(
+            layout.x(&Column::Ping) > layout.x(&Column::LastContact),
+            "PING must sit immediately right of CONTACT"
+        );
+        assert_eq!(
+            layout.x(&Column::Ping),
+            layout.x(&Column::LastContact) + layout.width(&Column::LastContact) + 1,
+            "PING must be adjacent to CONTACT"
+        );
+
+        let cell = |name: &str| -> String {
+            let row = screen
+                .lines()
+                .find(|l| l.contains(name))
+                .unwrap_or_else(|| panic!("row for {name:?} missing:\n{screen}"));
+            row.chars()
+                .skip(1 + layout.x(&Column::Ping))
+                .take(layout.width(&Column::Ping))
+                .collect()
+        };
+        assert_eq!(cell("remote").trim(), "42ms");
+        assert_eq!(cell("offline").trim(), "-");
+        assert_eq!(cell("cockatiel-engine").trim(), "-");
+
+        // The header row carries PING above the values.
+        let header = screen
+            .lines()
+            .find(|l| l.contains("MODULE") && l.contains("PING"))
+            .unwrap_or_else(|| panic!("header missing PING:\n{screen}"));
+        assert!(header.contains("CONTACT") && header.find("CONTACT") < header.find("PING"));
+    }
+
+    #[test]
+    fn ping_column_participates_in_collapse_resize_and_mouse_hit_testing() {
+        let stats = stats_with(&[("m0", "preprocess")]);
+        let width = 140u16;
+        let mut w = ModulesWindow::new();
+        let _ = render(&mut w, &stats, width, 40);
+        let layout = layout_with_prompts(&stats, &[], width);
+        let header = w.header_rect.expect("rendered header rect");
+        let x = header.x + layout.x(&Column::Ping) as u16;
+        assert_eq!(
+            w.column_at(x),
+            Some(Column::Ping),
+            "mouse hit test must find PING at its rendered offset"
+        );
+
+        let before = w.last_columns.as_ref().unwrap().width(&Column::Ping);
+        w.resize_column(Column::Ping, true);
+        assert_eq!(w.column_widths.get(&Column::Ping), Some(&(before + 1)));
+
+        w.toggle_collapse(Column::Ping);
+        let screen = render(&mut w, &stats, width, 40);
+        let header_line = screen
+            .lines()
+            .find(|l| l.contains("MODULE"))
+            .expect("column header line")
+            .to_string();
+        let collapsed: String = header_line
+            .chars()
+            .skip(1 + w.last_columns.as_ref().unwrap().x(&Column::Ping))
+            .take(2)
+            .collect();
+        assert_eq!(collapsed, "P*", "collapsed PING header: {header_line:?}");
     }
 
     #[test]
@@ -9594,11 +9699,11 @@ mod engine_row_tests {
         );
     }
 
-    /// Modules are listed alphabetically (case-insensitively) within their
-    /// stage group, and the selection indexes the SAME sorted order — so the
-    /// highlighted row always names the module the action fires on.
+    /// Modules keep the engine's `module_list` order within each stage group,
+    /// and the selection indexes that same order — so the highlighted row
+    /// always names the module the action fires on.
     #[test]
-    fn grouped_rows_sorts_modules_alphabetically_within_each_group() {
+    fn grouped_rows_preserves_engine_order_within_each_group() {
         // Deliberately unsorted input, with a case difference to prove the
         // comparison is case-insensitive.
         let stats = stats_with(&[
@@ -9636,22 +9741,22 @@ mod engine_row_tests {
 
         assert_eq!(
             names_in(Group::PreProcess),
-            vec!["alpha", "bravo", "Mike", "Zebra"],
-            "pre-process modules must be alphabetical, case-insensitively"
+            vec!["Zebra", "alpha", "Mike", "bravo"],
+            "pre-process modules must preserve engine order, not re-sort alphabetically"
         );
         assert_eq!(
             names_in(Group::InProcess),
-            vec!["charlie", "delta"],
-            "each group sorts independently"
+            vec!["delta", "charlie"],
+            "each group preserves the engine's relative order"
         );
 
-        // The selection indexes the same order: the first module row in a group
-        // resolves to the alphabetically-first module.
+        // The selection indexes the same engine order: the first module row in
+        // a group resolves to the first engine-reported module.
         let first_pre = rows
             .iter()
             .find(|r| r.group == Group::PreProcess && matches!(r.kind, EntryKind::Module(_)))
             .and_then(|r| r.module_name(&stats));
-        assert_eq!(first_pre.as_deref(), Some("alpha"));
+        assert_eq!(first_pre.as_deref(), Some("Zebra"));
     }
 
     #[test]
@@ -10547,8 +10652,8 @@ mod engine_row_tests {
         }];
         w.handle_key(right(), &mut stats);
         assert_eq!(w.column_selected, Some(Column::Module));
-        // Module -> Status -> Time -> LastContact -> RAM.
-        for _ in 0..4 {
+        // Module -> Status -> Time -> LastContact -> Ping -> RAM.
+        for _ in 0..5 {
             w.handle_key(right(), &mut stats);
         }
         assert_eq!(w.column_selected, Some(Column::Ram));

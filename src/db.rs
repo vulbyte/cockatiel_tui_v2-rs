@@ -27,6 +27,9 @@ pub struct ModuleStatus {
     /// Rolling average processing time (ms) for the module's last 8 messages,
     /// reported by the engine. `None` until it has completed a message.
     pub avg_ms: Option<f32>,
+    /// Engine-reported round-trip latency (ms) for this module. `None` when
+    /// missing, zero, or the module is offline/unknown.
+    pub ping_ms: Option<u32>,
     /// Approximate resident memory of this TUI-managed module's process group,
     /// sampled from `ps`. `None` for external/untracked modules and before the
     /// first sample lands.
@@ -1567,6 +1570,11 @@ pub fn update_stats_from_query(stats: &mut GlobalStats, query_id: &str, result: 
                         let config_complete = row.get("config_complete").and_then(|v| v.as_bool()).unwrap_or(false);
                         let alive = row.get("alive").and_then(|v| v.as_bool()).unwrap_or(true);
                         let avg_ms = row.get("avg_ms").and_then(|v| v.as_f64()).map(|f| f as f32);
+                        let ping_ms = row
+                            .get("ping_ms")
+                            .and_then(|v| v.as_u64())
+                            .filter(|v| *v > 0)
+                            .map(|v| v.min(u32::MAX as u64) as u32);
                         let ram_bytes = row.get("ram_bytes").and_then(|v| v.as_u64());
                         let autostart = row.get("autostart").and_then(|v| v.as_bool()).unwrap_or(false);
                         let profiles = row
@@ -1642,6 +1650,7 @@ pub fn update_stats_from_query(stats: &mut GlobalStats, query_id: &str, result: 
                             config_complete,
                             alive,
                             avg_ms,
+                            ping_ms,
                             ram_bytes,
                             autostart,
                             profiles,
@@ -2792,6 +2801,7 @@ mod tests {
                 config_complete: true,
                 alive: true,
                 avg_ms: None,
+                ping_ms: None,
                 ram_bytes: None,
                 autostart: false,
                 profiles: Vec::new(),
@@ -3010,6 +3020,28 @@ mod tests {
         assert_eq!(stats.module_entries[0].ram_bytes, Some(536_870_912));
         assert_eq!(stats.module_entries[1].ram_bytes, None);
         assert_eq!(stats.module_entries[2].ram_bytes, None);
+    }
+
+    #[test]
+    fn module_list_reads_the_reported_ping_ms() {
+        let mut stats = GlobalStats::default();
+        let envelope = serde_json::json!([
+            {"name": "local", "ping_ms": 42},
+            {"name": "remote", "ping_ms": 1234u64},
+            {"name": "zero", "ping_ms": 0},
+            {"name": "null-ping", "ping_ms": null},
+            {"name": "legacy"}
+        ]);
+        update_stats_from_query(
+            &mut stats,
+            "module_list",
+            &userdb_result("module_list", true, "", &envelope),
+        );
+        assert_eq!(stats.module_entries[0].ping_ms, Some(42));
+        assert_eq!(stats.module_entries[1].ping_ms, Some(1234));
+        assert_eq!(stats.module_entries[2].ping_ms, None, "zero means unknown");
+        assert_eq!(stats.module_entries[3].ping_ms, None);
+        assert_eq!(stats.module_entries[4].ping_ms, None, "missing field is unknown");
     }
 
     #[test]
