@@ -110,7 +110,10 @@ pub fn engine_dir() -> PathBuf {
 }
 
 pub fn engine_config_path() -> PathBuf {
-    engine_dir().join("config.json")
+    // Respect dev mode: the engine reads/writes dev-config.json when
+    // COCKATIEL_DEV is set, so TUI-side reads (module ordering/stage moves)
+    // must target the same file or moves silently hit the wrong config.
+    cockatiel_client::devcfg::resolve(engine_dir().join("config.json"))
 }
 
 /// The TUI's own `config.json` key: launch the engine at startup?
