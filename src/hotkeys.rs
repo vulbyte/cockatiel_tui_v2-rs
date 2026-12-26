@@ -20,7 +20,7 @@ pub enum Action {
     StartModule(String),
     StopModule(String),
     DeleteModule(String),
-    /// The `A` key: open the autostart CONFIRMATION dialog for the selected
+    /// The `S` key: open the autostart CONFIRMATION dialog for the selected
     /// module (the dialog resolves to [`Action::SetAutostart`]).
     ToggleAutostart(String),
     /// Write the module's autostart flag to `value`. Produced by the autostart
@@ -852,11 +852,11 @@ pub fn default_hotkeys() -> HotkeyConfig {
     // live-only modules can be exercised without an actual stream. `o` is bound
     // nowhere else (Ctrl+o opens a prompt link, but bare `o` is free).
     global.insert(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::empty()), Action::ToggleStreamLive);
-    // Shift+W pops out the FOCUSED pane from anywhere, so every view (not just
-    // log/chart/modules/logo) gets the same keyboard path the header [W] uses.
-    insert_shifted(&mut global, 'W', Action::PopOut(String::new()));
-    // Shift+N opens the add-module/window browser from any window.
-    insert_shifted(&mut global, 'N', Action::OpenModuleBrowser);
+    // Shift+N pops out the FOCUSED pane from anywhere, so every view (not just
+    // log/chart/modules/logo) gets the same keyboard path the header [N] uses.
+    insert_shifted(&mut global, 'N', Action::PopOut(String::new()));
+    // Shift+A opens the add-module/window browser from any window.
+    insert_shifted(&mut global, 'A', Action::OpenModuleBrowser);
     // `U` opens the user database's own config editor (its rank decay / score
     // divisor). Global, like the pause toggle, so it works from any window; `U`
     // is free (not bound elsewhere) and reads as "User DB".
@@ -873,14 +873,15 @@ pub fn default_hotkeys() -> HotkeyConfig {
     // free for navigation, so they must never trigger a module action.
     let mut module_actions = HashMap::new();
     // Every module action is Shift+<letter> so lowercase letters stay free for
-    // navigation. Start is Shift+Space (freeing Shift+S), stop is `X`.
+    // navigation. Start is Shift+Space, stop is `X`.
     module_actions.insert(
         KeyEvent::new(KeyCode::Char(' '), KeyModifiers::SHIFT),
         Action::StartModule(String::new()),
     );
     insert_shifted(&mut module_actions, 'X', Action::StopModule(String::new()));
     insert_shifted(&mut module_actions, 'D', Action::DeleteModule(String::new()));
-    insert_shifted(&mut module_actions, 'A', Action::ToggleAutostart(String::new()));
+    // `S` toggles autostart now that start moved to Shift+Space.
+    insert_shifted(&mut module_actions, 'S', Action::ToggleAutostart(String::new()));
     // Column manipulation: works at any scroll position. Left/Right (or
     // h/l/a/d) select a column, Shift+Left/Right resize it, Shift+H collapses
     // it. These are window-internal (the modules window's `handle_key` does
@@ -903,13 +904,13 @@ pub fn default_hotkeys() -> HotkeyConfig {
     insert_shifted(&mut module_actions, 'G', Action::EditModuleAuthority(String::new()));
     insert_shifted(&mut module_actions, 'Y', Action::DuplicateModule(String::new()));
     insert_shifted(&mut module_actions, 'B', Action::ClearModuleConfig(String::new()));
-    // Credentials moved off `C` (now cost) to `K`.
-    insert_shifted(&mut module_actions, 'K', Action::EditCredentials(String::new()));
+    // Credentials moved off `C` (now cost) and `K` (stage move up) to `I`.
+    insert_shifted(&mut module_actions, 'I', Action::EditCredentials(String::new()));
     // `E` opens the config editor; lowercase `e` is deliberately no longer
     // bound (it is not a navigation key either, it is simply free).
     insert_shifted(&mut module_actions, 'E', Action::EditConfig(String::new()));
-    // `W` pops the window out. Moved off lowercase `w`, which now scrolls up.
-    insert_shifted(&mut module_actions, 'W', Action::PopOut(String::new()));
+    // `N` pops the window out ("new window" = pop out). Moved off `W`.
+    insert_shifted(&mut module_actions, 'N', Action::PopOut(String::new()));
     // Ctrl+R restarts the engine, `Z` removes it from the TUI. Detach moved
     // from `X` to `Z` so `X` can be stop; `Z` sits next to `X` on the bottom
     // row, and a mis-hit between the two is refused on the engine row with a
@@ -924,8 +925,8 @@ pub fn default_hotkeys() -> HotkeyConfig {
     // `O` opens the users panel ("open users") so `U` stays the global
     // user-db config editor.
     insert_shifted(&mut module_actions, 'O', Action::OpenUsers);
-    // `N` opens the add-module folder browser ("new module").
-    insert_shifted(&mut module_actions, 'N', Action::OpenModuleBrowser);
+    // `A` opens the add-module folder browser ("add module").
+    insert_shifted(&mut module_actions, 'A', Action::OpenModuleBrowser);
     // `P` opens the module profiles manager. Shift+P is free in the modules
     // map and global map; it reads as "profiles".
     insert_shifted(&mut module_actions, 'P', Action::OpenProfiles);
@@ -947,9 +948,9 @@ pub fn default_hotkeys() -> HotkeyConfig {
     chart_actions.insert(KeyEvent::new(KeyCode::Char('-'), KeyModifiers::empty()), Action::ZoomOut);
     chart_actions.insert(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()), Action::TogglePlatform);
     chart_actions.insert(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::empty()), Action::TogglePlatform);
-    // `W` pops the chart out. Both modifier forms, as with the modules window.
-    chart_actions.insert(KeyEvent::new(KeyCode::Char('W'), KeyModifiers::empty()), Action::PopOut("chart".to_string()));
-    chart_actions.insert(KeyEvent::new(KeyCode::Char('W'), KeyModifiers::SHIFT), Action::PopOut("chart".to_string()));
+    // `N` pops the chart out. Both modifier forms, as with the modules window.
+    chart_actions.insert(KeyEvent::new(KeyCode::Char('N'), KeyModifiers::empty()), Action::PopOut("chart".to_string()));
+    chart_actions.insert(KeyEvent::new(KeyCode::Char('N'), KeyModifiers::SHIFT), Action::PopOut("chart".to_string()));
 
     let mut window_actions = HashMap::new();
     window_actions.insert("modules".to_string(), module_actions);
@@ -1134,13 +1135,16 @@ mod tests {
             cfg.window_action("modules", &shift_space),
             Some(Action::StartModule(_))
         ));
-        // Shift+S is free now that start moved to Shift+Space.
+        // Shift+S toggles autostart now that start moved to Shift+Space.
         for s in [
             KeyEvent::new(KeyCode::Char('s'), KeyModifiers::SHIFT),
             KeyEvent::new(KeyCode::Char('S'), KeyModifiers::empty()),
             KeyEvent::new(KeyCode::Char('S'), KeyModifiers::SHIFT),
         ] {
-            assert_eq!(cfg.window_action("modules", &s), None);
+            assert!(matches!(
+                cfg.window_action("modules", &s),
+                Some(Action::ToggleAutostart(_))
+            ));
         }
         let upper_shift_x = KeyEvent::new(KeyCode::Char('X'), KeyModifiers::SHIFT);
         assert!(matches!(
@@ -1167,7 +1171,7 @@ mod tests {
                 ch
             );
         }
-        // Shift+Space starts; Shift+S is free.
+        // Shift+Space starts; Shift+S toggles autostart.
         assert!(matches!(
             cfg.window_action(
                 "modules",
@@ -1175,35 +1179,28 @@ mod tests {
             ),
             Some(Action::StartModule(_))
         ));
+        for s in [
+            KeyEvent::new(KeyCode::Char('S'), KeyModifiers::SHIFT),
+            KeyEvent::new(KeyCode::Char('S'), KeyModifiers::empty()),
+            KeyEvent::new(KeyCode::Char('s'), KeyModifiers::SHIFT),
+        ] {
+            assert!(matches!(
+                cfg.window_action("modules", &s),
+                Some(Action::ToggleAutostart(_))
+            ));
+        }
+        // Raw uppercase Shift+N pops out; lowercase w/Shift+W do not.
         assert_eq!(
-            cfg.window_action(
-                "modules",
-                &KeyEvent::new(KeyCode::Char('S'), KeyModifiers::SHIFT)
-            ),
-            None
+            cfg.global_action(&KeyEvent::new(KeyCode::Char('N'), KeyModifiers::empty())),
+            Some(&Action::PopOut(String::new()))
         );
         assert_eq!(
-            cfg.window_action(
-                "modules",
-                &KeyEvent::new(KeyCode::Char('S'), KeyModifiers::empty())
-            ),
-            None
-        );
-        assert_eq!(
-            cfg.window_action(
-                "modules",
-                &KeyEvent::new(KeyCode::Char('s'), KeyModifiers::SHIFT)
-            ),
-            None
-        );
-        // Raw uppercase Shift+W still pops out; lowercase w navigates.
-        assert_eq!(
-            cfg.global_action(&KeyEvent::new(KeyCode::Char('W'), KeyModifiers::empty())),
+            cfg.global_action(&KeyEvent::new(KeyCode::Char('N'), KeyModifiers::SHIFT)),
             Some(&Action::PopOut(String::new()))
         );
         assert_eq!(
             cfg.global_action(&KeyEvent::new(KeyCode::Char('W'), KeyModifiers::SHIFT)),
-            Some(&Action::PopOut(String::new()))
+            None
         );
     }
 
@@ -1255,20 +1252,29 @@ mod tests {
             modules.get(&KeyEvent::new(KeyCode::Char(' '), KeyModifiers::SHIFT)),
             Some(Action::StartModule(_))
         ));
-        assert!(!modules.contains_key(&KeyEvent::new(KeyCode::Char('S'), KeyModifiers::SHIFT)));
-        assert!(!modules.contains_key(&KeyEvent::new(KeyCode::Char('S'), KeyModifiers::empty())));
         check('D', |a| matches!(a, Action::DeleteModule(_)));
-        check('A', |a| matches!(a, Action::ToggleAutostart(_)));
+        check('S', |a| matches!(a, Action::ToggleAutostart(_)));
         check('L', |a| matches!(a, Action::ToggleLiveOnly(_)));
         check('C', |a| matches!(a, Action::EditModulePrice(_)));
         check('R', |a| matches!(a, Action::EditModuleRank(_)));
         check('G', |a| matches!(a, Action::EditModuleAuthority(_)));
-        check('K', |a| matches!(a, Action::EditCredentials(_)));
+        check('I', |a| matches!(a, Action::EditCredentials(_)));
         check('E', |a| matches!(a, Action::EditConfig(_)));
-        check('W', |a| matches!(a, Action::PopOut(_)));
+        check('N', |a| matches!(a, Action::PopOut(_)));
         check('V', |a| matches!(a, Action::RunTests));
-        check('N', |a| matches!(a, Action::OpenModuleBrowser));
+        check('A', |a| matches!(a, Action::OpenModuleBrowser));
         check('O', |a| matches!(a, Action::OpenUsers));
+        // `K` and `W` are no longer module actions (K reaches stage move up,
+        // W reaches column scroll/navigation).
+        for ch in ['K', 'W'] {
+            for mods in [KeyModifiers::SHIFT, KeyModifiers::empty()] {
+                assert!(
+                    !modules.contains_key(&KeyEvent::new(KeyCode::Char(ch), mods)),
+                    "'{}' must stay free in the modules map",
+                    ch
+                );
+            }
+        }
         check('P', |a| matches!(a, Action::OpenProfiles));
         check('Z', |a| matches!(a, Action::RemoveEngine));
         // Ctrl+R restarts the engine (moved off plain R, now EditModuleRank).
@@ -1306,10 +1312,18 @@ mod tests {
         ));
         assert!(matches!(
             d.get(&KeyEvent::new(KeyCode::Char('N'), KeyModifiers::SHIFT)),
+            Some(Action::PopOut(_))
+        ));
+        assert!(matches!(
+            d.get(&KeyEvent::new(KeyCode::Char('A'), KeyModifiers::SHIFT)),
             Some(Action::OpenModuleBrowser)
         ));
         assert!(matches!(
             defaults.global.get(&KeyEvent::new(KeyCode::Char('N'), KeyModifiers::SHIFT)),
+            Some(Action::PopOut(_))
+        ));
+        assert!(matches!(
+            defaults.global.get(&KeyEvent::new(KeyCode::Char('A'), KeyModifiers::SHIFT)),
             Some(Action::OpenModuleBrowser)
         ));
         assert!(matches!(
@@ -1346,17 +1360,25 @@ mod tests {
     #[test]
     fn the_shifted_keys_collide_with_nothing() {
         let cfg = keymap();
-        for ch in ['E', 'R', 'X', 'Z', 'V', 'O', 'P', 'S', 'D', 'A', 'L', 'C', 'G', 'K', 'W'] {
+        let modules = cfg.window_actions.get("modules").expect("modules map");
+        for ch in ['E', 'R', 'X', 'Z', 'V', 'O', 'P', 'S', 'D', 'A', 'L', 'C', 'G', 'I', 'N', 'Y', 'B'] {
             for mods in [KeyModifiers::SHIFT, KeyModifiers::empty()] {
                 let k = KeyEvent::new(KeyCode::Char(ch), mods);
-                // `W` pops out globally; `N` opens the module browser globally.
-                if ch != 'W' {
-                    assert_eq!(cfg.global.get(&k), None, "'{}' is bound globally", ch);
+                // Global Shift+N (pop out) and Shift+A (new module) mirror the
+                // same module bindings; every other shifted module key is
+                // absent from the global map.
+                if let Some(global_action) = cfg.global.get(&k) {
+                    assert_eq!(
+                        Some(global_action),
+                        modules.get(&k),
+                        "'{}' is bound globally to a different action",
+                        ch
+                    );
                 }
                 assert_eq!(cfg.editor_actions.get(&k), None, "'{}' is bound in the editor", ch);
                 for (window, map) in &cfg.window_actions {
-                    // `W` is intentionally the chart's pop-out as well.
-                    let intentional = ch == 'W' && window == "chart";
+                    // `N` is intentionally the chart's pop-out as well.
+                    let intentional = ch == 'N' && window == "chart";
                     if window != "modules" && !intentional {
                         assert!(
                             !map.contains_key(&k),
@@ -1369,8 +1391,23 @@ mod tests {
                 }
             }
         }
+        // `K` and `W` are no longer popped out or credentials anywhere.
+        for ch in ['K', 'W'] {
+            for mods in [KeyModifiers::SHIFT, KeyModifiers::empty()] {
+                let k = KeyEvent::new(KeyCode::Char(ch), mods);
+                assert_eq!(cfg.global.get(&k), None, "'{}' must not be global", ch);
+                for (window, map) in &cfg.window_actions {
+                    assert!(
+                        !map.contains_key(&k),
+                        "'{}' must not be bound in the {} section: {:?}",
+                        ch,
+                        window,
+                        map.get(&k)
+                    );
+                }
+            }
+        }
         // Lowercase WASD is navigation, not a module action.
-        let modules = cfg.window_actions.get("modules").expect("modules map");
         for ch in ['w', 'a', 's', 'd'] {
             let k = KeyEvent::new(KeyCode::Char(ch), KeyModifiers::empty());
             assert_eq!(modules.get(&k), None, "lowercase '{}' must not be a module action", ch);
@@ -1388,7 +1425,10 @@ mod tests {
         assert!(matches!(modules.get(&KeyEvent::new(KeyCode::Char('X'), KeyModifiers::SHIFT)), Some(Action::StopModule(_))), "X");
         assert!(matches!(modules.get(&KeyEvent::new(KeyCode::Char('B'), KeyModifiers::SHIFT)), Some(Action::ClearModuleConfig(_))), "B");
         assert!(matches!(modules.get(&KeyEvent::new(KeyCode::Char('V'), KeyModifiers::SHIFT)), Some(Action::RunTests)), "V");
-        assert!(matches!(modules.get(&KeyEvent::new(KeyCode::Char('N'), KeyModifiers::SHIFT)), Some(Action::OpenModuleBrowser)), "N");
+        assert!(matches!(modules.get(&KeyEvent::new(KeyCode::Char('N'), KeyModifiers::SHIFT)), Some(Action::PopOut(_))), "N");
+        assert!(matches!(modules.get(&KeyEvent::new(KeyCode::Char('A'), KeyModifiers::SHIFT)), Some(Action::OpenModuleBrowser)), "A");
+        assert!(matches!(modules.get(&KeyEvent::new(KeyCode::Char('S'), KeyModifiers::SHIFT)), Some(Action::ToggleAutostart(_))), "S");
+        assert!(matches!(modules.get(&KeyEvent::new(KeyCode::Char('I'), KeyModifiers::SHIFT)), Some(Action::EditCredentials(_))), "I");
         assert!(matches!(modules.get(&KeyEvent::new(KeyCode::Char('O'), KeyModifiers::SHIFT)), Some(Action::OpenUsers)), "O");
         assert!(matches!(modules.get(&KeyEvent::new(KeyCode::Char('Y'), KeyModifiers::SHIFT)), Some(Action::DuplicateModule(_))), "Y");
         // `p` stays global and `q` still quits.
@@ -1413,37 +1453,93 @@ mod tests {
     }
 
     #[test]
-    fn shift_n_opens_module_browser_globally_and_in_modules() {
+    fn shift_a_opens_module_browser_globally_and_in_modules() {
         let cfg = default_hotkeys();
         for mods in [KeyModifiers::empty(), KeyModifiers::SHIFT] {
-            let n = KeyEvent::new(KeyCode::Char('N'), mods);
-            assert_eq!(cfg.global.get(&n), Some(&Action::OpenModuleBrowser));
+            let a = KeyEvent::new(KeyCode::Char('A'), mods);
+            assert_eq!(cfg.global.get(&a), Some(&Action::OpenModuleBrowser));
             assert_eq!(
-                cfg.window_actions.get("modules").and_then(|m| m.get(&n)),
+                cfg.window_actions.get("modules").and_then(|m| m.get(&a)),
                 Some(&Action::OpenModuleBrowser)
             );
-            assert_eq!(cfg.global_action(&n), Some(&Action::OpenModuleBrowser));
+            assert_eq!(cfg.global_action(&a), Some(&Action::OpenModuleBrowser));
         }
-        // Lowercase n stays free.
-        let lower = KeyEvent::new(KeyCode::Char('n'), KeyModifiers::empty());
+        // Lowercase a stays free.
+        let lower = KeyEvent::new(KeyCode::Char('a'), KeyModifiers::empty());
         assert_eq!(cfg.global_action(&lower), None);
         assert_eq!(cfg.window_action("modules", &lower), None);
-        // The file keymap keeps both the global and module N bindings.
+        // The file keymap keeps both the global and module A bindings.
         let file = keymap();
-        let n = KeyEvent::new(KeyCode::Char('N'), KeyModifiers::empty());
-        assert_eq!(file.global_action(&n), Some(&Action::OpenModuleBrowser));
-        assert_eq!(file.window_action("modules", &n), Some(&Action::OpenModuleBrowser));
+        let a = KeyEvent::new(KeyCode::Char('A'), KeyModifiers::empty());
+        assert_eq!(file.global_action(&a), Some(&Action::OpenModuleBrowser));
+        assert_eq!(file.window_action("modules", &a), Some(&Action::OpenModuleBrowser));
     }
 
     #[test]
-    fn global_shift_w_pops_out_the_focused_view() {
+    fn global_shift_n_pops_out_the_focused_view() {
         let cfg = default_hotkeys();
         for mods in [KeyModifiers::empty(), KeyModifiers::SHIFT] {
             assert_eq!(
-                cfg.global.get(&KeyEvent::new(KeyCode::Char('W'), mods)),
+                cfg.global.get(&KeyEvent::new(KeyCode::Char('N'), mods)),
                 Some(&Action::PopOut(String::new())),
-                "W with {mods:?} must pop out the focused pane"
+                "N with {mods:?} must pop out the focused pane"
             );
+            assert_eq!(
+                cfg.window_actions
+                    .get("modules")
+                    .and_then(|m| m.get(&KeyEvent::new(KeyCode::Char('N'), mods))),
+                Some(&Action::PopOut(String::new()))
+            );
+            assert_eq!(
+                cfg.window_actions
+                    .get("chart")
+                    .and_then(|m| m.get(&KeyEvent::new(KeyCode::Char('N'), mods))),
+                Some(&Action::PopOut("chart".to_string()))
+            );
+        }
+        // No W binding pops out anymore.
+        for mods in [KeyModifiers::empty(), KeyModifiers::SHIFT] {
+            let w = KeyEvent::new(KeyCode::Char('W'), mods);
+            assert_eq!(cfg.global.get(&w), None, "W is no longer global popout");
+            assert_eq!(cfg.window_action("modules", &w), None);
+            assert_eq!(cfg.window_action("chart", &w), None);
+        }
+    }
+
+    #[test]
+    fn required_shifted_bindings_and_no_popout_on_nav_keys() {
+        let cfg = keymap();
+        let modules = cfg.window_actions.get("modules").expect("modules map");
+        // Shift+Space start.
+        assert!(matches!(
+            modules.get(&KeyEvent::new(KeyCode::Char(' '), KeyModifiers::SHIFT)),
+            Some(Action::StartModule(_))
+        ));
+        // Shift+K/I/J are not credentials/popout and not intercepted globally.
+        for ch in ['K', 'J', 'I'] {
+            let k = KeyEvent::new(KeyCode::Char(ch), KeyModifiers::SHIFT);
+            assert_eq!(cfg.global.get(&k), None, "{} must reach the window", ch);
+            assert_eq!(cfg.editor_actions.get(&k), None, "{} must reach the window", ch);
+        }
+        assert_eq!(
+            modules.get(&KeyEvent::new(KeyCode::Char('K'), KeyModifiers::SHIFT)),
+            None,
+            "Shift+K must reach the modules window for stage move up"
+        );
+        assert_eq!(
+            modules.get(&KeyEvent::new(KeyCode::Char('J'), KeyModifiers::SHIFT)),
+            None,
+            "Shift+J must reach the modules window for stage move down"
+        );
+        assert!(matches!(
+            modules.get(&KeyEvent::new(KeyCode::Char('I'), KeyModifiers::SHIFT)),
+            Some(Action::EditCredentials(_))
+        ));
+        // Shift+Up/Down arrows must not be popout.
+        for code in [KeyCode::Up, KeyCode::Down] {
+            let k = KeyEvent::new(code, KeyModifiers::SHIFT);
+            assert_eq!(cfg.global_action(&k), None, "Shift+arrow is not global");
+            assert_eq!(cfg.window_action("modules", &k), None, "Shift+arrow reaches window");
         }
     }
 

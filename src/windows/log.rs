@@ -102,7 +102,7 @@ impl Window for LogWindow {
                 self.view.scroll = self.view.scroll.saturating_sub(10);
                 Some(Action::Noop)
             }
-            crossterm::event::KeyCode::Char('W') => Some(Action::PopOut("log".to_string())),
+            crossterm::event::KeyCode::Char('N') => Some(Action::PopOut("log".to_string())),
             _ => None,
         }
     }

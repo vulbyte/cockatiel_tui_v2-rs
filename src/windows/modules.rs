@@ -687,12 +687,15 @@ fn engine_total_ms(stats: &GlobalStats) -> f32 {
 }
 
 /// Colour for a module's NAME cell: selection stays black-on-cyan, otherwise
-/// the module's hex `color` when valid, falling back to white.
-fn module_name_color(color: &str, is_selected: bool) -> Color {
+/// local modules stay white (white = running locally) and only remote module
+/// aliases use the node's quaternion hex `color`.
+fn module_name_color(color: &str, is_selected: bool, is_remote: bool) -> Color {
     if is_selected {
         Color::Black
-    } else {
+    } else if is_remote {
         parse_hex_color(color).unwrap_or(Color::White)
+    } else {
+        Color::White
     }
 }
 
@@ -5733,7 +5736,7 @@ impl Window for ModulesWindow {
                                 let (text, mut style) = match &column {
                                     Column::Module => (
                                         module_display_name(stats, mi),
-                                        row_style.fg(module_name_color(&module.color, is_selected)),
+                                        row_style.fg(module_name_color(&module.color, is_selected, module.is_remote)),
                                     ),
                                     Column::Status => (
                                         status_text.clone(),
@@ -6269,7 +6272,7 @@ impl Window for ModulesWindow {
             // before the focused window's own key handling, so the pause toggle
             // works from every window and keeps working with the engine row
             // selected — reaching for it in here would shadow the global.
-            KeyCode::Char('W') => Some(Action::PopOut("modules".to_string())),
+            KeyCode::Char('N') => Some(Action::PopOut("modules".to_string())),
             _ => None,
         }
     }
@@ -7497,6 +7500,7 @@ mod tests {
             min_rank: 0.0,
             color: String::new(),
             derived_from: None,
+            is_remote: false,
         }
     }
 
@@ -13122,11 +13126,18 @@ mod browser_tests {
     }
 
     #[test]
-    fn module_name_uses_manifest_hex_color_unless_selected() {
-        assert_eq!(super::module_name_color("#7dff81", false), Color::Rgb(125, 255, 129));
-        assert_eq!(super::module_name_color("", false), Color::White);
-        assert_eq!(super::module_name_color("not-hex", false), Color::White);
-        assert_eq!(super::module_name_color("#7dff81", true), Color::Black);
+    fn module_name_is_white_locally_and_hex_only_for_remote_aliases() {
+        // Local modules stay white regardless of their manifest colour.
+        assert_eq!(super::module_name_color("#7dff81", false, false), Color::White);
+        assert_eq!(super::module_name_color("", false, false), Color::White);
+        assert_eq!(super::module_name_color("not-hex", false, false), Color::White);
+        // Only remote aliases use the quaternion colour, falling back to white.
+        assert_eq!(super::module_name_color("#7dff81", false, true), Color::Rgb(125, 255, 129));
+        assert_eq!(super::module_name_color("", false, true), Color::White);
+        assert_eq!(super::module_name_color("not-hex", false, true), Color::White);
+        // Selection stays black-on-cyan for both local and remote rows.
+        assert_eq!(super::module_name_color("#7dff81", true, false), Color::Black);
+        assert_eq!(super::module_name_color("#7dff81", true, true), Color::Black);
     }
 
     #[test]

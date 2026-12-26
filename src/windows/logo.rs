@@ -125,7 +125,7 @@ impl Window for LogoWindow {
         // Hotkey bar: wrapped to this window's width so it is never clipped.
         let hotkey = crate::windows::hotkey_wrap::layout(
             &[(
-                "w".to_string(),
+                "n".to_string(),
                 Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
             )],
             area,
@@ -136,7 +136,7 @@ impl Window for LogoWindow {
 
     fn handle_key(&mut self, key: crossterm::event::KeyEvent, _stats: &mut GlobalStats) -> Option<Action> {
         match key.code {
-            crossterm::event::KeyCode::Char('W') => Some(Action::PopOut("logo".to_string())),
+            crossterm::event::KeyCode::Char('N') => Some(Action::PopOut("logo".to_string())),
             _ => None,
         }
     }

@@ -3220,7 +3220,7 @@ pub fn reorder_module_entries(stats: &mut crate::db::GlobalStats) {
     reorder_module_entries_at(None, stats);
 }
 
-fn reorder_module_entries_at(path_override: Option<&Path>, stats: &mut crate::db::GlobalStats) {
+pub(crate) fn reorder_module_entries_at(path_override: Option<&Path>, stats: &mut crate::db::GlobalStats) {
     let live_path;
     let path: &Path = match path_override {
         Some(p) => p,
@@ -5529,6 +5529,7 @@ mod tests {
             min_rank: 0.0,
             color: String::new(),
             derived_from: None,
+            is_remote: false,
         };
         // Simulate the stale pre-poll state: local entries still show the old
         // order. The config has inprocess bravo→alpha, and the fixed stages are

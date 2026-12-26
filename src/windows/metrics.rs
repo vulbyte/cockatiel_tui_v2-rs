@@ -536,7 +536,7 @@ impl Window for MetricsWindow {
                 stats.metrics_refresh = stats.metrics_refresh.wrapping_add(1);
                 Some(Action::Noop)
             }
-            KeyCode::Char('W') => Some(Action::PopOut("metrics".to_string())),
+            KeyCode::Char('N') => Some(Action::PopOut("metrics".to_string())),
             _ => None,
         }
     }

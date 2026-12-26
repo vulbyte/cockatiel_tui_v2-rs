@@ -1097,7 +1097,7 @@ async fn run_app(
                     };
                     if still_pending {
                         supervisor_log(state, format!("[supervisor] relaunching {} after crash backoff", name));
-                        request_launch(state, &name, &plugins, &ws_command_tx);
+                        request_launch(state, &name, &plugins, &ws_command_tx, false);
                     }
                 }
             }
@@ -1644,6 +1644,9 @@ fn handle_ws_event(
                         &mut state.stats.module_entries,
                         &snap.module_status,
                     );
+                    // The config on disk is authoritative for row ordering, so
+                    // a stale/detached snapshot cannot snap rows back either.
+                    supervisor::reorder_module_entries(&mut state.stats);
                     state.connected = snap.connected;
                     state.stats.engine_status = snap.engine_status;
                 }
@@ -1653,22 +1656,8 @@ fn handle_ws_event(
                 )),
             }
         }
-        WsEvent::StatsUpdate(mut stats) => {
-            stats.engine_status = state.stats.engine_status.clone();
-            stats.connection = state.stats.connection.clone();
-            // The chart span is an OPERATOR choice, not engine data. The
-            // client's stats struct starts at the default and never sees the
-            // keypresses, so replacing the whole struct would silently reset
-            // the selected window on every 2s poll.
-            stats.chart_time = state.stats.chart_time;
-            // The metrics graph's mode/selection are operator choices too.
-            stats.metrics_mode = state.stats.metrics_mode;
-            stats.metrics_selected = state.stats.metrics_selected;
-            stats.metrics_source = state.stats.metrics_source.clone();
-            stats.metrics_window = state.stats.metrics_window;
-            stats.metrics_refresh = state.stats.metrics_refresh;
-            state.stats = stats;
-            sync_module_runs(state);
+        WsEvent::StatsUpdate(stats) => {
+            apply_stats_update_with(state, stats, supervisor::reorder_module_entries);
         }
         WsEvent::ConnectionInfo { ip, port, pin } => {
             state.stats.connection = db::ConnectionInfo { ip, port, pin };
@@ -2148,19 +2137,13 @@ async fn handle_input_event(
 
             // Ctrl+Shift + the module "start" key → force-rebuild and start the
             // selected module (overrides any prebuilt binary path).
-            if key.modifiers.contains(KeyModifiers::CONTROL) && key.modifiers.contains(KeyModifiers::SHIFT) {
-                let base = KeyEvent::new(key.code, KeyModifiers::empty());
-                let is_start = state
-                    .hotkeys
-                    .window_action(&window_name, &base)
-                    .map(|a| matches!(a, Action::StartModule(_)))
-                    .unwrap_or(false);
+            if is_force_rebuild_start_key(&state.hotkeys, &window_name, key) {
                 // Same rule as the plain start key: with the engine row
                 // selected there is no module to rebuild and launch.
-                if is_start && focused_selection_is_module(state) {
+                if focused_selection_is_module(state) {
                     let name = selected_module_name(state);
                     if !name.is_empty() {
-                        request_launch(state, &name, &*plugins, ws_command_tx);
+                        request_launch(state, &name, &*plugins, ws_command_tx, true);
                         return Ok(false);
                     }
                 }
@@ -3196,8 +3179,8 @@ fn fill_window_action(state: &AppState, window_name: &str, action: Action) -> Ac
         // `fill_window_action` fills in the selected held message's uuid7.
         Action::AuditApprove(_) => Action::AuditApprove(selected_audit_uuid(state).unwrap_or_default()),
         Action::AuditReject(_) => Action::AuditReject(selected_audit_uuid(state).unwrap_or_default()),
-        // PopOut carries its own window name when the binding set one (e.g.
-        // `u` → PopOut("users")); an empty payload falls back to the current
+        // PopOut carries its own window name when the binding set one; an
+        // empty payload falls back to the current
         // window (the `W` per-window popout behavior).
         Action::PopOut(inner) => {
             if inner.is_empty() {
@@ -3208,6 +3191,53 @@ fn fill_window_action(state: &AppState, window_name: &str, action: Action) -> Ac
         }
         other => other,
     }
+}
+
+/// Merge an incoming stats update with the TUI-local operator fields, then
+/// re-apply the on-disk config ordering before syncing module runs. The
+/// reordering step is a parameter so tests can point at a scratch config.
+fn apply_stats_update_with(
+    state: &mut AppState,
+    mut stats: db::GlobalStats,
+    reorder: impl FnOnce(&mut db::GlobalStats),
+) {
+    stats.engine_status = state.stats.engine_status.clone();
+    stats.connection = state.stats.connection.clone();
+    // The chart span is an OPERATOR choice, not engine data. The
+    // client's stats struct starts at the default and never sees the
+    // keypresses, so replacing the whole struct would silently reset
+    // the selected window on every 2s poll.
+    stats.chart_time = state.stats.chart_time;
+    // The metrics graph's mode/selection are operator choices too.
+    stats.metrics_mode = state.stats.metrics_mode;
+    stats.metrics_selected = state.stats.metrics_selected;
+    stats.metrics_source = state.stats.metrics_source.clone();
+    stats.metrics_window = state.stats.metrics_window;
+    stats.metrics_refresh = state.stats.metrics_refresh;
+    state.stats = stats;
+    // Config ordering is authoritative: an out-of-order in-flight poll must
+    // never snap the list back to old engine order after an optimistic move.
+    reorder(&mut state.stats);
+    sync_module_runs(state);
+}
+
+/// Whether `key` is Ctrl+Shift + the module "start" key. Resolves the bound
+/// start key WITH Shift (Start is Shift+Space), stripping only Ctrl.
+fn is_force_rebuild_start_key(
+    hotkeys: &crate::hotkeys::HotkeyConfig,
+    window_name: &str,
+    key: KeyEvent,
+) -> bool {
+    if !key.modifiers.contains(KeyModifiers::CONTROL)
+        || !key.modifiers.contains(KeyModifiers::SHIFT)
+    {
+        return false;
+    }
+    let base = KeyEvent::new(key.code, key.modifiers & !KeyModifiers::CONTROL);
+    hotkeys
+        .window_action(window_name, &base)
+        .map(|a| matches!(a, Action::StartModule(_)))
+        .unwrap_or(false)
 }
 
 /// When the engine reports a module as connected, promote any "starting" run
@@ -3372,7 +3402,7 @@ fn adopt_module(
         supervisor_log(state, format!("[supervisor] module '{}' re-added (already running)", name));
         return;
     }
-    request_launch(state, &name, plugins, ws_command_tx);
+    request_launch(state, &name, plugins, ws_command_tx, false);
     supervisor_log(
         state,
         format!("[supervisor] added module '{}' from {} — launching", name, module_dir.display()),
@@ -3388,6 +3418,7 @@ fn request_launch(
     name: &str,
     plugins: &[crate::plugins::Plugin],
     ws_command_tx: &mpsc::UnboundedSender<WsCommand>,
+    force: bool,
 ) -> bool {
     if !plugins.iter().any(|p| p.manifest.name == name) {
         return false;
@@ -3413,12 +3444,20 @@ fn request_launch(
     // own per-module setting still wins inside the engine.
     let terminal_emulator =
         crate::supervisor::read_terminal_emulator(&crate::supervisor::tui_dir().join("config.json"));
-    send_engine_query(
-        ws_command_tx,
-        "module_start".to_string(),
-        serde_json::json!({ "name": name, "terminal_emulator": terminal_emulator }).to_string(),
+    let mut payload =
+        serde_json::json!({ "name": name, "terminal_emulator": terminal_emulator });
+    if force {
+        payload["force"] = serde_json::json!(true);
+    }
+    send_engine_query(ws_command_tx, "module_start".to_string(), payload.to_string());
+    supervisor_log(
+        state,
+        if force {
+            format!("[supervisor] requested engine force-rebuild start for {name}")
+        } else {
+            format!("[supervisor] requested engine start for {name}")
+        },
     );
-    supervisor_log(state, format!("[supervisor] requested engine start for {name}"));
     true
 }
 
@@ -3451,7 +3490,7 @@ fn apply_confirmed_launch(
         .unwrap()
         .insert(name.clone(), "stopped".to_string());
 
-    if !request_launch(state, &name, plugins, ws_command_tx) {
+    if !request_launch(state, &name, plugins, ws_command_tx, false) {
         supervisor_log(
             state,
             format!(
@@ -3881,7 +3920,7 @@ async fn handle_startup_crash(
         let mut proc = proc.lock().unwrap();
         proc.kill();
     }
-    request_launch(state, name, plugins, ws_command_tx);
+    request_launch(state, name, plugins, ws_command_tx, false);
 }
 
 /// Set a module's autostart flag in its manifest file on disk.
@@ -4688,7 +4727,7 @@ async fn dispatch_action(
                         start_credential_session(state, module);
                     }
                 } else {
-                    request_launch(state, &name, plugins, ws_command_tx);
+                    request_launch(state, &name, plugins, ws_command_tx, false);
                 }
             }
         }
@@ -4776,7 +4815,7 @@ async fn dispatch_action(
                 state,
                 format!("[supervisor] copied {} → {} (new instance UUID + own process)", name, new_name),
             );
-            request_launch(state, &new_name, &*plugins, ws_command_tx);
+            request_launch(state, &new_name, &*plugins, ws_command_tx, false);
         }
         Action::DeleteModule(name) => {
             // Confirm before destroying the module's registration.
@@ -6672,6 +6711,7 @@ mod tests {
                     min_rank: 0.0,
                     color: String::new(),
                     derived_from: None,
+            is_remote: false,
                 })
                 .collect();
             s
@@ -6835,6 +6875,7 @@ mod tests {
                 min_rank: 0.0,
                 color: String::new(),
                 derived_from: None,
+            is_remote: false,
             }];
 
             // Filled in by `fill_window_action` for a real keypress. With the
@@ -7026,6 +7067,7 @@ mod tests {
             min_rank: 0.0,
             color: String::new(),
             derived_from: None,
+            is_remote: false,
         }
     }
 
@@ -7717,6 +7759,7 @@ mod engine_lifecycle_tests {
             min_rank: 0.0,
             color: String::new(),
             derived_from: None,
+            is_remote: false,
         }];
         s.stats.connection = db::ConnectionInfo { ip: "127.0.0.1".into(), port: 9734, pin: 4242 };
         s
@@ -8899,6 +8942,7 @@ mod module_stop_tests {
             min_rank: 0.0,
             color: String::new(),
             derived_from: None,
+            is_remote: false,
         }];
 
         // The modules window opens on the engine row; move the cursor down onto
@@ -9625,5 +9669,135 @@ mod module_stop_tests {
         assert!(!header_click_finished(Some(at), (10, 6), true));
         // Same cell but no longer a header: nothing to open.
         assert!(!header_click_finished(Some(at), at, false));
+    }
+}
+
+#[cfg(test)]
+mod hotkey_and_reorder_tests {
+    use super::*;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    fn mk_module(name: &str, position: &str) -> crate::db::ModuleStatus {
+        crate::db::ModuleStatus {
+            name: name.to_string(),
+            description: String::new(),
+            status: "connected".to_string(),
+            position: position.to_string(),
+            credentials: Vec::new(),
+            credential_values: Default::default(),
+            config_complete: true,
+            alive: true,
+            avg_ms: None,
+            ping_ms: None,
+            ram_bytes: None,
+            autostart: false,
+            profiles: Vec::new(),
+            profile_styles: Default::default(),
+            active_profile: "auto".to_string(),
+            in_active_profile: false,
+            is_adapter: false,
+            profile_locked: false,
+            is_control: false,
+            live_only: false,
+            building: false,
+            build_percent: None,
+            version: String::new(),
+            git_commit: String::new(),
+            setup_url: String::new(),
+            authority: 0,
+            price: 0,
+            min_rank: 0.0,
+            color: String::new(),
+            derived_from: None,
+            is_remote: false,
+        }
+    }
+
+    #[test]
+    fn ctrl_shift_space_is_the_force_rebuild_start_key() {
+        let hk = crate::hotkeys::default_hotkeys();
+        let key = KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL | KeyModifiers::SHIFT);
+        assert!(is_force_rebuild_start_key(&hk, "modules", key));
+        // Plain Shift+Space (no Ctrl) and Ctrl+Shift+S (not start) are not it.
+        assert!(!is_force_rebuild_start_key(
+            &hk,
+            "modules",
+            KeyEvent::new(KeyCode::Char(' '), KeyModifiers::SHIFT)
+        ));
+        assert!(!is_force_rebuild_start_key(
+            &hk,
+            "modules",
+            KeyEvent::new(KeyCode::Char('S'), KeyModifiers::CONTROL | KeyModifiers::SHIFT)
+        ));
+    }
+
+    #[test]
+    fn force_start_sends_force_true_to_the_engine() {
+        let mut s = AppState::new(
+            crate::colors::load_colors(&std::path::PathBuf::from("")),
+            crate::hotkeys::default_hotkeys(),
+        );
+        let manifest: crate::plugins::ModuleManifest =
+            serde_json::from_str(r#"{"name":"m0"}"#).unwrap();
+        let plugins = vec![crate::plugins::Plugin {
+            manifest,
+            directory: std::path::PathBuf::new(),
+        }];
+        let (tx, mut rx) = mpsc::unbounded_channel::<WsCommand>();
+        assert!(request_launch(&mut s, "m0", &plugins, &tx, true));
+        match rx.try_recv() {
+            Ok(WsCommand::SendQuery { query_id, sql }) => {
+                assert_eq!(query_id, "module_start");
+                let payload: serde_json::Value = serde_json::from_str(&sql).unwrap();
+                assert_eq!(payload["name"], "m0");
+                assert_eq!(payload["force"], true);
+            }
+            other => panic!("expected module_start query, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn stale_out_of_order_module_list_stats_update_is_reordered_to_config() {
+        let tmp = std::env::temp_dir().join(format!("ck-reorder-stats-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let path = tmp.join("config.json");
+        std::fs::write(
+            &path,
+            r#"{"inputs":[{"name":"discord","priority":100}],"preprocessModules":[{"name":"clip","priority":100}],"inprocessModules":[{"name":"bravo","priority":100},{"name":"alpha","priority":100}],"postprocessModules":[{"name":"zebra","priority":100}]}"#,
+        )
+        .unwrap();
+
+        let mut s = AppState::new(
+            crate::colors::load_colors(&std::path::PathBuf::from("")),
+            crate::hotkeys::default_hotkeys(),
+        );
+        // Simulate the older in-flight poll: pre-move ordering (alpha before
+        // bravo) and an old position, arriving after the optimistic rewrite.
+        let mut stale = crate::db::GlobalStats::default();
+        stale.module_entries = vec![
+            mk_module("alpha", "inprocess"),
+            mk_module("bravo", "inprocess"),
+            mk_module("clip", "preprocess"),
+            mk_module("discord", "input"),
+            mk_module("zebra", "postprocess"),
+        ];
+        apply_stats_update_with(&mut s, stale, |stats| {
+            crate::supervisor::reorder_module_entries_at(Some(&path), stats)
+        });
+        let names: Vec<&str> = s
+            .stats
+            .module_entries
+            .iter()
+            .map(|m| m.name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            vec!["discord", "clip", "bravo", "alpha", "zebra"],
+            "config ordering must win over an out-of-order in-flight poll"
+        );
+        // Module data survives the reorder.
+        let bravo = s.stats.module_entries.iter().find(|m| m.name == "bravo").unwrap();
+        assert_eq!(bravo.status, "connected");
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

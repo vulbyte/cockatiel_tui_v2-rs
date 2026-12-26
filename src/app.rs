@@ -226,7 +226,7 @@ impl PaneHeaderButton {
     /// The exact 3-cell label drawn for this control.
     pub fn label(self) -> &'static str {
         match self {
-            PaneHeaderButton::PopOut => "[W]",
+            PaneHeaderButton::PopOut => "[N]",
             PaneHeaderButton::SplitHorizontal => "[h]",
             PaneHeaderButton::SplitVertical => "[v]",
             PaneHeaderButton::Close => "[x]",
@@ -249,7 +249,7 @@ impl PaneHeaderButton {
 
 /// Lay out the pane-header controls right-aligned inside `area`.
 ///
-/// Each label is exactly 3 cells (`[W] [h] [v] [x]`) with one space between
+/// Each label is exactly 3 cells (`[N] [h] [v] [x]`) with one space between
 /// neighbours. Narrow panes reveal controls from the right, leaving at least
 /// ~6 cells for the ` [v] view_name ` label:
 ///
@@ -259,7 +259,7 @@ impl PaneHeaderButton {
 /// | `9..=12`     | `[x]`                     |
 /// | `13..=16`    | `[v] [x]`                 |
 /// | `17..=20`    | `[h] [v] [x]`             |
-/// | `>= 21`      | `[W] [h] [v] [x]`         |
+/// | `>= 21`      | `[N] [h] [v] [x]`         |
 ///
 /// `allow_close == false` drops `[x]` (a single-pane tree has nothing to
 /// join). Separators are gaps, not clickable cells.
@@ -1181,7 +1181,10 @@ impl AppState {
                 // Shift+T (window toggle): open the view-type dropdown for
                 // the focused pane, from any window.
                 Action::WindowToggle => return Some(Action::WindowToggle),
-                _ => {}
+                // Every other global action (pop-out, new-module browser,
+                // config editors, ...) is dispatched by the caller from any
+                // focused window.
+                _ => return Some(action.clone()),
             }
         }
         None
@@ -1635,7 +1638,7 @@ impl AppState {
             Line::from(Span::styled("  Ctrl+T:  change this pane's view", Style::default().fg(Color::Cyan))),
             Line::from(Span::styled("  Ctrl+Alt+arrows: resize this pane", Style::default().fg(Color::Cyan))),
             Line::from(Span::styled("  prompts: Ctrl+O open link · Ctrl+Y copy link", Style::default().fg(Color::Cyan))),
-            Line::from(Span::styled("  header:  [W] popout · [h] split-h · [v] split-v · [x] close", Style::default().fg(Color::Cyan))),
+            Line::from(Span::styled("  header:  [N] popout · [h] split-h · [v] split-v · [x] close", Style::default().fg(Color::Cyan))),
         ];
         let w = text.iter().map(|l| l.width()).max().unwrap_or(30) as u16 + 4;
         let h = text.len() as u16 + 2;
@@ -2017,6 +2020,12 @@ mod tests {
         assert_eq!(s.handle_global_key(split_v), Some(Action::SplitVertical));
         assert_eq!(s.handle_global_key(split_h), Some(Action::SplitHorizontal));
         assert_eq!(s.handle_global_key(join), Some(Action::JoinPanes));
+        // Global pop-out (Shift+N) and new-module browser (Shift+A) must
+        // likewise be returned for dispatch from any window.
+        let popout = KeyEvent::new(crossterm::event::KeyCode::Char('N'), crossterm::event::KeyModifiers::SHIFT);
+        let browser = KeyEvent::new(crossterm::event::KeyCode::Char('A'), crossterm::event::KeyModifiers::SHIFT);
+        assert_eq!(s.handle_global_key(popout), Some(Action::PopOut(String::new())));
+        assert_eq!(s.handle_global_key(browser), Some(Action::OpenModuleBrowser));
     }
 
     #[test]
@@ -2353,7 +2362,7 @@ mod tests {
     fn a_wide_header_renders_every_control() {
         let mut s = state();
         let text = render_state(&mut s, 120, 40);
-        assert!(text.contains("[W] [h] [v] [x]"), "{text}");
+        assert!(text.contains("[N] [h] [v] [x]"), "{text}");
     }
 
     #[test]
@@ -2376,9 +2385,9 @@ mod tests {
         let first_line = text.lines().next().unwrap_or_default();
         let narrow: String = first_line.chars().take(12).collect();
         assert!(narrow.contains("[x]"), "narrow header: {narrow:?}");
-        assert!(!narrow.contains("[W]"), "narrow header: {narrow:?}");
+        assert!(!narrow.contains("[N]"), "narrow header: {narrow:?}");
         assert!(!narrow.contains("[h]"), "narrow header: {narrow:?}");
-        assert!(text.contains("[W] [h] [v] [x]"), "{text}");
+        assert!(text.contains("[N] [h] [v] [x]"), "{text}");
     }
 
     #[test]
@@ -2393,7 +2402,7 @@ mod tests {
         s.open_help();
         let text = render_state(&mut s, 100, 40);
         assert!(text.contains("header:"), "{text}");
-        assert!(text.contains("[W] popout"), "{text}");
+        assert!(text.contains("[N] popout"), "{text}");
         assert!(text.contains("[x] close"), "{text}");
     }
 }
@@ -2853,6 +2862,7 @@ mod shared_snapshot_tests {
             min_rank: 0.0,
             color: String::new(),
             derived_from: None,
+            is_remote: false,
         }
     }
 

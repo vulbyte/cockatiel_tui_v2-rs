@@ -554,7 +554,7 @@ impl ChartWindow {
                 self.input_metrics = true;
                 Some(Action::Noop)
             }
-            KeyCode::Char('W') => Some(Action::PopOut("chart".to_string())),
+            KeyCode::Char('N') => Some(Action::PopOut("chart".to_string())),
             _ => None,
         }
     }
@@ -812,7 +812,7 @@ impl Window for ChartWindow {
                 }
                 Some(Action::Noop)
             }
-            crossterm::event::KeyCode::Char('W') => Some(Action::PopOut("chart".to_string())),
+            crossterm::event::KeyCode::Char('N') => Some(Action::PopOut("chart".to_string())),
             _ => None,
         }
     }
@@ -1039,6 +1039,7 @@ mod tests {
             min_rank: 0.0,
             color: "#ff0000".into(),
             derived_from: None,
+            is_remote: false,
         });
         assert_eq!(
             ChartWindow::platform_color(&stats, &colors, "twitch"),

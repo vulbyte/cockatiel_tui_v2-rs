@@ -95,6 +95,10 @@ pub struct ModuleStatus {
     /// Base module name this module is derived from (`module_list`'s
     /// `derived_from`). `None` for a normal/base module.
     pub derived_from: Option<String>,
+    /// Whether this row is a remote module alias (`module_list`'s
+    /// `is_remote`). Remote aliases take their node's quaternion colour; local
+    /// modules stay white in the module list.
+    pub is_remote: bool,
 }
 
 /// One module profile reported by the engine's `profile_list` query.
@@ -1645,6 +1649,10 @@ pub fn update_stats_from_query(stats: &mut GlobalStats, query_id: &str, result: 
                             .and_then(|v| v.as_str())
                             .filter(|s| !s.is_empty())
                             .map(str::to_string);
+                        let is_remote = row
+                            .get("is_remote")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
                         let last_seen_ms = row.get("last_seen").and_then(|v| v.as_i64());
 
                         stats.module_last_seen.insert(name.to_string(), last_seen_ms);
@@ -1679,6 +1687,7 @@ pub fn update_stats_from_query(stats: &mut GlobalStats, query_id: &str, result: 
                             min_rank,
                             color,
                             derived_from,
+                            is_remote,
                         });
                     }
                 }
@@ -2851,6 +2860,7 @@ mod tests {
                 min_rank: 0.0,
                 color: String::new(),
                 derived_from: None,
+            is_remote: false,
             }],
             connection: ConnectionInfo { ip: "10.0.0.1".into(), port: 9734, pin: 123456 },
             pipeline_paused: false,
@@ -3164,6 +3174,24 @@ mod tests {
         );
         assert_eq!(stats.module_entries[0].color, "#ff00aa");
         assert_eq!(stats.module_entries[1].color, "", "absent colour is empty");
+    }
+
+    #[test]
+    fn module_list_reads_is_remote_defaulting_false() {
+        let mut stats = GlobalStats::default();
+        let envelope = serde_json::json!([
+            {"name": "twitch", "is_remote": false},
+            {"name": "rig-twitch", "is_remote": true},
+            {"name": "old-engine"}
+        ]);
+        update_stats_from_query(
+            &mut stats,
+            "module_list",
+            &userdb_result("module_list", true, "", &envelope),
+        );
+        assert!(!stats.module_entries[0].is_remote);
+        assert!(stats.module_entries[1].is_remote);
+        assert!(!stats.module_entries[2].is_remote, "absent is_remote defaults false");
     }
 
     #[test]

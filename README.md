@@ -46,18 +46,18 @@ navigation.
 | Start module | `Shift+Space` |
 | Stop module | `Shift+X` |
 | Delete module | `Shift+D` |
-| Toggle autostart | `Shift+A` |
+| Toggle autostart | `Shift+S` |
 | Toggle live-only | `Shift+L` |
 | Edit price / cost | `Shift+C` |
 | Edit minimum rank | `Shift+R` |
 | Edit authority | `Shift+G` |
-| Edit credentials | `Shift+K` |
+| Edit credentials | `Shift+I` |
 | Edit config | `Shift+E` |
-| Pop out | `Shift+W` |
+| Pop out | `Shift+N` |
 | Duplicate module | `Shift+Y` |
 | Clear module config | `Shift+B` |
 | Run tests | `Shift+V` |
-| Open module browser | `Shift+N` |
+| Open module browser | `Shift+A` |
 | Manage profiles | `Shift+P` |
 | Profiles dialog: select | `j`/`k` or `↑`/`↓` |
 | Profiles dialog: activate (reserved → `auto`) / members | `Enter` (or `a`/Space) / `m` (or `→`) |
@@ -83,7 +83,7 @@ navigation.
 | Metrics: previous / next source | `h` / `l` |
 | Metrics: previous / next window | `[` / `]` |
 | Window presets / custom window | `1`–`4` / `5` |
-| Pop out | `Shift+W` |
+| Pop out | `Shift+N` |
 
 ### Metrics viewer (`metrics` view)
 
@@ -101,7 +101,7 @@ window's metrics graph.
 | Previous / next source | `h`/`a` / `l`/`d` |
 | Cycle sort (name / latest / samples) | `s` |
 | Refresh the charted series | `r` |
-| Pop out | `Shift+W` |
+| Pop out | `Shift+N` |
 
 ## Layout persistence
 
