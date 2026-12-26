@@ -9,9 +9,9 @@ Cockatiel chat engine. This is the **new** TUI, built as its own module.
   panes (H/V + ratio). Panes can be split, joined, resized, and re-arranged at
   runtime — not the fixed 5-pane grid of the v1 TUI.
 - **Per-pane view dropdown** — every pane header shows `[v] <view_type>`.
-  Click it (or press `Ctrl+T`) to swap that pane's content to any view:
-  `cockatiel_info`, `logs`, `module_manager`, `engine_graph`, `prompts`, or
-  `top_users`.
+  Click it to swap that pane's content to any view: `cockatiel_info`, `logs`,
+  `module_manager`, `engine_graph`, `prompts`, or `top_users`. (`Ctrl+T` pops
+  the focused pane out; the header `[T]` does the same.)
 - **`top_users` is a first-class mountable pane** — no longer pop-out-only.
 - **Persistence** — the layout tree (splits, ratios, view assignments) is
   saved to `layout.json` on quit / after every structural change, and restored
@@ -25,83 +25,48 @@ Cockatiel chat engine. This is the **new** TUI, built as its own module.
 
 ## Keybinds (defaults)
 
+60%-keyboard-friendly scheme; key names are caps-sensitive (`C` = Shift+C, `Ctrl` = Ctrl, not Cmd).
+
 | Action | Key |
 |---|---|
 | Focus next / prev | `Tab` / `Shift+Tab` |
-| Split pane vertically | `Ctrl+v` |
-| Split pane horizontally | `Ctrl+h` |
-| Join pane into sibling | `Ctrl+w` |
-| Change pane view | `Ctrl+T` |
+| Navigation (per view) | `w`/`a`/`s`/`d` + arrow keys |
+| Pop out focused pane | `Ctrl+T` |
+| Close pane into sibling | `Ctrl+W` |
+| Split pane vertically | `Ctrl+V` |
+| Split pane horizontally | `Ctrl+H` |
+| Add module / connect node | `Shift+N` (opens Local module / Remote node chooser) |
 | Accessibility help | `F1` |
 | Toggle TTS announcements | `Ctrl+u` |
 | Quit | `q` (double-`Esc` also works) |
 
-### Module manager (window defaults)
-
-Every module action uses `Shift+<letter>` so lowercase letters stay free for
-navigation.
+### Module manager
 
 | Action | Key |
 |---|---|
-| Start module | `Shift+Space` |
-| Stop module | `Shift+X` |
-| Delete module | `Shift+D` |
-| Toggle autostart | `Shift+S` |
-| Toggle live-only | `Shift+L` |
-| Edit price / cost | `Shift+C` |
-| Edit minimum rank | `Shift+R` |
-| Edit authority | `Shift+G` |
-| Edit credentials | `Shift+I` |
-| Edit config | `Shift+E` |
-| Pop out | `Shift+N` |
-| Duplicate module | `Shift+Y` |
-| Clear module config | `Shift+B` |
-| Run tests | `Shift+V` |
-| Open module browser | `Shift+A` |
-| Manage profiles | `Shift+P` |
-| Profiles dialog: select | `j`/`k` or `↑`/`↓` |
-| Profiles dialog: activate (reserved → `auto`) / members | `Enter` (or `a`/Space) / `m` (or `→`) |
-| Profiles dialog: create / style / rename / delete | `n` / `s` / `r` / `d` |
-| Open database manager | `Shift+M` |
-| Database manager: preview / execute / refresh stats cleanup | `p` / `e` then `y` / `r` |
-| Open users | `Shift+O` |
-| Select module | `Enter` |
-| Restart engine | `Ctrl+r` |
-| Remove engine (detach) | `Shift+Z` |
-| Row navigation | `j`/`k` or `w`/`s` or `↑`/`↓` |
-| Column select (any scroll) | `h`/`l` or `a`/`d` or `←`/`→` |
-| Column resize | `Shift+Left` / `Shift+Right` |
-| Collapse column | `Shift+H` |
-| Toggle profile membership | `Enter`/`Space` on a profile column |
+| Row up / down | `w` / `s` or `↑` / `↓` |
+| Column left / right | `a` / `d` or `←` / `→` |
+| Leave column highlight | `Esc` |
+| Edit/toggle highlighted cell | `Enter` |
+| Move module earlier / later | `Shift+W` / `Shift+S` or `Shift+↑` / `Shift+↓` |
+| Resize column narrower / wider | `Shift+A` / `Shift+D` or `Shift+←` / `Shift+→` |
+| Copy module | `Shift+C` |
+| Delete module | `Shift+Backspace` |
+| Test module | `Shift+T` |
+| Profiles | `Shift+P` |
+| Pop out | `Ctrl+T` |
 
-### Chart window (window defaults)
+Enter on a highlighted cell: **Module** opens config/credentials (`EditConfig`, engine row opens engine config); **Status** starts/stops the module (or engine); **LIVE** toggles `live_only` directly; **AUTO** toggles `autostart` directly; **ROLE** opens authority; **RANK** opens rank; **COST** opens price; **Profile** columns toggle membership (adapters show a notice). Other columns are a no-op.
 
-| Action | Key |
-|---|---|
-| Toggle message chart / metrics graph | `m` |
-| Metrics: previous / next metric | `k` / `j` |
-| Metrics: previous / next source | `h` / `l` |
-| Metrics: previous / next window | `[` / `]` |
-| Window presets / custom window | `1`–`4` / `5` |
-| Pop out | `Shift+N` |
+`Shift+N` opens a chooser: **Local module** runs the add-module folder browser, **Remote node** opens the Remote Nodes panel. Both remain reachable by mouse/dialogs.
 
-### Metrics viewer (`metrics` view)
+### Chart window
 
-A dedicated pane listing every reported metric (latest value, age, source and
-sample counts) with a chart of the selected metric. It reuses the chart
-window's metric selection, so switching metric here also moves the chart
-window's metrics graph.
+Chart hotkeys are limited to navigation (`a`/`d`/arrows for platform hover, `w`/`s`/arrows for metrics) plus the global `Ctrl+T` pop-out; the old `1`–`5`, `+`/`-`, `Enter`/`Space` and `N` shortcuts are unbound.
 
-| Action | Key |
-|---|---|
-| Previous / next metric | `k`/`w` / `j` (or `↑` / `↓`) |
-| First / last metric | `g` / `G` |
-| Previous / next window | `←` / `→` |
-| Window presets (5m / 1h / 6h / 24h) | `1`–`4` |
-| Previous / next source | `h`/`a` / `l`/`d` |
-| Cycle sort (name / latest / samples) | `s` |
-| Refresh the charted series | `r` |
-| Pop out | `Shift+N` |
+### Config editor
+
+`w`/`s` + `↑`/`↓` move rows, `a`/`d` + `←`/`→` move the cursor, `Enter` commits, `Esc` saves and exits (no `j`/`k`/`h`/`l` aliases).
 
 ## Layout persistence
 
@@ -118,12 +83,12 @@ them through the BSP pane model instead of a fixed grid.
 
 ### Remote Nodes
 
-`Shift+F` (the `F` binding in the modules window) opens the Remote Nodes panel.
-It uses the same navigation/activation keys as the config editor (`j`/`k`/`w`/`s`
-or arrows to move, `Enter` to edit/activate, `Esc` to cancel/close; `Tab` jumps
-between the node list and the action rows on the panel). Actions are selectable
-rows: Add Remote Node, Refresh, Approve Pending, Deny Pending, Set Listen Port,
-and Close.
+`Shift+N` in the modules window opens the add chooser; choose **Remote node** to
+open the Remote Nodes panel. It uses the same navigation/activation keys as the
+config editor (`w`/`s` or arrows to move, `Enter` to edit/activate, `Esc` to
+cancel/close; `Tab` jumps between the node list and the action rows). Actions
+are selectable rows: Add Remote Node, Refresh, Approve Pending, Deny Pending, Set
+Listen Port, and Close.
 
 - **Add Remote Node** asks only Host/IP, Port, and optional Name, then its
   bottom `[Confirm]` row sends `node_connect`.

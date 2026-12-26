@@ -9,7 +9,7 @@ use ratatui::widgets::{Block, Borders, Paragraph, Widget};
 use crate::app::{Window};
 use crate::hotkeys::{Action, HotkeyConfig};
 use crate::colors::ColorConfig;
-use crate::db::{ChartTime, GlobalStats};
+use crate::db::GlobalStats;
 
 pub struct ChartWindow {
     pub visible_platforms: HashMap<String, bool>,
@@ -501,14 +501,14 @@ impl ChartWindow {
     ) -> Option<Action> {
         use crossterm::event::KeyCode;
         match key.code {
-            KeyCode::Up | KeyCode::Char('k') | KeyCode::Char('w') => {
+            KeyCode::Up | KeyCode::Char('w') => {
                 if !stats.metrics.is_empty() {
                     stats.metrics_selected = stats.metrics_selected.saturating_sub(1);
                     Self::sync_metric_source(stats);
                 }
                 Some(Action::Noop)
             }
-            KeyCode::Down | KeyCode::Char('j') | KeyCode::Char('s') => {
+            KeyCode::Down | KeyCode::Char('s') => {
                 if !stats.metrics.is_empty() {
                     stats.metrics_selected =
                         (stats.metrics_selected + 1).min(stats.metrics.len() - 1);
@@ -516,11 +516,11 @@ impl ChartWindow {
                 }
                 Some(Action::Noop)
             }
-            KeyCode::Left | KeyCode::Char('h') | KeyCode::Char('a') => {
+            KeyCode::Left | KeyCode::Char('a') => {
                 self.step_metric_source(stats, false);
                 Some(Action::Noop)
             }
-            KeyCode::Right | KeyCode::Char('l') | KeyCode::Char('d') => {
+            KeyCode::Right | KeyCode::Char('d') => {
                 self.step_metric_source(stats, true);
                 Some(Action::Noop)
             }
@@ -532,29 +532,6 @@ impl ChartWindow {
                 stats.metrics_window = stats.metrics_window.next();
                 Some(Action::Noop)
             }
-            KeyCode::Char('1') => {
-                stats.metrics_window = ChartTime::Secs(5 * 60);
-                Some(Action::Noop)
-            }
-            KeyCode::Char('2') => {
-                stats.metrics_window = ChartTime::Secs(3600);
-                Some(Action::Noop)
-            }
-            KeyCode::Char('3') => {
-                stats.metrics_window = ChartTime::Secs(6 * 3600);
-                Some(Action::Noop)
-            }
-            KeyCode::Char('4') => {
-                stats.metrics_window = ChartTime::Secs(24 * 3600);
-                Some(Action::Noop)
-            }
-            KeyCode::Char('5') => {
-                self.input = Some(String::new());
-                self.input_error = false;
-                self.input_metrics = true;
-                Some(Action::Noop)
-            }
-            KeyCode::Char('N') => Some(Action::PopOut("chart".to_string())),
             _ => None,
         }
     }
@@ -604,15 +581,15 @@ impl Window for ChartWindow {
         // with the bar's content rect so the toolbar and chart stop short of any
         // rows the wrapped bar claims.
         let mut hotkey_text = if stats.metrics_mode {
-            "mode:[m] metric:[j|k] source:[h|l] win:[[ ]]".to_string()
+            "mode:[m] metric:[w|s|arrows] source:[a|d|arrows] win:[[ ]]".to_string()
         } else {
-            "nav:[h|l|a|d|arrows] win:[[ ]]".to_string()
+            "nav:[a|d|arrows] win:[[ ]] mode:[m]".to_string()
         };
-        hotkey_text.push(' ');
-        hotkey_text.push_str(&hotkeys.format_window(
-            "chart",
-            &["5m", "1h", "6h", "24h", "custom", "toggle", "zoom-in", "zoom-out", "popout"],
-        ));
+        let popout = hotkeys.format_global_actions(&["popout"]);
+        if !popout.is_empty() {
+            hotkey_text.push(' ');
+            hotkey_text.push_str(&popout);
+        }
         let hotkey = crate::windows::hotkey_wrap::layout(
             &[(hotkey_text, Style::default().fg(Color::DarkGray))],
             area,
@@ -756,31 +733,7 @@ impl Window for ChartWindow {
                 stats.chart_time = stats.chart_time.next();
                 Some(Action::Noop)
             }
-            // Compatibility shortcuts for the old fixed windows.
-            crossterm::event::KeyCode::Char('1') => {
-                stats.chart_time = ChartTime::Secs(5 * 60);
-                Some(Action::Noop)
-            }
-            crossterm::event::KeyCode::Char('2') => {
-                stats.chart_time = ChartTime::Secs(3600);
-                Some(Action::Noop)
-            }
-            crossterm::event::KeyCode::Char('3') => {
-                stats.chart_time = ChartTime::Secs(6 * 3600);
-                Some(Action::Noop)
-            }
-            crossterm::event::KeyCode::Char('4') => {
-                stats.chart_time = ChartTime::Secs(24 * 3600);
-                Some(Action::Noop)
-            }
-            crossterm::event::KeyCode::Char('5') => {
-                self.input = Some(String::new());
-                self.input_error = false;
-                self.input_metrics = false;
-                Some(Action::Noop)
-            }
-            crossterm::event::KeyCode::Char('h')
-            | crossterm::event::KeyCode::Char('a')
+            crossterm::event::KeyCode::Char('a')
             | crossterm::event::KeyCode::Left => {
                 if let Some(idx) = self.hovered_platform {
                     self.hovered_platform = Some(idx.saturating_sub(1));
@@ -789,8 +742,7 @@ impl Window for ChartWindow {
                 }
                 Some(Action::Noop)
             }
-            crossterm::event::KeyCode::Char('l')
-            | crossterm::event::KeyCode::Char('d')
+            crossterm::event::KeyCode::Char('d')
             | crossterm::event::KeyCode::Right => {
                 let count = Self::platform_names(stats).len();
                 if count == 0 {
@@ -803,16 +755,6 @@ impl Window for ChartWindow {
                 self.hovered_platform = Some(next);
                 Some(Action::Noop)
             }
-            crossterm::event::KeyCode::Enter | crossterm::event::KeyCode::Char(' ') => {
-                if let Some(idx) = self.hovered_platform {
-                    if let Some(platform) = Self::platform_names(stats).get(idx).cloned() {
-                        let visible = self.visible_platforms.get(&platform).copied().unwrap_or(true);
-                        self.visible_platforms.insert(platform, !visible);
-                    }
-                }
-                Some(Action::Noop)
-            }
-            crossterm::event::KeyCode::Char('N') => Some(Action::PopOut("chart".to_string())),
             _ => None,
         }
     }
@@ -1071,7 +1013,9 @@ mod tests {
         let key = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::empty());
 
         assert!(w.input.is_none());
-        assert_eq!(w.handle_key(key('5'), &mut stats), Some(Action::Noop));
+        // The old `5` shortcut is gone; custom input mode is opened directly.
+        assert_eq!(w.handle_key(key('5'), &mut stats), None);
+        w.input = Some(String::new());
         assert_eq!(w.input.as_deref(), Some(""));
         assert!(!w.input_error);
     }
@@ -1083,7 +1027,7 @@ mod tests {
         let mut stats = GlobalStats::default();
         let key = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::empty());
 
-        w.handle_key(key('5'), &mut stats);
+        w.input = Some(String::new());
         for c in "15m".chars() {
             w.handle_key(key(c), &mut stats);
         }
@@ -1101,7 +1045,7 @@ mod tests {
         let mut stats = GlobalStats::default();
         let key = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::empty());
 
-        w.handle_key(key('5'), &mut stats);
+        w.input = Some(String::new());
         w.handle_key(key('1'), &mut stats);
         w.handle_key(key('2'), &mut stats);
         assert_eq!(w.input.as_deref(), Some("12"));
@@ -1116,7 +1060,7 @@ mod tests {
         let mut stats = GlobalStats::default();
         let key = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::empty());
 
-        w.handle_key(key('5'), &mut stats);
+        w.input = Some(String::new());
         for c in "xyz".chars() {
             w.handle_key(key(c), &mut stats);
         }
@@ -1134,7 +1078,7 @@ mod tests {
         let mut stats = GlobalStats::default();
         let key = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::empty());
 
-        w.handle_key(key('5'), &mut stats);
+        w.input = Some(String::new());
         w.handle_key(key('2'), &mut stats);
         let before = stats.chart_time;
         w.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::empty()), &mut stats);
@@ -1197,17 +1141,20 @@ mod tests {
         stats.metrics_mode = true;
         let key = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::empty());
 
-        w.handle_key(key('j'), &mut stats);
-        assert_eq!(stats.metrics_selected, 1, "j moves to the next metric");
+        w.handle_key(key('s'), &mut stats);
+        assert_eq!(stats.metrics_selected, 1, "s moves to the next metric");
         assert_eq!(stats.metrics_source, "engine", "source re-synced to the new metric");
-        w.handle_key(key('k'), &mut stats);
+        w.handle_key(key('w'), &mut stats);
         assert_eq!(stats.metrics_selected, 0);
 
-        w.handle_key(key('l'), &mut stats);
-        assert_eq!(stats.metrics_source, "web-chat", "l moves to the next source");
+        w.handle_key(key('d'), &mut stats);
+        assert_eq!(stats.metrics_source, "web-chat", "d moves to the next source");
         let before = stats.metrics_window;
         w.handle_key(key('['), &mut stats);
         assert_eq!(stats.metrics_window, before.prev(), "[ steps the metrics window down");
+        // Old j/k/h/l aliases and 1-4 are unbound.
+        assert_eq!(w.handle_key(key('j'), &mut stats), None);
+        assert_eq!(w.handle_key(key('1'), &mut stats), None);
     }
 
     #[test]

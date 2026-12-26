@@ -226,7 +226,7 @@ impl PaneHeaderButton {
     /// The exact 3-cell label drawn for this control.
     pub fn label(self) -> &'static str {
         match self {
-            PaneHeaderButton::PopOut => "[N]",
+            PaneHeaderButton::PopOut => "[T]",
             PaneHeaderButton::SplitHorizontal => "[h]",
             PaneHeaderButton::SplitVertical => "[v]",
             PaneHeaderButton::Close => "[x]",
@@ -249,7 +249,7 @@ impl PaneHeaderButton {
 
 /// Lay out the pane-header controls right-aligned inside `area`.
 ///
-/// Each label is exactly 3 cells (`[N] [h] [v] [x]`) with one space between
+/// Each label is exactly 3 cells (`[T] [h] [v] [x]`) with one space between
 /// neighbours. Narrow panes reveal controls from the right, leaving at least
 /// ~6 cells for the ` [v] view_name ` label:
 ///
@@ -259,7 +259,7 @@ impl PaneHeaderButton {
 /// | `9..=12`     | `[x]`                     |
 /// | `13..=16`    | `[v] [x]`                 |
 /// | `17..=20`    | `[h] [v] [x]`             |
-/// | `>= 21`      | `[N] [h] [v] [x]`         |
+/// | `>= 21`      | `[T] [h] [v] [x]`         |
 ///
 /// `allow_close == false` drops `[x]` (a single-pane tree has nothing to
 /// join). Separators are gaps, not clickable cells.
@@ -584,6 +584,9 @@ pub trait Window {
     /// Open the database manager dialog. Only the modules window implements it;
     /// the caller fetches `db_info` alongside.
     fn open_db_manager_dialog(&mut self) {}
+    /// Open the add-module chooser (Local module / Remote node) in the modules
+    /// window.
+    fn open_add_menu_dialog(&mut self) {}
     /// Open the Remote Nodes panel in the modules window. The caller fetches
     /// `node_list` alongside.
     fn open_remote_nodes_dialog(&mut self) {}
@@ -1632,13 +1635,13 @@ impl AppState {
             Line::from(Span::styled(format!("You are currently interacting with: [{}].", view.name()), Style::default())),
             Line::from(Span::styled(format!("Layout tree depth: {} pane(s) active.", depth.max(1)), Style::default())),
             Line::from(Span::styled("Available controls:", Style::default())),
-            Line::from(Span::styled("  split-v: split this view vertically", Style::default().fg(Color::Cyan))),
-            Line::from(Span::styled("  split-h: split this view horizontally", Style::default().fg(Color::Cyan))),
-            Line::from(Span::styled("  join:    close this pane into its sibling", Style::default().fg(Color::Cyan))),
-            Line::from(Span::styled("  Ctrl+T:  change this pane's view", Style::default().fg(Color::Cyan))),
+            Line::from(Span::styled("  Ctrl+T:  pop out the focused pane", Style::default().fg(Color::Cyan))),
+            Line::from(Span::styled("  Ctrl+W:  close this pane into its sibling", Style::default().fg(Color::Cyan))),
+            Line::from(Span::styled("  Ctrl+V:  split this view vertically", Style::default().fg(Color::Cyan))),
+            Line::from(Span::styled("  Ctrl+H:  split this view horizontally", Style::default().fg(Color::Cyan))),
             Line::from(Span::styled("  Ctrl+Alt+arrows: resize this pane", Style::default().fg(Color::Cyan))),
             Line::from(Span::styled("  prompts: Ctrl+O open link · Ctrl+Y copy link", Style::default().fg(Color::Cyan))),
-            Line::from(Span::styled("  header:  [N] popout · [h] split-h · [v] split-v · [x] close", Style::default().fg(Color::Cyan))),
+            Line::from(Span::styled("  header:  [T] popout · [h] split-h · [v] split-v · [x] close", Style::default().fg(Color::Cyan))),
         ];
         let w = text.iter().map(|l| l.width()).max().unwrap_or(30) as u16 + 4;
         let h = text.len() as u16 + 2;
@@ -2020,12 +2023,12 @@ mod tests {
         assert_eq!(s.handle_global_key(split_v), Some(Action::SplitVertical));
         assert_eq!(s.handle_global_key(split_h), Some(Action::SplitHorizontal));
         assert_eq!(s.handle_global_key(join), Some(Action::JoinPanes));
-        // Global pop-out (Shift+N) and new-module browser (Shift+A) must
-        // likewise be returned for dispatch from any window.
-        let popout = KeyEvent::new(crossterm::event::KeyCode::Char('N'), crossterm::event::KeyModifiers::SHIFT);
-        let browser = KeyEvent::new(crossterm::event::KeyCode::Char('A'), crossterm::event::KeyModifiers::SHIFT);
+        // Global Ctrl+T pop-out and Shift+N add-menu must likewise be returned
+        // for dispatch from any window.
+        let popout = KeyEvent::new(crossterm::event::KeyCode::Char('t'), crossterm::event::KeyModifiers::CONTROL);
+        let add = KeyEvent::new(crossterm::event::KeyCode::Char('N'), crossterm::event::KeyModifiers::SHIFT);
         assert_eq!(s.handle_global_key(popout), Some(Action::PopOut(String::new())));
-        assert_eq!(s.handle_global_key(browser), Some(Action::OpenModuleBrowser));
+        assert_eq!(s.handle_global_key(add), Some(Action::OpenAddMenu));
     }
 
     #[test]
@@ -2113,8 +2116,8 @@ mod tests {
     #[test]
     fn a_global_toggle_binding_is_handed_back_to_the_caller() {
         let mut s = state();
-        let key = KeyEvent::new(crossterm::event::KeyCode::Char('p'), crossterm::event::KeyModifiers::empty());
-        assert_eq!(s.handle_global_key(key), Some(Action::TogglePipelinePause));
+        let key = KeyEvent::new(crossterm::event::KeyCode::Char('t'), crossterm::event::KeyModifiers::CONTROL);
+        assert_eq!(s.handle_global_key(key), Some(Action::PopOut(String::new())));
         // Focus moves still resolve to their own Noop, unchanged.
         let tab = KeyEvent::new(crossterm::event::KeyCode::Tab, crossterm::event::KeyModifiers::empty());
         assert_eq!(s.handle_global_key(tab), Some(Action::Noop));
@@ -2362,7 +2365,7 @@ mod tests {
     fn a_wide_header_renders_every_control() {
         let mut s = state();
         let text = render_state(&mut s, 120, 40);
-        assert!(text.contains("[N] [h] [v] [x]"), "{text}");
+        assert!(text.contains("[T] [h] [v] [x]"), "{text}");
     }
 
     #[test]
@@ -2385,9 +2388,9 @@ mod tests {
         let first_line = text.lines().next().unwrap_or_default();
         let narrow: String = first_line.chars().take(12).collect();
         assert!(narrow.contains("[x]"), "narrow header: {narrow:?}");
-        assert!(!narrow.contains("[N]"), "narrow header: {narrow:?}");
+        assert!(!narrow.contains("[T]"), "narrow header: {narrow:?}");
         assert!(!narrow.contains("[h]"), "narrow header: {narrow:?}");
-        assert!(text.contains("[N] [h] [v] [x]"), "{text}");
+        assert!(text.contains("[T] [h] [v] [x]"), "{text}");
     }
 
     #[test]
@@ -2402,7 +2405,7 @@ mod tests {
         s.open_help();
         let text = render_state(&mut s, 100, 40);
         assert!(text.contains("header:"), "{text}");
-        assert!(text.contains("[N] popout"), "{text}");
+        assert!(text.contains("[T] popout"), "{text}");
         assert!(text.contains("[x] close"), "{text}");
     }
 }
@@ -2740,27 +2743,29 @@ mod same_view_panes_tests {
     /// receive the key and mutate ITS own state, not the first-mounted pane.
     #[test]
     fn a_key_mutates_the_focused_pane_not_the_first() {
+        let _g = crate::cores::log::LOG_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::app::clear_log_global();
+        for i in 0..80 {
+            crate::app::push_log_global(LogEntry {
+                timestamp: String::new(),
+                source: "test".to_string(),
+                message: format!("scroll-line-{i}"),
+                event_type: 1,
+            });
+        }
         let mut s = state_with_two_log_panes();
 
-        // The accessor resolves the focused (second) pane...
         let focused = s.tree.focused_window_ref().unwrap() as *const dyn Window;
         let resolved = s.window_by_id(WindowId::Log).unwrap() as *const dyn Window;
-        assert!(
-            std::ptr::eq(focused, resolved),
-            "window_by_id must resolve the focused pane"
-        );
-        // ...and NOT the first leaf (which is a different pane).
+        assert!(std::ptr::eq(focused, resolved), "window_by_id must resolve the focused pane");
         let first = s.tree.window_by_id(WindowId::Log).unwrap() as *const dyn Window;
-        assert!(
-            !std::ptr::eq(focused, first),
-            "the focused pane must not be the first leaf"
-        );
+        assert!(!std::ptr::eq(focused, first), "the focused pane must not be the first leaf");
 
         // A key handled through the app lands on the focused pane only.
         let mut stats = std::mem::take(&mut s.stats);
         s.get_window_mut(WindowId::Log).unwrap().handle_key(
             crossterm::event::KeyEvent::new(
-                crossterm::event::KeyCode::Char('3'),
+                crossterm::event::KeyCode::Char('s'),
                 crossterm::event::KeyModifiers::empty(),
             ),
             &mut stats,
@@ -2772,16 +2777,20 @@ mod same_view_panes_tests {
         term.draw(|f| s.render_windows(f, area, false)).unwrap();
         let buf = term.backend().buffer().clone();
         let rects = rects(&s, area);
-
-        assert_eq!(
-            active_filter(&buf, rects["second"]),
-            "[Errors]",
-            "the focused pane's filter changed"
-        );
-        assert_eq!(
-            active_filter(&buf, rects["first"]),
-            "[All]",
-            "the first pane must be untouched"
+        let pane_text = |r: Rect| -> String {
+            let mut out = String::new();
+            for y in r.y..r.y + r.height {
+                for x in r.x..r.x + r.width {
+                    out.push_str(buf[(x, y)].symbol());
+                }
+                out.push('\n');
+            }
+            out
+        };
+        assert_ne!(
+            pane_text(rects["first"]),
+            pane_text(rects["second"]),
+            "the focused pane must scroll independently of the first"
         );
     }
 

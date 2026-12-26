@@ -2005,20 +2005,12 @@ async fn handle_input_event(
             }
 
             // The view-type dropdown (per-pane `[v]` menu) owns the keyboard
-            // while it is open: arrows move, confirm swaps the view, deny/esc
+            // while it is open: arrows/w/s move, confirm swaps the view, deny/esc
             // closes without changing anything.
             if state.dropdown.is_open() {
-                // Window toggle (Shift+T by default) closes an open dropdown —
-                // the same key that opened it acts as a toggle.
-                if key.modifiers.contains(KeyModifiers::SHIFT) && key.code == KeyCode::Char('T') {
-                    state.dropdown.close();
-                    return Ok(false);
-                }
                 match key.code {
-                    // j/k are the TUI-wide vim nav keys; the dropdown honours
-                    // them alongside the arrows so navigation is consistent.
-                    KeyCode::Up | KeyCode::Char('k') | KeyCode::Char('w') => { state.dropdown.cursor_up(); return Ok(false); }
-                    KeyCode::Down | KeyCode::Char('j') | KeyCode::Char('s') => { state.dropdown.cursor_down(); return Ok(false); }
+                    KeyCode::Up | KeyCode::Char('w') => { state.dropdown.cursor_up(); return Ok(false); }
+                    KeyCode::Down | KeyCode::Char('s') => { state.dropdown.cursor_down(); return Ok(false); }
                     KeyCode::Enter | KeyCode::Char('y') => {
                         if state.confirm_dropdown() {
                             state.force_full_redraw = true;
@@ -2051,15 +2043,6 @@ async fn handle_input_event(
             // shape-change repaint covers layout/editor/focus transitions, so
             // this is the manual escape hatch for anything it misses.
             if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('l') {
-                state.force_full_redraw = true;
-                return Ok(false);
-            }
-
-            // Ctrl+T: open the view-type dropdown for the focused pane.
-            if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('t') {
-                let leaf_id = state.tree.focused_id();
-                let view = state.tree.focused_view();
-                state.dropdown.open(&leaf_id, view);
                 state.force_full_redraw = true;
                 return Ok(false);
             }
@@ -3008,6 +2991,7 @@ fn is_dispatchable(action: &Action) -> bool {
             | Action::SplitHorizontal
             | Action::JoinPanes
             | Action::WindowToggle
+            | Action::OpenAddMenu
             | Action::OpenModuleBrowser
             | Action::OpenProfiles
             | Action::CreateProfile(_, _, _)
@@ -4387,7 +4371,7 @@ async fn dispatch_action(
                 state.force_full_redraw = true;
             } else {
                 crate::app::supervisor_log_global(
-                    "users: no top_users pane mounted — split a pane and pick top_users from the view dropdown (Ctrl+T)".to_string(),
+                    "users: no top_users pane mounted — split a pane and pick top_users from the [v] view dropdown".to_string(),
                 );
             }
             return Ok(false);
@@ -4400,6 +4384,23 @@ async fn dispatch_action(
             let view = state.tree.focused_view();
             state.dropdown.open(&leaf_id, view);
             state.force_full_redraw = true;
+            return Ok(false);
+        }
+        Action::OpenAddMenu => {
+            // The chooser lives in the modules window; focus it so the dialog
+            // receives keys even when the global key was pressed elsewhere.
+            if state.tree.focus_view(crate::bsp::ViewType::ModuleManager) {
+                state.sync_active_window();
+                state.announce_focus();
+            }
+            if let Some(w) = state.get_window_mut(WindowId::Modules) {
+                w.open_add_menu_dialog();
+                state.force_full_redraw = true;
+            } else {
+                crate::app::supervisor_log_global(
+                    "add: the modules window is not mounted".to_string(),
+                );
+            }
             return Ok(false);
         }
         Action::OpenModuleBrowser => {
@@ -5068,7 +5069,7 @@ async fn dispatch_action(
                 state.active_window = WindowId::Modules;
                 supervisor_log(
                     state,
-                    "[supervisor] editing user-db config (j/k move, Enter to edit, Esc save+exit)",
+                    "[supervisor] editing user-db config (w/s move, Enter to edit, Esc save+exit)",
                 );
             }
         }
@@ -5088,7 +5089,7 @@ async fn dispatch_action(
                 state.active_window = WindowId::Modules;
                 supervisor_log(
                     state,
-                    "[supervisor] editing TUI config (j/k move, Enter to edit, Esc save+exit)",
+                    "[supervisor] editing TUI config (w/s move, Enter to edit, Esc save+exit)",
                 );
             }
         }
@@ -5133,14 +5134,14 @@ async fn dispatch_action(
                     if let Some(window) = state.get_window_mut(WindowId::Modules) {
                         window.start_module_config_editor(&label, &install_dir);
                         state.active_window = WindowId::Modules;
-                        supervisor_log(state, format!("[supervisor] editing config for {} in the data dir (j/k move, Enter to edit, Esc save+exit)", label));
+                        supervisor_log(state, format!("[supervisor] editing config for {} in the data dir (w/s move, Enter to edit, Esc save+exit)", label));
                     }
                 }
                 Some((kind, label, dir)) => {
                     if let Some(window) = state.get_window_mut(WindowId::Modules) {
                         window.start_config_editor(kind, &label, dir);
                         state.active_window = WindowId::Modules;
-                        supervisor_log(state, format!("[supervisor] editing config for {} (j/k move, Enter to edit, Esc save+exit)", label));
+                        supervisor_log(state, format!("[supervisor] editing config for {} (w/s move, Enter to edit, Esc save+exit)", label));
                     }
                 }
                 None => supervisor_log(state, format!("[supervisor] cannot edit config for '{}' — not a discovered module", name)),
@@ -9128,6 +9129,33 @@ mod module_stop_tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn open_add_menu_dispatch_opens_the_chooser_and_focuses_modules() {
+        let mut s = remote_node_state();
+        // Even with another window marked active, the global action focuses the
+        // modules window and opens the chooser there.
+        s.active_window = WindowId::Log;
+        let mut table: supervisor::ProcessTable = Default::default();
+        let mut plugins: Vec<crate::plugins::Plugin> = Vec::new();
+        let (tx, _rx) = mpsc::unbounded_channel::<WsCommand>();
+        let addr: std::net::SocketAddr = "127.0.0.1:1".parse().unwrap();
+        dispatch_action(
+            &mut s,
+            Action::OpenAddMenu,
+            &mut table,
+            &mut plugins,
+            0,
+            &tx,
+            addr,
+            "",
+        )
+        .await
+        .unwrap();
+        assert_eq!(s.active_window, WindowId::Modules);
+        let w = s.window_by_id(WindowId::Modules).unwrap();
+        assert!(w.in_dialog(), "the add chooser must be open");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn remote_node_actions_send_contract_queries_and_refresh_node_list() {
         let mut s = remote_node_state();
         let mut table: supervisor::ProcessTable = Default::default();
@@ -9714,20 +9742,14 @@ mod hotkey_and_reorder_tests {
     }
 
     #[test]
-    fn ctrl_shift_space_is_the_force_rebuild_start_key() {
+    fn force_rebuild_start_has_no_default_binding() {
         let hk = crate::hotkeys::default_hotkeys();
         let key = KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL | KeyModifiers::SHIFT);
-        assert!(is_force_rebuild_start_key(&hk, "modules", key));
-        // Plain Shift+Space (no Ctrl) and Ctrl+Shift+S (not start) are not it.
+        assert!(!is_force_rebuild_start_key(&hk, "modules", key));
         assert!(!is_force_rebuild_start_key(
             &hk,
             "modules",
             KeyEvent::new(KeyCode::Char(' '), KeyModifiers::SHIFT)
-        ));
-        assert!(!is_force_rebuild_start_key(
-            &hk,
-            "modules",
-            KeyEvent::new(KeyCode::Char('S'), KeyModifiers::CONTROL | KeyModifiers::SHIFT)
         ));
     }
 

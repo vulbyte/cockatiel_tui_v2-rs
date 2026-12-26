@@ -81,16 +81,11 @@ impl Window for LogWindow {
 
     fn handle_key(&mut self, key: crossterm::event::KeyEvent, _stats: &mut GlobalStats) -> Option<Action> {
         match key.code {
-            crossterm::event::KeyCode::Char('1') => { self.view.filter = LogFilter::All; Some(Action::Noop) }
-            crossterm::event::KeyCode::Char('2') => { self.view.filter = LogFilter::Logs; Some(Action::Noop) }
-            crossterm::event::KeyCode::Char('3') => { self.view.filter = LogFilter::Errors; Some(Action::Noop) }
-            crossterm::event::KeyCode::Char('4') => { self.view.filter = LogFilter::System; Some(Action::Noop) }
-            crossterm::event::KeyCode::Char('5') => { self.view.filter = LogFilter::Messages; Some(Action::Noop) }
-            crossterm::event::KeyCode::Char('j') | crossterm::event::KeyCode::Char('s') | crossterm::event::KeyCode::Down => {
+            crossterm::event::KeyCode::Char('s') | crossterm::event::KeyCode::Down => {
                 self.view.scroll = self.view.scroll.saturating_add(1);
                 Some(Action::Noop)
             }
-            crossterm::event::KeyCode::Char('k') | crossterm::event::KeyCode::Char('w') | crossterm::event::KeyCode::Up => {
+            crossterm::event::KeyCode::Char('w') | crossterm::event::KeyCode::Up => {
                 self.view.scroll = self.view.scroll.saturating_sub(1);
                 Some(Action::Noop)
             }
@@ -102,7 +97,6 @@ impl Window for LogWindow {
                 self.view.scroll = self.view.scroll.saturating_sub(10);
                 Some(Action::Noop)
             }
-            crossterm::event::KeyCode::Char('N') => Some(Action::PopOut("log".to_string())),
             _ => None,
         }
     }

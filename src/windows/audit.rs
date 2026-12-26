@@ -279,15 +279,14 @@ impl Window for AuditWindow {
 
         // Column header, then the rows, then the hotkey bar pinned to the
         // bottom (which may claim extra rows on a narrow pane).
-        let hotkey = hotkeys.format_window(
-            "audit",
-            &["nav", "approve", "reject", "audit-refresh"],
-        );
+        let popout = hotkeys.format_global_actions(&["popout"]);
+        let mut hint = "nav:[w|s|arrows]".to_string();
+        if !popout.is_empty() {
+            hint.push(' ');
+            hint.push_str(&popout);
+        }
         let bar = crate::windows::hotkey_wrap::layout(
-            &[(
-                format!("nav:[j|k]  {}", if hotkey.is_empty() { "approve:[a]  reject:[x]  refresh:[r]".to_string() } else { hotkey }),
-                Style::default().fg(Color::DarkGray),
-            )],
+            &[(hint, Style::default().fg(Color::DarkGray))],
             area,
             inner,
         );
@@ -338,22 +337,14 @@ impl Window for AuditWindow {
 
         match key.code {
             KeyCode::Esc => Some(Action::Quit),
-            KeyCode::Char('j') | KeyCode::Char('s') | KeyCode::Down => {
+            KeyCode::Char('s') | KeyCode::Down => {
                 if len > 0 {
                     self.selected = (self.selected + 1).min(len - 1);
                 }
                 Some(Action::Noop)
             }
-            KeyCode::Char('k') | KeyCode::Char('w') | KeyCode::Up => {
+            KeyCode::Char('w') | KeyCode::Up => {
                 self.selected = self.selected.saturating_sub(1);
-                Some(Action::Noop)
-            }
-            KeyCode::Char('g') => {
-                self.selected = 0;
-                Some(Action::Noop)
-            }
-            KeyCode::Char('G') => {
-                self.selected = len.saturating_sub(1);
                 Some(Action::Noop)
             }
             KeyCode::PageDown => {
@@ -364,12 +355,6 @@ impl Window for AuditWindow {
                 self.selected = self.selected.saturating_sub(10);
                 Some(Action::Noop)
             }
-            // Approve/reject/refresh are normally resolved through the key map
-            // (which lets the operator rebind them); handled here too so the
-            // window still works if a keymap omits them.
-            KeyCode::Char('a') => Some(Action::AuditApprove(self.selected_uuid(stats).unwrap_or_default())),
-            KeyCode::Char('x') => Some(Action::AuditReject(self.selected_uuid(stats).unwrap_or_default())),
-            KeyCode::Char('r') => Some(Action::AuditRefresh),
             _ => None,
         }
     }
@@ -424,30 +409,31 @@ mod tests {
         let mut w = AuditWindow::new();
         let mut stats = stats_with(vec![entry("u1", "twitch", "a"), entry("u2", "youtube", "b"), entry("u3", "kick", "c")]);
 
-        assert_eq!(w.handle_key(key('j'), &mut stats), Some(Action::Noop));
+        assert_eq!(w.handle_key(key('s'), &mut stats), Some(Action::Noop));
         assert_eq!(w.selected, 1);
-        assert_eq!(w.handle_key(key('k'), &mut stats), Some(Action::Noop));
+        assert_eq!(w.handle_key(key('w'), &mut stats), Some(Action::Noop));
         assert_eq!(w.selected, 0);
-        assert_eq!(w.handle_key(key('G'), &mut stats), Some(Action::Noop));
-        assert_eq!(w.selected, 2);
-        assert_eq!(w.handle_key(key('g'), &mut stats), Some(Action::Noop));
-        assert_eq!(w.selected, 0);
+        // Old extra action keys are unbound.
+        assert_eq!(w.handle_key(key('j'), &mut stats), None);
+        assert_eq!(w.handle_key(key('a'), &mut stats), None);
+        assert_eq!(w.handle_key(key('x'), &mut stats), None);
+        assert_eq!(w.handle_key(key('r'), &mut stats), None);
         // Navigation can never run past the end.
         w.selected = 2;
-        assert_eq!(w.handle_key(key('j'), &mut stats), Some(Action::Noop));
+        assert_eq!(w.handle_key(key('s'), &mut stats), Some(Action::Noop));
         assert_eq!(w.selected, 2);
         assert_eq!(w.handle_key(KeyEvent::new(KeyCode::Esc, crossterm::event::KeyModifiers::empty()), &mut stats), Some(Action::Quit));
     }
 
     #[test]
-    fn approve_and_reject_carry_the_selected_uuid() {
+    fn approve_and_reject_are_ui_only_now() {
         let mut w = AuditWindow::new();
         let mut stats = stats_with(vec![entry("uuid-a", "twitch", "a"), entry("uuid-b", "youtube", "b")]);
         w.selected = 1;
-        assert_eq!(w.handle_key(key('a'), &mut stats), Some(Action::AuditApprove("uuid-b".to_string())));
-        assert_eq!(w.handle_key(key('x'), &mut stats), Some(Action::AuditReject("uuid-b".to_string())));
-        assert_eq!(w.handle_key(key('r'), &mut stats), Some(Action::AuditRefresh));
-        // The trait accessor mirrors the selected uuid.
+        assert_eq!(w.handle_key(key('a'), &mut stats), None);
+        assert_eq!(w.handle_key(key('x'), &mut stats), None);
+        assert_eq!(w.handle_key(key('r'), &mut stats), None);
+        // The trait accessor still mirrors the selected uuid for mouse/buttons.
         assert_eq!(w.selected_audit_uuid(&stats).as_deref(), Some("uuid-b"));
     }
 
@@ -455,7 +441,7 @@ mod tests {
     fn an_empty_list_approve_is_inert() {
         let mut w = AuditWindow::new();
         let mut stats = stats_with(Vec::new());
-        assert_eq!(w.handle_key(key('a'), &mut stats), Some(Action::AuditApprove(String::new())));
+        assert_eq!(w.handle_key(key('a'), &mut stats), None);
         assert!(w.selected_audit_uuid(&stats).is_none());
         assert!(!w.selection_is_module(&stats));
     }

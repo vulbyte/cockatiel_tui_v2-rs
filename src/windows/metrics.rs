@@ -426,7 +426,7 @@ impl Window for MetricsWindow {
             .border_style(Style::default().fg(border_color));
         let inner = area.inner(Margin { horizontal: 1, vertical: 1 });
 
-        let hints = "nav:[j|k|w|←|→]  window:[←|→|1-4]  source:[h|l|a|d]  sort:[s]  refresh:[r]".to_string();
+        let hints = "nav:[w|s|a|d|arrows]  window:[left/right]".to_string();
         let bar = crate::windows::hotkey_wrap::layout(
             &[(hints, Style::default().fg(Color::DarkGray))],
             area,
@@ -465,7 +465,7 @@ impl Window for MetricsWindow {
         let order = Self::order(stats, self.sort);
         let pos = Self::selected_position(&order, stats.metrics_selected);
         match key.code {
-            KeyCode::Up | KeyCode::Char('k') | KeyCode::Char('w') => {
+            KeyCode::Up | KeyCode::Char('w') => {
                 if !order.is_empty() {
                     let next = pos.saturating_sub(1);
                     stats.metrics_selected = order[next];
@@ -473,7 +473,7 @@ impl Window for MetricsWindow {
                 }
                 Some(Action::Noop)
             }
-            KeyCode::Down | KeyCode::Char('j') => {
+            KeyCode::Down | KeyCode::Char('s') => {
                 if !order.is_empty() {
                     let next = (pos + 1).min(order.len() - 1);
                     stats.metrics_selected = order[next];
@@ -481,62 +481,14 @@ impl Window for MetricsWindow {
                 }
                 Some(Action::Noop)
             }
-            KeyCode::Char('g') => {
-                if let Some(&first) = order.first() {
-                    stats.metrics_selected = first;
-                    Self::sync_source(stats);
-                }
-                Some(Action::Noop)
-            }
-            KeyCode::Char('G') => {
-                if let Some(&last) = order.last() {
-                    stats.metrics_selected = last;
-                    Self::sync_source(stats);
-                }
-                Some(Action::Noop)
-            }
-            KeyCode::Left => {
+            KeyCode::Left | KeyCode::Char('a') => {
                 stats.metrics_window = Self::cycle_window(stats.metrics_window, false);
                 Some(Action::Noop)
             }
-            KeyCode::Right => {
+            KeyCode::Right | KeyCode::Char('d') => {
                 stats.metrics_window = Self::cycle_window(stats.metrics_window, true);
                 Some(Action::Noop)
             }
-            KeyCode::Char('1') => {
-                stats.metrics_window = WINDOW_CHOICES[0];
-                Some(Action::Noop)
-            }
-            KeyCode::Char('2') => {
-                stats.metrics_window = WINDOW_CHOICES[1];
-                Some(Action::Noop)
-            }
-            KeyCode::Char('3') => {
-                stats.metrics_window = WINDOW_CHOICES[2];
-                Some(Action::Noop)
-            }
-            KeyCode::Char('4') => {
-                stats.metrics_window = WINDOW_CHOICES[3];
-                Some(Action::Noop)
-            }
-            KeyCode::Char('h') | KeyCode::Char('a') => {
-                Self::step_source(stats, false);
-                Some(Action::Noop)
-            }
-            KeyCode::Char('l') | KeyCode::Char('d') => {
-                Self::step_source(stats, true);
-                Some(Action::Noop)
-            }
-            KeyCode::Char('s') => {
-                self.sort = self.sort.next();
-                self.scroll = 0;
-                Some(Action::Noop)
-            }
-            KeyCode::Char('r') => {
-                stats.metrics_refresh = stats.metrics_refresh.wrapping_add(1);
-                Some(Action::Noop)
-            }
-            KeyCode::Char('N') => Some(Action::PopOut("metrics".to_string())),
             _ => None,
         }
     }
@@ -601,14 +553,15 @@ mod tests {
     }
 
     #[test]
-    fn j_k_move_the_selection_through_the_display_order() {
+    fn s_w_move_the_selection_through_the_display_order() {
         let mut w = MetricsWindow::new();
         let mut stats = stats_with();
         stats.metrics_selected = 1;
-        w.handle_key(key('j'), &mut stats);
-        assert_eq!(stats.metrics_selected, 2, "j moves to gpu after cpu");
-        w.handle_key(key('k'), &mut stats);
-        assert_eq!(stats.metrics_selected, 1, "k moves back to cpu");
+        w.handle_key(key('s'), &mut stats);
+        assert_eq!(stats.metrics_selected, 2, "s moves to gpu after cpu");
+        w.handle_key(key('w'), &mut stats);
+        assert_eq!(stats.metrics_selected, 1, "w moves back to cpu");
+        assert_eq!(w.handle_key(key('j'), &mut stats), None);
     }
 
     #[test]
@@ -618,20 +571,19 @@ mod tests {
         stats.metrics_window = WINDOW_CHOICES[0];
         w.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::empty()), &mut stats);
         assert_eq!(stats.metrics_window, WINDOW_CHOICES[1]);
+        w.handle_key(key('d'), &mut stats);
+        assert_eq!(stats.metrics_window, WINDOW_CHOICES[2]);
         w.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::empty()), &mut stats);
-        assert_eq!(stats.metrics_window, WINDOW_CHOICES[0]);
-        w.handle_key(key('4'), &mut stats);
-        assert_eq!(stats.metrics_window, WINDOW_CHOICES[3]);
+        assert_eq!(stats.metrics_window, WINDOW_CHOICES[1]);
         assert!(MetricsWindow::is_valid_window(stats.metrics_window));
     }
 
     #[test]
-    fn r_bumps_the_refresh_token() {
+    fn old_refresh_key_is_unbound() {
         let mut w = MetricsWindow::new();
         let mut stats = stats_with();
+        assert_eq!(w.handle_key(key('r'), &mut stats), None);
         assert_eq!(stats.metrics_refresh, 0);
-        w.handle_key(key('r'), &mut stats);
-        assert_eq!(stats.metrics_refresh, 1);
     }
 
     #[test]

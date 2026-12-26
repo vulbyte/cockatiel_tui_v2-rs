@@ -60,11 +60,6 @@ const ENGINE_ROW_LABEL: &str = "engine";
 /// operator comes back to, via `E`) and says the one true thing about it.
 const ENGINE_REMOVED_STATUS: &str = "no engine";
 
-/// The key the hint bar prints for the `edit` label. `E` is the only binding;
-/// lowercase `e` was deliberately removed. See [`crate::hotkeys::PrimaryKeys`]
-/// for the narrowing mechanism (still used by other labels).
-const EDIT_PRIMARY_KEY: (&str, &str) = ("edit", "E");
-
 /// Row index of the ENGINE row in the grouped list. Row 0 is the `[ENGINE]`
 /// group header; the engine row itself sits directly under it. Kept as a named
 /// constant because the default selection lands here — the operator opens the
@@ -824,6 +819,7 @@ fn natural_column_widths(
         let price = format_price(module.price);
         grow(Column::Cost, &price);
         grow(Column::LiveOnly, if module.live_only { "L" } else { "" });
+        grow(Column::Autostart, if module.autostart { "A" } else { "" });
         grow(Column::Semver, &module.version);
         grow(Column::Git, &module.git_commit);
         let ms = format_ms(module.avg_ms);
@@ -1199,30 +1195,13 @@ fn minimap_markers(
 /// after the operator removes the engine there is no connection to restart and
 /// no engine to detach, and offering keys whose press can only be refused is a
 /// bar that lies about the row it is describing.
-fn hint_labels(row: GroupedRow, engine_removed: bool) -> &'static [&'static str] {
+fn hint_labels(row: GroupedRow, _engine_removed: bool) -> &'static [&'static str] {
     match row.kind {
         // A group header names a stage, not a module and not the engine, so
-        // the only keys that mean anything here are the window-level ones
-        // (`select`/`popout`/`users`). The pause toggle is global and is
-        // appended by the caller. Offering start/stop/del on a header would
-        // promise an action the press refuses (see `is_module_scoped`).
-        EntryKind::Header => &["profiles", "nodes", "select", "popout", "users"],
-        // The engine: open its own config, start/stop it, and — while there IS
-        // one — restart or remove it. `select`/`popout`/`users` act on the
-        // WINDOW, so they mean the same thing on every row. `start`/`stop` are
-        // the SAME keys the modules use (S/X): on the engine row the dispatcher
-        // turns them into launch/kill of the engine process rather than of a
-        // module. The rest — del/auto/copy/creds/clear/test — is module-only
-        // and is refused on the engine row (see `is_module_scoped`), so
-        // advertising it would promise an action the key press refuses.
-        EntryKind::Engine if engine_removed => &["edit", "profiles", "nodes", "select", "popout", "users"],
-        EntryKind::Engine => &[
-            "edit", "start", "stop", "restart", "detach", "profiles", "nodes", "select", "popout", "users",
-        ],
-        EntryKind::Module(_) => &[
-            "start", "stop", "del", "cost", "rank", "auto", "live-only", "copy", "creds", "edit",
-            "clear", "test", "profiles", "nodes", "select", "popout", "users",
-        ],
+        // only window-level actions apply.
+        EntryKind::Header => &["add", "profiles", "popout"],
+        EntryKind::Engine => &["add", "profiles", "popout"],
+        EntryKind::Module(_) => &["add", "test", "profiles", "copy", "del", "popout"],
     }
 }
 
@@ -1459,6 +1438,9 @@ pub struct ModulesWindow {
 /// (0-1) gates; `G` is the permissions popup.
 #[derive(Debug, Clone)]
 enum ModuleDialog {
+    /// The `N` add chooser: "Local module" (folder browser) or "Remote node"
+    /// (Remote Nodes panel). `selected` is 0 for local, 1 for remote.
+    AddMenu { selected: usize },
     /// `A`: confirm toggling autostart to `enable`.
     Autostart { module: String, enable: bool },
     /// `Shift+L`: confirm toggling live-only to `enable`.
@@ -2990,6 +2972,30 @@ fn render_dialog(
     let Some(dialog) = dialog.as_ref() else { return };
     let bold = Style::default().fg(Color::White).add_modifier(Modifier::BOLD);
     let (title, lines): (&str, Vec<(String, Style)>) = match dialog {
+        ModuleDialog::AddMenu { selected } => {
+            let opt = |idx: usize, text: &str| {
+                let style = if *selected == idx {
+                    Style::default().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(Color::White)
+                };
+                (format!(" {} {}", if *selected == idx { ">" } else { " " }, text), style)
+            };
+            (
+                " add ",
+                vec![
+                    (" Add a new module or connect a remote node".to_string(), bold),
+                    (String::new(), Style::default()),
+                    opt(0, "Local module   (add-module folder browser)"),
+                    opt(1, "Remote node    (Remote Nodes panel)"),
+                    (String::new(), Style::default()),
+                    (
+                        " w/s or ↑/↓ select   Enter choose   Esc close".to_string(),
+                        Style::default().fg(Color::DarkGray),
+                    ),
+                ],
+            )
+        }
         ModuleDialog::Autostart { module, enable } => (
             " autostart ",
             vec![
@@ -3806,7 +3812,7 @@ impl ModulesWindow {
             last_saved_engine: None,
             browser: None,
             dialog: None,
-            column_selected: None,
+            column_selected: Some(Column::Module),
             collapsed: HashSet::new(),
             column_widths: HashMap::new(),
             column_order: Column::fixed_all(),
@@ -5187,6 +5193,115 @@ impl ModulesWindow {
     }
 }
 
+impl ModulesWindow {
+    fn enter_cell_action(&mut self, stats: &GlobalStats, row: GroupedRow, column: Column) -> Action {
+        match column {
+            Column::Module => match row.kind {
+                EntryKind::Header => Action::Noop,
+                EntryKind::Engine => Action::EditConfig(String::new()),
+                EntryKind::Module(_) => Action::EditConfig(
+                    row.module_name(stats).unwrap_or_default(),
+                ),
+            },
+            Column::Status => match row.kind {
+                EntryKind::Module(_) => {
+                    let Some(module) = stats
+                        .module_entries
+                        .iter()
+                        .find(|m| Some(m.name.as_str()) == row.module_name(stats).as_deref())
+                    else {
+                        return Action::Noop;
+                    };
+                    let running = matches!(
+                        module.status.as_str(),
+                        "connected" | "starting" | "building"
+                    ) || module_is_building(module);
+                    let name = module.name.clone();
+                    if running {
+                        Action::StopModule(name)
+                    } else {
+                        Action::StartModule(name)
+                    }
+                }
+                EntryKind::Engine => {
+                    if stats.engine_removed {
+                        Action::Noop
+                    } else if matches!(
+                        stats.engine_status.as_str(),
+                        "connected" | "starting" | "building"
+                    ) {
+                        Action::StopModule(String::new())
+                    } else {
+                        Action::StartModule(String::new())
+                    }
+                }
+                EntryKind::Header => Action::Noop,
+            },
+            Column::LiveOnly => match row.module_name(stats) {
+                Some(name) => {
+                    let current = stats
+                        .module_entries
+                        .iter()
+                        .find(|m| m.name == name)
+                        .map(|m| m.live_only)
+                        .unwrap_or(false);
+                    Action::SetLiveOnly(name, !current)
+                }
+                None => Action::Noop,
+            },
+            Column::Autostart => match row.module_name(stats) {
+                Some(name) => {
+                    let current = stats
+                        .module_entries
+                        .iter()
+                        .find(|m| m.name == name)
+                        .map(|m| m.autostart)
+                        .unwrap_or(false);
+                    Action::SetAutostart(name, !current)
+                }
+                None => Action::Noop,
+            },
+            Column::Role => row
+                .module_name(stats)
+                .map(Action::EditModuleAuthority)
+                .unwrap_or(Action::Noop),
+            Column::Rank => row
+                .module_name(stats)
+                .map(Action::EditModuleRank)
+                .unwrap_or(Action::Noop),
+            Column::Cost => row
+                .module_name(stats)
+                .map(Action::EditModulePrice)
+                .unwrap_or(Action::Noop),
+            Column::Profile(pc) => match row.module_name(stats) {
+                Some(module) => {
+                    let is_locked = stats
+                        .module_entries
+                        .iter()
+                        .find(|m| m.name == module)
+                        .map(|m| m.profile_locked)
+                        .unwrap_or(false);
+                    if is_locked {
+                        self.dialog = Some(ModuleDialog::Notice {
+                            message: "adapters are what dictate if you are live, therefore they can not be disabled."
+                                .to_string(),
+                        });
+                        Action::Noop
+                    } else {
+                        Action::ToggleProfileMembership {
+                            profile: pc.name.clone(),
+                            module,
+                        }
+                    }
+                }
+                None => Action::Noop,
+            },
+            _ => Action::Noop,
+        }
+    }
+
+}
+
 impl Window for ModulesWindow {
 
     fn selected_module_name(&self, stats: &GlobalStats) -> Option<String> {
@@ -5316,23 +5431,26 @@ impl Window for ModulesWindow {
         // Cannot be out of range: the clamp keeps `selected` inside the list
         // and the list always contains the engine header + engine row.
         let selected_row = rows[selected];
-        let mut hotkey_text = "nav:[j|k|w|s|h|l|a|d|arrows]".to_string();
-        hotkey_text.push(' ');
-        // `edit` advertises `E` (see `EDIT_PRIMARY_KEY`); the other shifted
-        // actions are advertised by the window map itself.
-        hotkey_text.push_str(&hotkeys.format_window_selected(
+        let mut hotkey_text = "nav:[w|a|s|d|arrows]  move:[shift+w/s]  resize:[shift+a/d]".to_string();
+        if !matches!(selected_row.kind, EntryKind::Header) {
+            hotkey_text.push_str("  edit:[enter]");
+        }
+        let mut window_hints = hotkeys.format_window_selected(
             "modules",
             hint_labels(selected_row, stats.engine_removed),
-            &[EDIT_PRIMARY_KEY],
-        ));
-        // The pause toggle is a GLOBAL (nav) binding, so it is not in
-        // `window_actions` and `format_window` cannot see it — pull it in
-        // explicitly so the one window that shows the pause state also shows
-        // the key that changes it. It then wraps like every other hint.
-        let global_pause = hotkeys.format_global_actions(&["pause", "live"]);
-        if !global_pause.is_empty() {
+            &[],
+        );
+        // `popout` is a GLOBAL binding (Ctrl+T), not in the modules map.
+        let global_popout = hotkeys.format_global_actions(&["popout"]);
+        if !global_popout.is_empty() {
+            if !window_hints.is_empty() {
+                window_hints.push(' ');
+            }
+            window_hints.push_str(&global_popout);
+        }
+        if !window_hints.is_empty() {
             hotkey_text.push(' ');
-            hotkey_text.push_str(&global_pause);
+            hotkey_text.push_str(&window_hints);
         }
         let hotkey = crate::windows::hotkey_wrap::layout(
             &[(hotkey_text, Style::default().fg(Color::DarkGray))],
@@ -5829,6 +5947,14 @@ impl Window for ModulesWindow {
                                             Color::DarkGray
                                         }),
                                     ),
+                                    Column::Autostart => (
+                                        if module.autostart { "A" } else { "" }.to_string(),
+                                        row_style.fg(if is_selected {
+                                            Color::Black
+                                        } else {
+                                            Color::DarkGray
+                                        }),
+                                    ),
                                     Column::Semver => (
                                         module.version.clone(),
                                         row_style.fg(if is_selected {
@@ -6123,13 +6249,6 @@ impl Window for ModulesWindow {
     }
 
     fn handle_key(&mut self, key: crossterm::event::KeyEvent, stats: &mut GlobalStats) -> Option<Action> {
-        // The engine header + engine row always exist, so the row count is
-        // never zero: with no modules registered at all there are still those
-        // two rows to sit on and look at, which is why the old "nothing to
-        // navigate" early return is gone. Every clamp is against the grouped
-        // view, so the up/down bounds can never land on a row that does not
-        // exist (or, worse, on `module_entries[selected]` for a `selected` that
-        // now means something else).
         let rows = grouped_rows(stats);
         let lines = grouped_lines(&rows);
         let total = rows.len();
@@ -6137,27 +6256,29 @@ impl Window for ModulesWindow {
         self.scroll = clamp_selected(self.scroll, lines.len());
 
         use crossterm::event::{KeyCode, KeyModifiers};
-        // ── column mode ────────────────────────────────────────────────────
-        // Spreadsheet-style: horizontal keys (Left/Right, h/l, a/d) select a
-        // column at ANY scroll position; row navigation (j/k/w/s, Up/Down)
-        // moves rows independently while the selected column stays as the
-        // target cell. Shift+Left/Right resize the selected column; Shift+H
-        // collapses it; Esc leaves column mode.
-        // Enter/Space on a profile column toggles the selected module's
-        // membership in THAT profile (web-browser-style checkbox), at any
-        // scroll, as long as column-select is currently on the profile column.
-        if matches!(key.code, KeyCode::Enter | KeyCode::Char(' ')) {
-            if let Some(Column::Profile(pc)) = &self.column_selected {
-                if let Some(module) = self.selected_module_name(stats) {
-                    let is_adapter = stats
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+
+        // Enter edits/toggles the highlighted cell for the selected row.
+        if key.code == KeyCode::Enter {
+            let Some(sel) = self.column_selected.clone() else {
+                return Some(Action::Noop);
+            };
+            let row = self.selected_row(stats);
+            return Some(self.enter_cell_action(stats, row, sel));
+        }
+
+        // Space remains a profile-cell toggle (existing checkbox behaviour).
+        if key.code == KeyCode::Char(' ') && !shift {
+            if let Some(Column::Profile(pc)) = self.column_selected.clone() {
+                let row = self.selected_row(stats);
+                if let Some(module) = row.module_name(stats) {
+                    let is_locked = stats
                         .module_entries
                         .iter()
                         .find(|m| m.name == module)
                         .map(|m| m.profile_locked)
                         .unwrap_or(false);
-                    if is_adapter {
-                        // Adapters track stream liveness and must run 24/7, so
-                        // they can never be toggled out of a profile.
+                    if is_locked {
                         self.dialog = Some(ModuleDialog::Notice {
                             message: "adapters are what dictate if you are live, therefore they can not be disabled."
                                 .to_string(),
@@ -6172,109 +6293,96 @@ impl Window for ModulesWindow {
                 return Some(Action::Noop);
             }
         }
-        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
-        let visible = self.visible_columns_in_order(stats);
-        match key.code {
-            KeyCode::Left | KeyCode::Char('h') | KeyCode::Char('a') if !shift => {
-                self.column_selected = match &self.column_selected {
-                    None => visible.last().cloned(),
-                    Some(c) => {
-                        let idx = visible.iter().position(|v| v == c);
-                        idx.and_then(|i| i.checked_sub(1).and_then(|i| visible.get(i)).cloned())
-                            .or_else(|| Some(c.clone()))
-                    }
-                };
-                return Some(Action::Noop);
-            }
-            KeyCode::Right | KeyCode::Char('l') | KeyCode::Char('d') if !shift => {
-                self.column_selected = match &self.column_selected {
-                    None => visible.first().cloned(),
-                    Some(c) => {
-                        let idx = visible.iter().position(|v| v == c);
-                        idx.and_then(|i| visible.get(i + 1).cloned())
-                            .or_else(|| Some(c.clone()))
-                    }
-                };
-                return Some(Action::Noop);
-            }
-            _ => {}
-        }
-        if let Some(sel) = self.column_selected.clone() {
+
+        // Shift+W/S (and Shift+Up/Down) move the selected module/group through
+        // the pipeline. The dispatcher resolves the move against config.json.
+        if shift {
             match key.code {
-                KeyCode::Left if shift => {
-                    self.resize_column(sel, false);
+                KeyCode::Up => return self.stage_action(stats, StageDirection::Earlier),
+                KeyCode::Down => return self.stage_action(stats, StageDirection::Later),
+                KeyCode::Char(c) if c.eq_ignore_ascii_case(&'w') => {
+                    return self.stage_action(stats, StageDirection::Earlier)
+                }
+                KeyCode::Char(c) if c.eq_ignore_ascii_case(&'s') => {
+                    return self.stage_action(stats, StageDirection::Later)
+                }
+                KeyCode::Backspace => {
+                    return match self.selected_row(stats).module_name(stats) {
+                        Some(name) => Some(Action::DeleteModule(name)),
+                        None => Some(Action::Noop),
+                    };
+                }
+                _ => {}
+            }
+            // Shift+A/D (and Shift+Left/Right) resize the highlighted column.
+            if let Some(sel) = self.column_selected.clone() {
+                match key.code {
+                    KeyCode::Left => {
+                        self.resize_column(sel, false);
+                        return Some(Action::Noop);
+                    }
+                    KeyCode::Right => {
+                        self.resize_column(sel, true);
+                        return Some(Action::Noop);
+                    }
+                    KeyCode::Char(c) if c.eq_ignore_ascii_case(&'a') => {
+                        self.resize_column(sel, false);
+                        return Some(Action::Noop);
+                    }
+                    KeyCode::Char(c) if c.eq_ignore_ascii_case(&'d') => {
+                        self.resize_column(sel, true);
+                        return Some(Action::Noop);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        if key.code == KeyCode::Esc {
+            if self.column_selected.is_some() {
+                self.column_selected = None;
+                return Some(Action::Noop);
+            }
+            return None;
+        }
+
+        if !shift {
+            let visible = self.visible_columns_in_order(stats);
+            match key.code {
+                KeyCode::Left | KeyCode::Char('a') => {
+                    self.column_selected = match &self.column_selected {
+                        None => visible.last().cloned(),
+                        Some(c) => {
+                            let idx = visible.iter().position(|v| v == c);
+                            idx.and_then(|i| i.checked_sub(1).and_then(|i| visible.get(i)).cloned())
+                                .or_else(|| Some(c.clone()))
+                        }
+                    };
                     return Some(Action::Noop);
                 }
-                KeyCode::Right if shift => {
-                    self.resize_column(sel, true);
+                KeyCode::Right | KeyCode::Char('d') => {
+                    self.column_selected = match &self.column_selected {
+                        None => visible.first().cloned(),
+                        Some(c) => {
+                            let idx = visible.iter().position(|v| v == c);
+                            idx.and_then(|i| visible.get(i + 1).cloned())
+                                .or_else(|| Some(c.clone()))
+                        }
+                    };
                     return Some(Action::Noop);
                 }
-                KeyCode::Char('H') | KeyCode::Char('h') if shift => {
-                    self.toggle_collapse(sel);
+                KeyCode::Char('s') | KeyCode::Down => {
+                    self.selected = next_selectable(self.selected, total, &rows, 1);
                     return Some(Action::Noop);
                 }
-                // Esc explicitly leaves column mode at any scroll position.
-                // Every other key keeps the column highlighted and falls
-                // through to normal row navigation, so the selection is never
-                // silently dropped.
-                KeyCode::Esc => {
-                    self.column_selected = None;
+                KeyCode::Char('w') | KeyCode::Up => {
+                    self.selected = next_selectable(self.selected, total, &rows, -1);
                     return Some(Action::Noop);
                 }
                 _ => {}
             }
         }
-
-        // The Shift guards matter: crossterm reports Shift+arrow as the plain
-        // key with SHIFT set, and without the guard the navigation arms below
-        // would swallow the very keys Shift+arrow is supposed to mean.
-        match key.code {
-            KeyCode::Char('j') | KeyCode::Char('s') | KeyCode::Down
-                if !key.modifiers.contains(KeyModifiers::SHIFT) =>
-            {
-                // Group headers are DISPLAY-ONLY: selection lands on the engine
-                // row or a module row, so down/up skip the `[NAME]` lines.
-                self.selected = next_selectable(self.selected, total, &rows, 1);
-                // The render derives + persists the scroll (with its margin).
-                // Setting it to the selected LINE here pinned the cursor to the
-                // top of the viewport when scrolling down.
-                Some(Action::Noop)
-            }
-            KeyCode::Char('k') | KeyCode::Char('w') | KeyCode::Up
-                if !key.modifiers.contains(KeyModifiers::SHIFT) =>
-            {
-                self.selected = next_selectable(self.selected, total, &rows, -1);
-                Some(Action::Noop)
-            }
-            // Shift+down / Shift+up ask the dispatcher to move the selected
-            // module earlier or later through the pipeline. The window answers
-            // only "which module, and which direction"; the dispatch reads the
-            // engine's config.json ordering and resolves the move (a stage
-            // jump, an in-process reorder, or a no-op for an input adapter or a
-            // stage edge). A header or the engine names no module, so those are
-            // a no-op here — the key is still consumed, so it does not fall
-            // through to some other binding.
-            //
-            // crossterm reports Shift+letter as the UPPERCASE character with
-            // the SHIFT modifier (`Shift+J` arrives as `Char('J') + SHIFT`),
-            // the same model the `E`/`R`/`X` bindings use. So the keybind
-            // moves match the uppercase forms — a lowercase `Char('j') +
-            // SHIFT` never arrives on a terminal. The arrow keys with Shift
-            // stay bound too. (The navigation arms above already exclude
-            // SHIFT, so the two never overlap.)
-            KeyCode::Char('J') | KeyCode::Down if key.modifiers.contains(KeyModifiers::SHIFT) => {
-                self.stage_action(stats, StageDirection::Later)
-            }
-            KeyCode::Char('K') | KeyCode::Up if key.modifiers.contains(KeyModifiers::SHIFT) => {
-                self.stage_action(stats, StageDirection::Earlier)
-            }
-            // `p` is NOT handled here. It is a global (nav) binding, matched
-            // before the focused window's own key handling, so the pause toggle
-            // works from every window and keeps working with the engine row
-            // selected — reaching for it in here would shadow the global.
-            KeyCode::Char('N') => Some(Action::PopOut("modules".to_string())),
-            _ => None,
-        }
+        None
     }
 
     fn start_config_editor(&mut self, target: crate::app::ConfigTarget, label: &str, dir: PathBuf) {
@@ -6440,6 +6548,27 @@ impl Window for ModulesWindow {
                 }
             }
             ModuleDialog::Notice { .. } => Some(Action::Noop),
+            ModuleDialog::AddMenu { mut selected } => match key.code {
+                KeyCode::Esc => Some(Action::Noop),
+                KeyCode::Up | KeyCode::Char('w') => {
+                    selected = selected.saturating_sub(1);
+                    self.dialog = Some(ModuleDialog::AddMenu { selected });
+                    Some(Action::Noop)
+                }
+                KeyCode::Down | KeyCode::Char('s') => {
+                    selected = (selected + 1).min(1);
+                    self.dialog = Some(ModuleDialog::AddMenu { selected });
+                    Some(Action::Noop)
+                }
+                KeyCode::Enter => match selected {
+                    0 => Some(Action::OpenModuleBrowser),
+                    _ => Some(Action::OpenRemoteNodes),
+                },
+                _ => {
+                    self.dialog = Some(ModuleDialog::AddMenu { selected });
+                    Some(Action::Noop)
+                }
+            },
             ModuleDialog::RemoteNodes(mut state) => {
                 let (action, close) = remote_nodes_key(&mut state, key, hotkeys);
                 if !close {
@@ -6517,7 +6646,7 @@ impl Window for ModulesWindow {
                     .map(|tier| Action::SetModuleAuthority(module, tier.value))
                     .or(Some(Action::Noop)),
                 KeyCode::Esc => Some(Action::Noop),
-                KeyCode::Down | KeyCode::Char('j') | KeyCode::Char('s') => {
+                KeyCode::Down | KeyCode::Char('s') => {
                     if !tiers.is_empty() {
                         selected = (selected + 1).min(tiers.len() - 1);
                     }
@@ -6528,7 +6657,7 @@ impl Window for ModulesWindow {
                     });
                     Some(Action::Noop)
                 }
-                KeyCode::Up | KeyCode::Char('k') | KeyCode::Char('w') => {
+                KeyCode::Up | KeyCode::Char('w') => {
                     selected = selected.saturating_sub(1);
                     self.dialog = Some(ModuleDialog::Authority {
                         module,
@@ -7026,7 +7155,7 @@ impl Window for ModulesWindow {
                     });
                     Some(Action::Noop)
                 }
-                KeyCode::Down | KeyCode::Char('j') | KeyCode::Char('s') => {
+                KeyCode::Down | KeyCode::Char('s') => {
                     if !module_names.is_empty() {
                         selected = (selected + 1).min(module_names.len() - 1);
                     }
@@ -7040,7 +7169,7 @@ impl Window for ModulesWindow {
                     });
                     Some(Action::Noop)
                 }
-                KeyCode::Up | KeyCode::Char('k') | KeyCode::Char('w') => {
+                KeyCode::Up | KeyCode::Char('w') => {
                     selected = selected.saturating_sub(1);
                     self.dialog = Some(ModuleDialog::ProfileMembership {
                         profile,
@@ -7129,6 +7258,10 @@ impl Window for ModulesWindow {
             days_input: "30".to_string(),
             confirm: false,
         });
+    }
+
+    fn open_add_menu_dialog(&mut self) {
+        self.dialog = Some(ModuleDialog::AddMenu { selected: 0 });
     }
 
     fn open_remote_nodes_dialog(&mut self) {
@@ -7644,7 +7777,7 @@ SECRET=s3
         let add_idx = w.editing.as_ref().unwrap().rows.iter().position(|r| r.kind == super::RowKind::AddList).unwrap();
         // Navigate to it.
         while w.editing.as_ref().unwrap().selected < add_idx {
-            w.editor_key(key('j'), &hk);
+            w.editor_key(key('s'), &hk);
         }
         // Enter edit mode, type a new channel, then Enter commits the "+" row.
         w.editor_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()), &hk);
@@ -7752,29 +7885,21 @@ SECRET=s3
         let narrow = render_to_string(46, 40);
 
         // Every hint the bar contains must be visible at BOTH widths.
-        //
-        // `format_window_selected` with the renderer's primary keys, not
-        // `format_window`: `edit` has two bindings on purpose and the bar
-        // prints ONE of them (see `EDIT_PRIMARY_KEY`), so the expectation has
-        // to be the narrowed form or this test would be asking for a hint the
-        // bar never prints. WHICH key that is is pinned by its own test — this
-        // one is about wrapping, not about bindings.
         let bar = default_hotkeys().format_window_selected(
             "modules",
-            &["start", "stop", "del", "auto", "copy", "creds", "edit", "clear", "test", "select", "popout"],
-            &[super::EDIT_PRIMARY_KEY],
+            &["add", "test", "profiles", "copy", "del"],
+            &[],
         );
         let mut hints: Vec<String> = bar
             .split(", ")
             .filter(|s| !s.is_empty())
             .map(|s| s.trim().to_string())
             .collect();
-        // The pause toggle is a global binding advertised by this bar, so it
-        // must wrap like the rest rather than be dropped on a narrow terminal.
-        let pause_hint = default_hotkeys().format_global_actions(&["pause"]);
-        assert_eq!(pause_hint, "pause:[p]");
-        hints.push(pause_hint);
-        assert!(hints.len() >= 8, "expected a populated bar, got {:?}", bar);
+        let popout_hint = default_hotkeys().format_global_actions(&["popout"]);
+        assert_eq!(popout_hint, "popout:[ctrl+t]");
+        hints.push(popout_hint);
+        hints.push("edit:[enter]".to_string());
+        assert!(hints.len() >= 5, "expected a populated bar, got {:?}", bar);
         for hint in &hints {
             assert!(wide.contains(hint.as_str()), "wide render lost {:?}", hint);
             assert!(
@@ -8159,8 +8284,8 @@ SECRET=s3
         let mut stats = stats_with(&[("m0", "preprocess")]);
         stats.engine_ram_bytes = Some(300 * MIB);
 
-        let layout = layout_with_prompts(&stats, &[], width);
         let cell = |stats: &GlobalStats| -> String {
+            let layout = layout_with_prompts(stats, &[], width);
             let screen = render(&mut ModulesWindow::new(), stats, width, 40);
             let row = screen
                 .lines()
@@ -8806,10 +8931,10 @@ SECRET=s3
         use crossterm::event::KeyCode;
         let mut w = ModulesWindow::new();
         w.open_authority_dialog("m0".to_string(), 2, default_authority_tiers());
-        // Down with `s`, then up with `w`, then down again with `j`.
+        // Down with `s`, then up with `w`, then down again with `s`.
         w.dialog_key(dialog_key(KeyCode::Char('s')));
         w.dialog_key(dialog_key(KeyCode::Char('w')));
-        w.dialog_key(dialog_key(KeyCode::Char('j')));
+        w.dialog_key(dialog_key(KeyCode::Char('s')));
         let action = w.dialog_key(dialog_key(KeyCode::Enter));
         assert_eq!(
             action,
@@ -8953,7 +9078,7 @@ SECRET=s3
             .position(|r| r.kind == super::RowKind::Scalar && r.path.last() == Some(&super::Seg::Key("model".into())))
             .unwrap();
         while w.editing.as_ref().unwrap().selected < model_idx {
-            w.editor_key(key('j'), &hk);
+            w.editor_key(key('s'), &hk);
         }
         // Enter starts editing; clear "mms" then backspace once more to remove
         // the now-empty row, then stop editing (Esc keeps the value).
@@ -8981,9 +9106,9 @@ SECRET=s3
         loop {
             let sel = w.editing.as_ref().unwrap().selected;
             if sel < c0 {
-                w.editor_key(key('j'), &hk);
+                w.editor_key(key('s'), &hk);
             } else if sel > c0 {
-                w.editor_key(key('k'), &hk);
+                w.editor_key(key('w'), &hk);
             } else {
                 break;
             }
@@ -9032,13 +9157,13 @@ SECRET=s3
 
         // Nav mode: j/k move.
         let start = w.editing.as_ref().unwrap().selected;
-        w.editor_key(key('j'), &hk);
+        w.editor_key(key('s'), &hk);
         assert_eq!(
             w.editing.as_ref().unwrap().selected,
             start + 1,
             "j must move down in nav mode"
         );
-        w.editor_key(key('k'), &hk);
+        w.editor_key(key('w'), &hk);
         assert_eq!(
             w.editing.as_ref().unwrap().selected,
             start,
@@ -9056,7 +9181,7 @@ SECRET=s3
                 && r.path.last() == Some(&super::Seg::Key("model".into())))
             .unwrap();
         while w.editing.as_ref().unwrap().selected < model_idx {
-            w.editor_key(key('j'), &hk);
+            w.editor_key(key('s'), &hk);
         }
         w.editor_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()), &hk);
         assert!(w.editing.as_ref().unwrap().edit_mode);
@@ -9095,7 +9220,7 @@ SECRET=s3
                 && r.path.last() == Some(&super::Seg::Key("model".into())))
             .unwrap();
         while w.editing.as_ref().unwrap().selected < model_idx {
-            w.editor_key(key('j'), &hk);
+            w.editor_key(key('s'), &hk);
         }
         // Enter, Shift+Enter, "next", Enter.
         w.editor_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()), &hk);
@@ -9144,7 +9269,7 @@ SECRET=s3
                 && r.path.last() == Some(&super::Seg::Key("port".into())))
             .unwrap();
         while w.editing.as_ref().unwrap().selected < port_idx {
-            w.editor_key(key('j'), &hk);
+            w.editor_key(key('s'), &hk);
         }
         // Enter, clear "9734", type "abc" (no longer a number), Enter.
         w.editor_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()), &hk);
@@ -10440,7 +10565,7 @@ mod engine_row_tests {
         // stale selection clamps onto a HEADER, and the next press must walk
         // back to the last SELECTABLE row — the walk never settles on a header.
         stats.module_entries.truncate(1);
-        w.handle_key(key('j'), &mut stats);
+        w.handle_key(key('s'), &mut stats);
         let rows = grouped_rows(&stats);
         let m0 = row_index(&rows, Group::PreProcess, EntryKind::Module(0)).expect("m0");
         assert_eq!(
@@ -10613,6 +10738,7 @@ mod engine_row_tests {
         // is the selected one — for EVERY row of the grouped view, headers
         // included.
         let mut w = super::ModulesWindow::new();
+        w.column_selected = None;
         let stats = stats_with_modules(8);
         let rows = grouped_rows(&stats);
         let (width, height) = (60u16, 16u16);
@@ -10695,15 +10821,15 @@ mod engine_row_tests {
         // ...and the bar offers nothing that goes nowhere.
         assert_eq!(
             bar_labels(&screen),
-            vec!["nav", "edit", "profiles", "nodes", "select", "popout", "users", "pause", "live"],
+            vec!["nav", "move", "resize", "edit", "add", "profiles", "popout"],
             "the removed engine's bar must not offer restart/detach:\n{}",
             screen
         );
-        for gone in ["restart:[ctrl+r]", "detach:[Z]"] {
+        for gone in ["restart:", "detach:"] {
             assert!(!screen.contains(gone), "{} must not be advertised:\n{}", gone, screen);
         }
-        // `edit` is still there — it is the way back.
-        assert!(screen.contains("edit:[E]"), "the config editor is still the way back:\n{}", screen);
+        // Enter still opens the config editor — the way back.
+        assert!(screen.contains("edit:[enter]"), "the config editor is still the way back:\n{}", screen);
     }
 
     /// The removal does not move the row arithmetic. That is the reason the row
@@ -10866,15 +10992,11 @@ mod engine_row_tests {
         // plus the window-level keys and the global pause toggle.
         assert_eq!(
             bar_labels(&bar),
-            vec![
-                "nav", "edit", "start", "stop", "restart", "detach", "profiles", "nodes", "select", "popout", "users",
-                "pause", "live"
-            ],
+            vec!["nav", "move", "resize", "edit", "add", "profiles", "popout"],
             "engine bar:\n{}",
             bar
         );
-        // Spelled out, so a regression names the key that leaked back in.
-        for gone in ["del:[D]", "auto:[A]", "live-only:[L]", "copy:[Y]", "clear:[B]", "test:[V]"] {
+        for gone in ["del:[", "auto:[", "live-only:[", "copy:[", "clear:[", "test:[", "start:[", "stop:[", "restart:", "detach:"] {
             assert!(
                 !bar.contains(gone),
                 "the engine row must not advertise {:?}:\n{}",
@@ -10883,11 +11005,10 @@ mod engine_row_tests {
             );
         }
         assert!(!bar.contains("creds:"), "the engine has no credentials form:\n{}", bar);
-        // The engine-specific keys, named so the failure is legible.
-        assert!(bar.contains("start:[space]"), "engine bar:\n{}", bar);
-        assert!(bar.contains("stop:[X]"), "engine bar:\n{}", bar);
-        assert!(bar.contains("restart:[ctrl+r]"), "engine bar:\n{}", bar);
-        assert!(bar.contains("detach:[Z]"), "engine bar:\n{}", bar);
+        assert!(bar.contains("edit:[enter]"), "engine bar:\n{}", bar);
+        assert!(bar.contains("add:[N]"), "engine bar:\n{}", bar);
+        assert!(bar.contains("profiles:[P]"), "engine bar:\n{}", bar);
+        assert!(bar.contains("popout:[ctrl+t]"), "engine bar:\n{}", bar);
     }
 
     #[test]
@@ -10901,13 +11022,13 @@ mod engine_row_tests {
         let bar = super::tests::render_with(&mut w, &stats, 280, 20, &keymap());
         assert_eq!(
             bar_labels(&bar),
-            vec![
-                "nav", "start", "stop", "del", "cost", "rank", "auto", "liveonly", "copy", "creds",
-                "edit", "clear", "test", "profiles", "nodes", "select", "popout", "users", "pause", "live"
-            ],
+            vec!["nav", "move", "resize", "edit", "add", "test", "profiles", "copy", "del", "popout"],
             "module bar:\n{}",
             bar
         );
+        assert!(bar.contains("del:[shift+backspace]"), "module bar:\n{}", bar);
+        assert!(bar.contains("copy:[C]"), "module bar:\n{}", bar);
+        assert!(bar.contains("test:[T]"), "module bar:\n{}", bar);
     }
 
     /// A group header names a stage, so its bar is the window-level keys only —
@@ -10925,11 +11046,11 @@ mod engine_row_tests {
         let bar = super::tests::render_with(&mut w, &stats, 220, 20, &keymap());
         assert_eq!(
             bar_labels(&bar),
-            vec!["nav", "profiles", "nodes", "select", "popout", "users", "pause", "live"],
+            vec!["nav", "move", "resize", "add", "profiles", "popout"],
             "a header names no module and no engine:\n{}",
             bar
         );
-        for gone in ["start:[space]", "del:[D]", "restart:[ctrl+r]", "detach:[Z]", "edit:[E]"] {
+        for gone in ["start:[", "del:[", "restart:", "detach:", "edit:["] {
             assert!(!bar.contains(gone), "a header must not advertise {:?}:\n{}", gone, bar);
         }
     }
@@ -10938,12 +11059,10 @@ mod engine_row_tests {
     /// key handling, so it must keep working from every window and must not be
     /// shadowed by the modules window now that the engine row is selectable.
     #[test]
-    fn the_pause_key_is_not_shadowed_by_the_modules_window() {
+    fn old_pause_key_is_unbound_and_global_pane_keys_still_work() {
         let mut w = super::ModulesWindow::new();
         let mut stats = stats_with_modules(2);
-        // The window must not consume `p` itself...
         assert_eq!(w.handle_key(key('p'), &mut stats), None);
-        // ...and the global lookup still resolves it to the toggle.
         let mut state = crate::app::AppState::new(
             crate::colors::load_colors(&std::path::PathBuf::from("")),
             default_hotkeys(),
@@ -10951,10 +11070,9 @@ mod engine_row_tests {
         state.tree = crate::bsp::tree_with_window(crate::bsp::ViewType::ModuleManager, Box::new(w));
         state.active_window = crate::app::WindowId::Modules;
         let p = KeyEvent::new(KeyCode::Char('p'), KeyModifiers::empty());
-        assert_eq!(
-            state.handle_global_key(p),
-            Some(crate::hotkeys::Action::TogglePipelinePause)
-        );
+        assert_eq!(state.handle_global_key(p), None);
+        let popout = KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL);
+        assert_eq!(state.handle_global_key(popout), Some(crate::hotkeys::Action::PopOut(String::new())));
     }
 
     // ── column manipulation (resize / collapse / reorder) ──────────────
@@ -11019,19 +11137,19 @@ mod engine_row_tests {
     }
 
     #[test]
-    fn column_mode_selects_the_last_and_first_visible_columns() {
+    fn column_mode_starts_on_module_and_esc_leaves_it() {
         let mut w = super::ModulesWindow::new();
         let mut stats = stats_with_modules(1);
-        // Before any render there is no layout, so the fallback order is the
-        // configured fixed-column order (this stats set has no profiles).
-        assert_eq!(w.column_selected, None);
+        // The window starts with the MODULE cell highlighted so Enter works
+        // immediately.
+        assert_eq!(w.column_selected, Some(Column::Module));
         w.handle_key(left(), &mut stats);
-        assert_eq!(w.column_selected, Some(Column::Git), "Left enters column mode at the last column");
-        w.handle_key(left(), &mut stats);
-        assert_eq!(w.column_selected, Some(Column::Semver), "Left walks toward the front");
+        assert_eq!(w.column_selected, Some(Column::Module), "Left holds at the first column");
         w.handle_key(right(), &mut stats);
-        assert_eq!(w.column_selected, Some(Column::Git), "Right walks back");
-        // Esc leaves column mode; the next Left re-enters at the last column.
+        assert_eq!(w.column_selected, Some(Column::Status));
+        w.handle_key(left(), &mut stats);
+        assert_eq!(w.column_selected, Some(Column::Module));
+        // Esc leaves column mode; Left re-enters at the last column.
         w.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::empty()), &mut stats);
         assert_eq!(w.column_selected, None);
         w.handle_key(left(), &mut stats);
@@ -11130,7 +11248,6 @@ mod engine_row_tests {
             color: "#888888".to_string(),
             modules: Vec::new(),
         }];
-        w.handle_key(right(), &mut stats);
         assert_eq!(w.column_selected, Some(Column::Module));
         // Module -> Status -> Time -> LastContact -> Ping -> RAM.
         for _ in 0..5 {
@@ -11149,25 +11266,29 @@ mod engine_row_tests {
     }
 
     #[test]
-    fn h_and_l_select_columns_like_the_arrows() {
+    fn a_and_d_select_columns_like_the_arrows() {
         let mut w = super::ModulesWindow::new();
         let mut stats = stats_with_modules(1);
-        w.handle_key(key('h'), &mut stats);
+        w.column_selected = None;
+        w.handle_key(key('a'), &mut stats);
         assert_eq!(w.column_selected, Some(Column::Git));
-        w.handle_key(key('l'), &mut stats);
-        assert_eq!(w.column_selected, Some(Column::Git), "l at the last column holds position");
+        w.handle_key(key('d'), &mut stats);
+        assert_eq!(w.column_selected, Some(Column::Git), "d at the last column holds position");
+        // h/l aliases are gone.
+        assert_eq!(w.handle_key(key('h'), &mut stats), None);
+        assert_eq!(w.handle_key(key('l'), &mut stats), None);
     }
 
     #[test]
-    fn wasd_hjkl_select_columns_at_non_zero_scroll() {
+    fn wasd_select_columns_at_non_zero_scroll() {
         let mut w = super::ModulesWindow::new();
         let mut stats = stats_with_modules(3);
         w.scroll = 5;
-        // a/d and h/l all walk the column selection anywhere in the list.
+        w.column_selected = None;
         w.handle_key(key('a'), &mut stats);
         assert_eq!(w.column_selected, Some(Column::Git), "a selects the last column at scroll 5");
-        w.handle_key(key('h'), &mut stats);
-        assert_eq!(w.column_selected, Some(Column::Semver), "h walks left at scroll 5");
+        w.handle_key(left(), &mut stats);
+        assert_eq!(w.column_selected, Some(Column::Semver), "Left walks left at scroll 5");
         w.handle_key(key('d'), &mut stats);
         assert_eq!(w.column_selected, Some(Column::Git), "d walks right at scroll 5");
         w.handle_key(left(), &mut stats);
@@ -11180,7 +11301,7 @@ mod engine_row_tests {
         let after_down = w.selected;
         assert!(after_down > 0);
         assert_eq!(w.column_selected, Some(Column::Git), "row nav preserves the target column");
-        w.handle_key(key('k'), &mut stats);
+        w.handle_key(key('w'), &mut stats);
         assert!(w.selected < after_down);
         assert_eq!(w.column_selected, Some(Column::Git));
 
@@ -11188,39 +11309,40 @@ mod engine_row_tests {
         w.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::empty()), &mut stats);
         assert_eq!(w.column_selected, None);
 
-        // Column resize and collapse also work at non-zero scroll once a
-        // column is selected.
+        // Column resize works at non-zero scroll once a column is selected.
         w.scroll = 7;
         w.handle_key(left(), &mut stats);
         w.handle_key(shift_right(), &mut stats);
         let min = crate::windows::module_columns::min_width(Column::Git);
         assert_eq!(w.column_widths.get(&Column::Git), Some(&(min + 1)));
-        w.handle_key(shift_h(), &mut stats);
-        assert!(w.collapsed.contains(&Column::Git));
+        // Shift+A/D resize the highlighted column too.
+        w.column_selected = Some(Column::Ram);
+        w.handle_key(KeyEvent::new(KeyCode::Char('D'), KeyModifiers::SHIFT), &mut stats);
+        let ram_min = crate::windows::module_columns::min_width(Column::Ram);
+        assert_eq!(w.column_widths.get(&Column::Ram), Some(&(ram_min + 1)));
     }
 
     #[test]
-    fn shift_right_resizes_and_shift_h_toggles_collapse() {
+    fn shift_arrows_resize_and_shift_h_is_unbound() {
         let mut w = super::ModulesWindow::new();
         let mut stats = stats_with_modules(1);
-        // Select the last column (GIT) and grow it by one cell.
-        w.handle_key(left(), &mut stats);
+        w.column_selected = Some(Column::Git);
         w.handle_key(shift_right(), &mut stats);
         let min = crate::windows::module_columns::min_width(Column::Git);
         assert_eq!(w.column_widths.get(&Column::Git), Some(&(min + 1)));
 
-        // Shift+H collapses it; a second press restores it.
-        w.handle_key(shift_h(), &mut stats);
-        assert!(w.collapsed.contains(&Column::Git), "Shift+H must collapse the column");
-        w.handle_key(shift_h(), &mut stats);
-        assert!(!w.collapsed.contains(&Column::Git), "a second Shift+H must restore it");
+        // Shift+H no longer collapses (the toggle function remains for mouse).
+        assert_eq!(w.handle_key(shift_h(), &mut stats), None);
+        assert!(!w.collapsed.contains(&Column::Git));
+        w.toggle_collapse(Column::Git);
+        assert!(w.collapsed.contains(&Column::Git));
     }
 
     #[test]
     fn shift_left_never_shrinks_below_the_header_minimum() {
         let mut w = super::ModulesWindow::new();
         let mut stats = stats_with_modules(1);
-        w.handle_key(left(), &mut stats); // select GIT
+        w.column_selected = Some(Column::Git);
         for _ in 0..100 {
             w.handle_key(shift_left(), &mut stats);
         }
@@ -11319,28 +11441,30 @@ mod engine_row_tests {
         assert_eq!(w2.handle_key(shift_up(), &mut stats2), Some(Action::Noop));
     }
 
-    /// The Shift-move works with the j/k KEYBINDS, not only the arrow keys —
-    /// the same pair that navigates without Shift. Shift+j moves later (down),
-    /// Shift+k earlier (up).
+    /// Shift+W/S (the uppercase letter or the letter+SHIFT) move the module
+    /// through the pipeline like Shift+Up/Down; Shift+J/K aliases are gone.
     #[test]
-    fn shift_j_and_shift_k_move_through_the_pipeline() {
+    fn shift_w_and_shift_s_move_through_the_pipeline() {
         let mut w = super::ModulesWindow::new();
         let mut stats = stats_with_modules(2); // all pre-process
         w.handle_key(down(), &mut stats); // m0
 
-        let shift_j = KeyEvent::new(KeyCode::Char('J'), KeyModifiers::SHIFT);
+        let shift_s = KeyEvent::new(KeyCode::Char('S'), KeyModifiers::SHIFT);
         assert_eq!(
-            w.handle_key(shift_j, &mut stats),
+            w.handle_key(shift_s, &mut stats),
             Some(Action::MoveModuleStage("m0".to_string(), StageDirection::Later)),
-            "Shift+j must move a module later, like Shift+down"
+            "Shift+S must move a module later, like Shift+down"
         );
 
-        let shift_k = KeyEvent::new(KeyCode::Char('K'), KeyModifiers::SHIFT);
+        let shift_w = KeyEvent::new(KeyCode::Char('W'), KeyModifiers::SHIFT);
         assert_eq!(
-            w.handle_key(shift_k, &mut stats),
+            w.handle_key(shift_w, &mut stats),
             Some(Action::MoveModuleStage("m0".to_string(), StageDirection::Earlier)),
-            "Shift+k must move a module earlier, like Shift+up"
+            "Shift+W must move a module earlier, like Shift+up"
         );
+
+        let shift_j = KeyEvent::new(KeyCode::Char('J'), KeyModifiers::SHIFT);
+        assert_eq!(w.handle_key(shift_j, &mut stats), None);
     }
 
     /// After a stage move the cursor re-anchors onto the moved module's NEW row,
@@ -12225,6 +12349,123 @@ mod engine_row_tests {
             );
         }
     }
+    #[test]
+    fn enter_on_a_module_cell_maps_to_the_expected_action() {
+        use crate::hotkeys::Action;
+        let mut w = super::ModulesWindow::new();
+        let mut stats = super::tests::stats_with_modules(1);
+        stats.module_entries[0].status = "connected".to_string();
+        stats.module_entries[0].live_only = false;
+        stats.module_entries[0].autostart = false;
+        w.select_module_name("m0", &stats);
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::empty());
+
+        w.column_selected = Some(Column::Module);
+        assert_eq!(w.handle_key(enter, &mut stats), Some(Action::EditConfig("m0".to_string())));
+
+        w.column_selected = Some(Column::Status);
+        assert_eq!(w.handle_key(enter, &mut stats), Some(Action::StopModule("m0".to_string())));
+        stats.module_entries[0].status = "stopped".to_string();
+        assert_eq!(w.handle_key(enter, &mut stats), Some(Action::StartModule("m0".to_string())));
+        stats.module_entries[0].status = "building".to_string();
+        assert_eq!(w.handle_key(enter, &mut stats), Some(Action::StopModule("m0".to_string())));
+
+        w.column_selected = Some(Column::LiveOnly);
+        assert_eq!(w.handle_key(enter, &mut stats), Some(Action::SetLiveOnly("m0".to_string(), true)));
+        stats.module_entries[0].live_only = true;
+        assert_eq!(w.handle_key(enter, &mut stats), Some(Action::SetLiveOnly("m0".to_string(), false)));
+
+        w.column_selected = Some(Column::Autostart);
+        assert_eq!(w.handle_key(enter, &mut stats), Some(Action::SetAutostart("m0".to_string(), true)));
+        stats.module_entries[0].autostart = true;
+        assert_eq!(w.handle_key(enter, &mut stats), Some(Action::SetAutostart("m0".to_string(), false)));
+
+        w.column_selected = Some(Column::Role);
+        assert_eq!(w.handle_key(enter, &mut stats), Some(Action::EditModuleAuthority("m0".to_string())));
+        w.column_selected = Some(Column::Rank);
+        assert_eq!(w.handle_key(enter, &mut stats), Some(Action::EditModuleRank("m0".to_string())));
+        w.column_selected = Some(Column::Cost);
+        assert_eq!(w.handle_key(enter, &mut stats), Some(Action::EditModulePrice("m0".to_string())));
+        w.column_selected = Some(Column::Time);
+        assert_eq!(w.handle_key(enter, &mut stats), Some(Action::Noop));
+    }
+
+    #[test]
+    fn enter_on_engine_row_edits_config_and_toggles_status() {
+        use crate::hotkeys::Action;
+        let mut w = super::ModulesWindow::new();
+        let mut stats = super::tests::stats_with_modules(1);
+        stats.engine_status = "connected".to_string();
+        stats.engine_removed = false;
+        assert_eq!(w.selected, ENGINE_ROW);
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::empty());
+
+        w.column_selected = Some(Column::Module);
+        assert_eq!(w.handle_key(enter, &mut stats), Some(Action::EditConfig(String::new())));
+        w.column_selected = Some(Column::Status);
+        assert_eq!(w.handle_key(enter, &mut stats), Some(Action::StopModule(String::new())));
+        stats.engine_status = "disconnected".to_string();
+        assert_eq!(w.handle_key(enter, &mut stats), Some(Action::StartModule(String::new())));
+    }
+
+    #[test]
+    fn autostart_column_renders_header_and_marker() {
+        let mut stats = super::tests::stats_with_modules(1);
+        stats.module_entries[0].autostart = true;
+        let width = 160u16;
+        let layout = layout_for(&stats, width);
+        let screen = super::tests::render(&mut super::ModulesWindow::new(), &stats, width, 40);
+        assert!(screen.contains("AUTO"), "AUTO header missing:\n{screen}");
+        let row = screen
+            .lines()
+            .find(|l| l.contains("m0"))
+            .expect("module row");
+        let cell: String = row
+            .chars()
+            .skip(1 + layout.x(&Column::Autostart))
+            .take(layout.width(&Column::Autostart))
+            .collect();
+        assert_eq!(cell.trim(), "A");
+    }
+
+    #[test]
+    fn add_menu_chooser_lists_options_and_dispatches() {
+        use crate::hotkeys::Action;
+        let mut w = super::ModulesWindow::new();
+        w.open_add_menu_dialog();
+        assert!(w.in_dialog());
+        assert!(matches!(w.dialog, Some(super::ModuleDialog::AddMenu { selected: 0 })));
+        let screen = super::tests::render_with(&mut w, &super::tests::stats_with_modules(1), 160, 40, &keymap());
+        assert!(screen.contains("Local module"), "chooser missing local:\n{screen}");
+        assert!(screen.contains("Remote node"), "chooser missing remote:\n{screen}");
+
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::empty());
+        assert_eq!(w.dialog_key(enter), Some(Action::OpenModuleBrowser));
+        assert!(!w.in_dialog());
+
+        w.open_add_menu_dialog();
+        assert_eq!(w.dialog_key(KeyEvent::new(KeyCode::Down, KeyModifiers::empty())), Some(Action::Noop));
+        assert_eq!(w.dialog_key(key('s')), Some(Action::Noop));
+        assert_eq!(w.dialog_key(enter), Some(Action::OpenRemoteNodes));
+        assert!(!w.in_dialog());
+
+        w.open_add_menu_dialog();
+        assert_eq!(w.dialog_key(KeyEvent::new(KeyCode::Down, KeyModifiers::empty())), Some(Action::Noop));
+        assert_eq!(w.dialog_key(key('w')), Some(Action::Noop));
+        assert_eq!(w.dialog_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::empty())), Some(Action::Noop));
+        assert!(!w.in_dialog());
+    }
+
+    #[test]
+    fn shift_backspace_deletes_the_selected_module_from_the_window() {
+        use crate::hotkeys::Action;
+        let mut w = super::ModulesWindow::new();
+        let mut stats = super::tests::stats_with_modules(2);
+        w.select_module_name("m0", &stats);
+        let bs = KeyEvent::new(KeyCode::Backspace, KeyModifiers::SHIFT);
+        assert_eq!(w.handle_key(bs, &mut stats), Some(Action::DeleteModule("m0".to_string())));
+    }
+
 }
 
 #[cfg(test)]
@@ -12593,10 +12834,10 @@ mod browser_tests {
             match action_focus {
                 Some(i) if i == target => return,
                 Some(i) if i < target => {
-                    w.dialog_key_with_hotkeys(key('j'), hotkeys);
+                    w.dialog_key_with_hotkeys(key('s'), hotkeys);
                 }
                 Some(_) => {
-                    w.dialog_key_with_hotkeys(key('k'), hotkeys);
+                    w.dialog_key_with_hotkeys(key('w'), hotkeys);
                 }
                 None => {
                     w.dialog_key_with_hotkeys(tab_key(), hotkeys);
@@ -12713,8 +12954,8 @@ mod browser_tests {
         w.open_remote_nodes_dialog();
         w.apply_remote_node_list(remote_blob());
         // Select the pending node (two nodes, then the pending row).
-        assert_eq!(w.dialog_key_with_hotkeys(key('j'), &hk), Some(crate::hotkeys::Action::Noop));
-        assert_eq!(w.dialog_key_with_hotkeys(key('j'), &hk), Some(crate::hotkeys::Action::Noop));
+        assert_eq!(w.dialog_key_with_hotkeys(key('s'), &hk), Some(crate::hotkeys::Action::Noop));
+        assert_eq!(w.dialog_key_with_hotkeys(key('s'), &hk), Some(crate::hotkeys::Action::Noop));
         // Down moves into the action rows: action 2 is Approve Pending.
         focus_panel_action(&mut w, &hk, 2);
         assert_eq!(
@@ -12769,7 +13010,7 @@ mod browser_tests {
 
         // Focus starts on Host. Move to Port, enter edit mode with the editor
         // Commit key, type, finish with Commit again.
-        assert_eq!(w.dialog_key_with_hotkeys(key('j'), &hk), Some(crate::hotkeys::Action::Noop));
+        assert_eq!(w.dialog_key_with_hotkeys(key('s'), &hk), Some(crate::hotkeys::Action::Noop));
         assert!(matches!(
             w.dialog.as_ref(),
             Some(super::ModuleDialog::RemoteNodes(super::RemoteNodesState {
@@ -12783,7 +13024,7 @@ mod browser_tests {
         }
         assert_eq!(w.dialog_key_with_hotkeys(enter_key(), &hk), Some(crate::hotkeys::Action::Noop));
         // Name is optional; type it through the same Enter-to-edit flow.
-        w.dialog_key_with_hotkeys(key('j'), &hk);
+        w.dialog_key_with_hotkeys(key('s'), &hk);
         w.dialog_key_with_hotkeys(enter_key(), &hk);
         for ch in "Node A".chars() {
             w.dialog_key_with_hotkeys(key(ch), &hk);
@@ -12791,14 +13032,14 @@ mod browser_tests {
         w.dialog_key_with_hotkeys(enter_key(), &hk);
 
         // Missing port validation: clear port and activate the Confirm row.
-        w.dialog_key_with_hotkeys(key('k'), &hk);
+        w.dialog_key_with_hotkeys(key('w'), &hk);
         w.dialog_key_with_hotkeys(enter_key(), &hk);
         for _ in 0..4 {
             w.dialog_key_with_hotkeys(backspace_key(), &hk);
         }
         w.dialog_key_with_hotkeys(enter_key(), &hk);
-        w.dialog_key_with_hotkeys(key('j'), &hk); // Port -> Name
-        w.dialog_key_with_hotkeys(key('j'), &hk); // Name -> Confirm
+        w.dialog_key_with_hotkeys(key('s'), &hk); // Port -> Name
+        w.dialog_key_with_hotkeys(key('s'), &hk); // Name -> Confirm
         assert_eq!(
             w.dialog_key_with_hotkeys(enter_key(), &hk),
             Some(crate::hotkeys::Action::Noop)
@@ -12808,15 +13049,15 @@ mod browser_tests {
         assert!(screen.contains("Add Remote Node"), "form stays open:\n{screen}");
 
         // Re-enter the port, then activate the bottom [Confirm] row.
-        w.dialog_key_with_hotkeys(key('k'), &hk); // back to Name
-        w.dialog_key_with_hotkeys(key('k'), &hk); // back to Port
+        w.dialog_key_with_hotkeys(key('w'), &hk); // back to Name
+        w.dialog_key_with_hotkeys(key('w'), &hk); // back to Port
         w.dialog_key_with_hotkeys(enter_key(), &hk);
         for ch in "9000".chars() {
             w.dialog_key_with_hotkeys(key(ch), &hk);
         }
         w.dialog_key_with_hotkeys(enter_key(), &hk);
-        w.dialog_key_with_hotkeys(key('j'), &hk); // Name
-        w.dialog_key_with_hotkeys(key('j'), &hk); // Confirm
+        w.dialog_key_with_hotkeys(key('s'), &hk); // Name
+        w.dialog_key_with_hotkeys(key('s'), &hk); // Confirm
         assert_eq!(
             w.dialog_key_with_hotkeys(enter_key(), &hk),
             Some(crate::hotkeys::Action::NodeConnect {
@@ -12856,7 +13097,7 @@ mod browser_tests {
             Some(crate::hotkeys::Action::Noop)
         );
         // Focus port (index 1) and Commit with 'e'.
-        w.dialog_key_with_hotkeys(key('j'), &hk);
+        w.dialog_key_with_hotkeys(key('s'), &hk);
         assert_eq!(
             w.dialog_key_with_hotkeys(key('e'), &hk),
             Some(crate::hotkeys::Action::Noop)
@@ -12867,11 +13108,11 @@ mod browser_tests {
         w.dialog_key_with_hotkeys(key('e'), &hk);
         // Plain Enter does nothing on the Confirm row now.
         assert_eq!(
-            w.dialog_key_with_hotkeys(key('j'), &hk),
+            w.dialog_key_with_hotkeys(key('s'), &hk),
             Some(crate::hotkeys::Action::Noop)
         );
         assert_eq!(
-            w.dialog_key_with_hotkeys(key('j'), &hk),
+            w.dialog_key_with_hotkeys(key('s'), &hk),
             Some(crate::hotkeys::Action::Noop)
         );
         assert_eq!(
@@ -12909,14 +13150,14 @@ mod browser_tests {
 
         // Toggle the first module on, second stays off; move to Confirm.
         assert_eq!(w.dialog_key_with_hotkeys(key(' '), &hk), Some(Action::Noop));
-        assert_eq!(w.dialog_key_with_hotkeys(key('j'), &hk), Some(Action::Noop));
+        assert_eq!(w.dialog_key_with_hotkeys(key('s'), &hk), Some(Action::Noop));
         // Plain lowercase letters do not act as custom hotkeys while the
         // checklist is open; only the editor keys navigate/toggle.
         assert_eq!(w.dialog_key_with_hotkeys(key('x'), &hk), Some(Action::Noop));
         let screen = super::tests::render(&mut w, &stats, 120, 30);
         assert!(screen.contains("[x] yes"), "{screen}");
         assert!(screen.contains("[ ] no"), "{screen}");
-        w.dialog_key_with_hotkeys(key('j'), &hk); // Confirm
+        w.dialog_key_with_hotkeys(key('s'), &hk); // Confirm
         assert_eq!(
             w.dialog_key_with_hotkeys(enter_key(), &hk),
             Some(Action::NodeAddModules {
@@ -12957,9 +13198,9 @@ mod browser_tests {
         // Cancel row activation also aborts.
         w.apply_node_connect_result(connect_ok_blob());
         // focus 0 -> Confirm 2 -> Cancel 3
-        w.dialog_key_with_hotkeys(key('j'), &hk);
-        w.dialog_key_with_hotkeys(key('j'), &hk);
-        w.dialog_key_with_hotkeys(key('j'), &hk);
+        w.dialog_key_with_hotkeys(key('s'), &hk);
+        w.dialog_key_with_hotkeys(key('s'), &hk);
+        w.dialog_key_with_hotkeys(key('s'), &hk);
         assert_eq!(
             w.dialog_key_with_hotkeys(enter_key(), &hk),
             Some(crate::hotkeys::Action::Noop)
@@ -12997,8 +13238,8 @@ mod browser_tests {
         w.open_remote_nodes_dialog();
         w.apply_node_connect_result(connect_ok_blob());
         // focus 0 tts -> 1 clip -> 2 Confirm
-        w.dialog_key_with_hotkeys(key('j'), &hk);
-        w.dialog_key_with_hotkeys(key('j'), &hk);
+        w.dialog_key_with_hotkeys(key('s'), &hk);
+        w.dialog_key_with_hotkeys(key('s'), &hk);
         assert_eq!(
             w.dialog_key_with_hotkeys(enter_key(), &hk),
             Some(crate::hotkeys::Action::Noop)
@@ -13037,9 +13278,9 @@ mod browser_tests {
         }
 
         // Confirm row with empty port: validation error, form stays open.
-        assert_eq!(w.dialog_key_with_hotkeys(key('j'), &hk), Some(crate::hotkeys::Action::Noop));
-        assert_eq!(w.dialog_key_with_hotkeys(key('j'), &hk), Some(crate::hotkeys::Action::Noop));
-        assert_eq!(w.dialog_key_with_hotkeys(key('j'), &hk), Some(crate::hotkeys::Action::Noop));
+        assert_eq!(w.dialog_key_with_hotkeys(key('s'), &hk), Some(crate::hotkeys::Action::Noop));
+        assert_eq!(w.dialog_key_with_hotkeys(key('s'), &hk), Some(crate::hotkeys::Action::Noop));
+        assert_eq!(w.dialog_key_with_hotkeys(key('s'), &hk), Some(crate::hotkeys::Action::Noop));
         assert_eq!(
             w.dialog_key_with_hotkeys(enter_key(), &hk),
             Some(crate::hotkeys::Action::Noop)
@@ -13049,16 +13290,16 @@ mod browser_tests {
 
         // Back up to Port, edit with Enter, type 9443, finish, toggle Enabled
         // off, then Confirm.
-        w.dialog_key_with_hotkeys(key('k'), &hk);
-        w.dialog_key_with_hotkeys(key('k'), &hk);
+        w.dialog_key_with_hotkeys(key('w'), &hk);
+        w.dialog_key_with_hotkeys(key('w'), &hk);
         w.dialog_key_with_hotkeys(enter_key(), &hk);
         for ch in "9443".chars() {
             w.dialog_key_with_hotkeys(key(ch), &hk);
         }
         w.dialog_key_with_hotkeys(enter_key(), &hk);
-        w.dialog_key_with_hotkeys(key('j'), &hk); // Enabled
+        w.dialog_key_with_hotkeys(key('s'), &hk); // Enabled
         w.dialog_key_with_hotkeys(key(' '), &hk); // toggle off
-        w.dialog_key_with_hotkeys(key('j'), &hk); // Confirm
+        w.dialog_key_with_hotkeys(key('s'), &hk); // Confirm
         assert_eq!(
             w.dialog_key_with_hotkeys(enter_key(), &hk),
             Some(crate::hotkeys::Action::NodeSetListen {
@@ -13087,10 +13328,10 @@ mod browser_tests {
         // Cancel row activation via the editor Commit key.
         open_connect_form(&mut w, &hk);
         // host 0 -> port 1 -> name 2 -> confirm 3 -> cancel 4
-        w.dialog_key_with_hotkeys(key('j'), &hk);
-        w.dialog_key_with_hotkeys(key('j'), &hk);
-        w.dialog_key_with_hotkeys(key('j'), &hk);
-        w.dialog_key_with_hotkeys(key('j'), &hk);
+        w.dialog_key_with_hotkeys(key('s'), &hk);
+        w.dialog_key_with_hotkeys(key('s'), &hk);
+        w.dialog_key_with_hotkeys(key('s'), &hk);
+        w.dialog_key_with_hotkeys(key('s'), &hk);
         assert_eq!(
             w.dialog_key_with_hotkeys(enter_key(), &hk),
             Some(crate::hotkeys::Action::Noop)

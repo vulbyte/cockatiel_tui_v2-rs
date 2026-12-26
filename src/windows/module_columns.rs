@@ -46,6 +46,7 @@ pub enum Column {
     Ping,
     Ram,
     LiveOnly,
+    Autostart,
     Role,
     Rank,
     Cost,
@@ -97,6 +98,7 @@ impl Column {
             Column::Ping,
             Column::Ram,
             Column::LiveOnly,
+            Column::Autostart,
             Column::Role,
             Column::Rank,
             Column::Cost,
@@ -115,11 +117,12 @@ impl Column {
             Column::Ping => 4,
             Column::Ram => 5,
             Column::LiveOnly => 6,
-            Column::Role => 7,
-            Column::Rank => 8,
-            Column::Cost => 9,
-            Column::Semver => 10,
-            Column::Git => 11,
+            Column::Autostart => 7,
+            Column::Role => 8,
+            Column::Rank => 9,
+            Column::Cost => 10,
+            Column::Semver => 11,
+            Column::Git => 12,
             Column::Profile(_) => return None,
         })
     }
@@ -175,6 +178,7 @@ impl Column {
             Column::Git => 0,
             Column::Semver => 1,
             Column::LiveOnly => 2,
+            Column::Autostart => 2,
             Column::Cost => 3,
             Column::Ping => 4,
             Column::LastContact => 5,
@@ -205,7 +209,7 @@ pub struct ColumnSpec {
 
 /// The fixed columns' specs. `min_width` is a *content* floor; the header width
 /// is folded in by [`Column::min_width`], so a header can never clip.
-const FIXED_SPECS: [ColumnSpec; 12] = [
+const FIXED_SPECS: [ColumnSpec; 13] = [
     ColumnSpec { header: "MODULE", min_width: 20, weight: 3, align: Align::Left },
     ColumnSpec { header: "STATUS", min_width: 9, weight: 2, align: Align::Left },
     ColumnSpec { header: "TIME", min_width: 6, weight: 2, align: Align::Right },
@@ -213,6 +217,7 @@ const FIXED_SPECS: [ColumnSpec; 12] = [
     ColumnSpec { header: "PING", min_width: 4, weight: 1, align: Align::Right },
     ColumnSpec { header: "RAM", min_width: 4, weight: 1, align: Align::Right },
     ColumnSpec { header: "LIVE", min_width: 4, weight: 1, align: Align::Left },
+    ColumnSpec { header: "AUTO", min_width: 4, weight: 1, align: Align::Left },
     ColumnSpec { header: "ROLE", min_width: 4, weight: 1, align: Align::Left },
     ColumnSpec { header: "RANK", min_width: 4, weight: 1, align: Align::Left },
     ColumnSpec { header: "COST", min_width: 4, weight: 1, align: Align::Right },
@@ -730,6 +735,7 @@ mod tests {
                 Column::Ping,
                 Column::Ram,
                 Column::LiveOnly,
+                Column::Autostart,
                 Column::Role,
                 Column::Rank,
                 Column::Cost,

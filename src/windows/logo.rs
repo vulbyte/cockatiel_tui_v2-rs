@@ -68,7 +68,7 @@ pub struct LogoWindow;
 
 impl Window for LogoWindow {
 
-    fn render(&mut self, area: Rect, buf: &mut Buffer, is_active: bool, stats: &GlobalStats, colors: &ColorConfig, _hotkeys: &crate::hotkeys::HotkeyConfig, _prompts: &[crate::app::PendingPrompt]) {
+    fn render(&mut self, area: Rect, buf: &mut Buffer, is_active: bool, stats: &GlobalStats, colors: &ColorConfig, hotkeys: &crate::hotkeys::HotkeyConfig, _prompts: &[crate::app::PendingPrompt]) {
         let border_color = if is_active {
             colors.active_border_color("cockatiel")
         } else {
@@ -123,9 +123,10 @@ impl Window for LogoWindow {
         paragraph.render(area, buf);
 
         // Hotkey bar: wrapped to this window's width so it is never clipped.
+        let popout = hotkeys.format_global_actions(&["popout"]);
         let hotkey = crate::windows::hotkey_wrap::layout(
             &[(
-                "n".to_string(),
+                popout,
                 Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
             )],
             area,
@@ -134,11 +135,8 @@ impl Window for LogoWindow {
         Paragraph::new(hotkey.lines).render(hotkey.area, buf);
     }
 
-    fn handle_key(&mut self, key: crossterm::event::KeyEvent, _stats: &mut GlobalStats) -> Option<Action> {
-        match key.code {
-            crossterm::event::KeyCode::Char('N') => Some(Action::PopOut("logo".to_string())),
-            _ => None,
-        }
+    fn handle_key(&mut self, _key: crossterm::event::KeyEvent, _stats: &mut GlobalStats) -> Option<Action> {
+        None
     }
 }
 
